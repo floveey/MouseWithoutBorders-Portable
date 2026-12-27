@@ -35,6 +35,7 @@ internal partial class FrmMatrix
     private Font tokenFont;
     private bool arrangingFooter;
     private bool placingPairingGuide;
+    private Action placePairingGuide;
 
     protected override void OnLoad(EventArgs e)
     {
@@ -116,10 +117,13 @@ internal partial class FrmMatrix
     // Anchoring to the group box bottom (the old layout) overlapped the
     // key row at large text scaling, when the row grows but the guide
     // was still pinned to the bottom edge.
-    // gap/bottomClearance are device pixels: callers scale the logical
-    // token values with LogicalToDeviceUnits. A fixed 4px gap is too
+    // gap/bottomClearance are device pixels. A fixed 4px gap is too
     // small at 150%/200% scaling, where the key row's bottom edge has
-    // already grown past it.
+    // already grown past it. LogicalToDeviceUnits alone is not enough:
+    // it only reflects the real DPI, so under manual Scale()/font-size
+    // scaling (the layout tests, large-text accessibility) it returns
+    // the unscaled value while the key row has already grown. Place()
+    // therefore also derives the spacing from the guide's font height.
     internal static int PairingGuideTop(int textBoxBottom, int buttonBottom, int gap = UiTokens.Space4) =>
         Math.Max(textBoxBottom, buttonBottom) + gap;
 
@@ -149,13 +153,25 @@ internal partial class FrmMatrix
             placingPairingGuide = true;
             try
             {
-                int inset = LogicalToDeviceUnits(UiTokens.Space8);
+                // Spacing scaled by whichever signal is larger: real DPI
+                // (LogicalToDeviceUnits) or font height. The token font's
+                // line height is ~16px at 100%, so Font.Height/16 is the
+                // effective text scale even when DeviceDpi never changed.
+                int Spacing(int logical) => Math.Max(
+                    LogicalToDeviceUnits(logical),
+                    (int)Math.Ceiling(logical * guide.Font.Height / 16.0));
+                int inset = Spacing(UiTokens.Space8);
                 int width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - (inset * 2));
                 int height = guide.Font.Height + 2;
-                int top = PairingGuideTop(textBoxEnc.Bottom, buttonNewKey.Bottom,
-                    LogicalToDeviceUnits(UiTokens.Space4));
+                int buttonBottom = buttonNewKey.Bottom;
+                if (copyKeyButton != null)
+                {
+                    buttonBottom = Math.Max(buttonBottom, copyKeyButton.Bottom);
+                }
+
+                int top = PairingGuideTop(textBoxEnc.Bottom, buttonBottom, Spacing(UiTokens.Space4));
                 guide.SetBounds(inset, top, width, height);
-                int deficit = PairingGuideRequiredHeight(top, height, LogicalToDeviceUnits(6))
+                int deficit = PairingGuideRequiredHeight(top, height, Spacing(6))
                     - groupBoxKeySetup.ClientSize.Height;
                 if (deficit > 0)
                 {
@@ -164,7 +180,7 @@ internal partial class FrmMatrix
                     // against the group border.
                     groupBoxKeySetup.Height += deficit;
                     groupBoxMachineMatrix.Top = groupBoxKeySetup.Bottom
-                        + LogicalToDeviceUnits(UiTokens.Space8);
+                        + Spacing(UiTokens.Space8);
                     Height += deficit;
                     if (formOrgHeight > 0)
                     {
@@ -177,9 +193,24 @@ internal partial class FrmMatrix
 
         groupBoxKeySetup.Controls.Add(guide);
         groupBoxKeySetup.SizeChanged += (_, _) => Place();
+        // LocationChanged matters as much as SizeChanged: ApplyTokenColors
+        // runs after ConfigurePairingGuide and first sets buttonNewKey.Height
+        // (SizeChanged -> Place sees the old Top), then re-centers it by
+        // setting Top alone. Without LocationChanged the guide stayed at
+        // the pre-centering position and the button's final Bottom ended
+        // up only 2px/1px above it at 150%/200% instead of a scaled 4px.
         textBoxEnc.SizeChanged += (_, _) => Place();
+        textBoxEnc.LocationChanged += (_, _) => Place();
         buttonNewKey.SizeChanged += (_, _) => Place();
+        buttonNewKey.LocationChanged += (_, _) => Place();
+        if (copyKeyButton != null)
+        {
+            copyKeyButton.SizeChanged += (_, _) => Place();
+            copyKeyButton.LocationChanged += (_, _) => Place();
+        }
+
         guide.FontChanged += (_, _) => Place();
+        placePairingGuide = Place;
         Place();
     }
 
@@ -445,6 +476,9 @@ internal partial class FrmMatrix
         // The translated caption can be wider than the old one; re-measure
         // and reposition the File Transfers button for the new language.
         arrangeFileTransfersButton?.Invoke();
+        // Final settle: token font / translated captions above may have
+        // moved the key row after ConfigurePairingGuide first placed it.
+        placePairingGuide?.Invoke();
         ArrangeSettingsFooter();
         tabControlSetting.Invalidate();
         EnsureOtherOptionsFits();
