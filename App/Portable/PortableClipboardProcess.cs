@@ -1,9 +1,10 @@
-// Copyright (c) Mouse Without Borders Portable contributors
+﻿// Copyright (c) Mouse Without Borders Portable contributors
 // Licensed under the MIT license.
 #if PORTABLE_SINGLE_FILE
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using MouseWithoutBorders.Class;
 
 namespace MouseWithoutBorders.Core;
@@ -14,6 +15,8 @@ internal static class PortableClipboardProcess
 {
     private static readonly object Sync = new();
     private static Process child;
+    private static long childStartTicks;
+    private static IntPtr job;
     private static long nextLaunch;
     private static long started;
     private static int failures;
@@ -42,6 +45,7 @@ internal static class PortableClipboardProcess
                 if (!child.HasExited) return false;
                 child.Dispose();
                 child = null;
+                childStartTicks = 0;
                 if (now - started >= 30000) failures = 0;
                 nextLaunch = now + RetrySeconds(++failures) * 1000;
                 Logger.Log("Clipboard helper exited. Retrying shortly.");
@@ -63,16 +67,30 @@ internal static class PortableClipboardProcess
                     // belongs to the interactive user. Launch the helper with the
                     // logged-on user's token on the default desktop instead of
                     // inheriting SYSTEM.
-                    int pid = Launch.CreateProcessInInputDesktopSession(
+                    if (!Launch.TryCreateProcessInInputDesktopSession(
                         "\"" + PortableApplication.CurrentExecutablePath + "\"",
-                        PortableApplication.ClipboardHelperArgument, "default", 0);
-                    if (pid <= 0)
+                        PortableApplication.ClipboardHelperArgument, "default", 0,
+                        out int pid, out long expectedStartTicks) || pid <= 0)
                     {
                         throw new InvalidOperationException("The clipboard helper could not start as the logged-on user.");
                     }
 
                     child = Process.GetProcessById(pid);
+                    long actualStartTicks = TryGetStartTicks(child);
+                    if (expectedStartTicks > 0 && actualStartTicks > 0
+                        && !IsSameProcessInstance(expectedStartTicks, actualStartTicks))
+                    {
+                        // The helper exited instantly and its PID was already
+                        // reused. Never adopt (or later kill) that process.
+                        child.Dispose();
+                        child = null;
+                        throw new InvalidOperationException("The clipboard helper exited before it could be verified.");
+                    }
+
+                    childStartTicks = expectedStartTicks > 0 ? expectedStartTicks : actualStartTicks;
                 }
+                if (childStartTicks == 0) childStartTicks = TryGetStartTicks(child);
+                AssignToJob(child);
                 started = now;
                 return true;
             }
@@ -84,6 +102,36 @@ internal static class PortableClipboardProcess
         }
     }
 
+    // A window belongs to our helper only when its owning process is the exact
+    // child we launched and its caption matches. FindWindow by caption alone
+    // can return another instance's (or a squatter's) window first.
+    internal static bool IsHelperWindow(uint ownerProcessId, int childProcessId, string title) =>
+        childProcessId > 0 && ownerProcessId == (uint)childProcessId
+        && string.Equals(title, Helper.HELPER_FORM_TEXT, StringComparison.Ordinal);
+
+    // Process start times come from the same creation timestamp, so an exact
+    // match is expected; allow a small tolerance for clock rounding only. A
+    // reused PID starts seconds or more later and is rejected.
+    internal static bool IsSameProcessInstance(long expectedStartTicks, long actualStartTicks) =>
+        expectedStartTicks > 0 && actualStartTicks > 0
+        && Math.Abs(expectedStartTicks - actualStartTicks) <= 1_000_000;
+
+    private static long TryGetStartTicks(Process process)
+    {
+        try { return process.StartTime.ToUniversalTime().Ticks; }
+        catch (Exception e) when (e is InvalidOperationException
+            or System.ComponentModel.Win32Exception or NotSupportedException) { return 0; }
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lparam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lparam);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+
     internal static IntPtr Window
     {
         get
@@ -91,13 +139,128 @@ internal static class PortableClipboardProcess
             lock (Sync)
             {
                 if (child == null || child.HasExited) return IntPtr.Zero;
-                IntPtr hwnd = (IntPtr)NativeMethods.FindWindow(null, Helper.HELPER_FORM_TEXT);
-                if (hwnd == IntPtr.Zero) return IntPtr.Zero;
-                _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint owner);
-                return owner == child.Id && !child.HasExited ? hwnd : IntPtr.Zero;
+                int childId = child.Id;
+                IntPtr found = IntPtr.Zero;
+                var title = new StringBuilder(256);
+                EnumWindows((hwnd, lparam) =>
+                {
+                    _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint owner);
+                    if (owner != (uint)childId) return true;
+                    title.Clear();
+                    _ = GetWindowText(hwnd, title, title.Capacity);
+                    if (!IsHelperWindow(owner, childId, title.ToString())) return true;
+                    found = hwnd;
+                    return false;
+                }, IntPtr.Zero);
+                return found != IntPtr.Zero && !child.HasExited ? found : IntPtr.Zero;
             }
         }
     }
+
+    // Kill-on-job-close: if this process exits for any reason (watchdog
+    // Environment.Exit, crash, service stop) the job handle closes and Windows
+    // terminates the helper instead of leaving an orphan holding the clipboard.
+    // The helper also polls its parent as a fallback if assignment fails.
+    private static void AssignToJob(Process process)
+    {
+        try
+        {
+            if (job == IntPtr.Zero)
+            {
+                IntPtr created = CreateJobObject(IntPtr.Zero, null);
+                if (created == IntPtr.Zero)
+                {
+                    Logger.Log("Clipboard helper job object could not be created: "
+                        + Marshal.GetLastWin32Error());
+                    return;
+                }
+
+                var limits = new JobObjectExtendedLimitInformation
+                {
+                    BasicLimitInformation = new JobObjectBasicLimitInformation
+                    {
+                        LimitFlags = JobObjectLimitKillOnJobClose,
+                    },
+                };
+                if (!SetInformationJobObject(created, JobObjectExtendedLimitInformationClass,
+                    ref limits, (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>()))
+                {
+                    Logger.Log("Clipboard helper job limits could not be set: "
+                        + Marshal.GetLastWin32Error());
+                    _ = CloseHandle(created);
+                    return;
+                }
+
+                job = created;
+            }
+
+            if (!AssignProcessToJobObject(job, process.Handle))
+            {
+                Logger.Log("Clipboard helper could not be assigned to the job object: "
+                    + Marshal.GetLastWin32Error());
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException
+            or System.ComponentModel.Win32Exception)
+        {
+            Logger.Log("Clipboard helper job assignment failed: " + e.Message);
+        }
+    }
+
+    private const uint JobObjectLimitKillOnJobClose = 0x00002000;
+    private const int JobObjectExtendedLimitInformationClass = 9;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectBasicLimitInformation
+    {
+        internal long PerProcessUserTimeLimit;
+        internal long PerJobUserTimeLimit;
+        internal uint LimitFlags;
+        internal UIntPtr MinimumWorkingSetSize;
+        internal UIntPtr MaximumWorkingSetSize;
+        internal uint ActiveProcessLimit;
+        internal UIntPtr Affinity;
+        internal uint PriorityClass;
+        internal uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        internal ulong ReadOperationCount;
+        internal ulong WriteOperationCount;
+        internal ulong OtherOperationCount;
+        internal ulong ReadTransferCount;
+        internal ulong WriteTransferCount;
+        internal ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectExtendedLimitInformation
+    {
+        internal JobObjectBasicLimitInformation BasicLimitInformation;
+        internal IoCounters IoInfo;
+        internal UIntPtr ProcessMemoryLimit;
+        internal UIntPtr JobMemoryLimit;
+        internal UIntPtr PeakProcessMemoryUsed;
+        internal UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr securityAttributes, string name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(IntPtr job, int infoClass,
+        ref JobObjectExtendedLimitInformation info, uint infoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
 
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true)]
     private static extern IntPtr SendMessageTimeout(IntPtr hwnd, int message, IntPtr wparam, IntPtr lparam,
@@ -125,13 +288,23 @@ internal static class PortableClipboardProcess
             using var process = child;
             if (process == null) return;
             var hwnd = Window;
+            long expectedStartTicks = childStartTicks;
             child = null;
+            childStartTicks = 0;
             nextLaunch = 0;
             failures = 0;
             if (process.HasExited) return;
             if (hwnd != IntPtr.Zero) NativeMethods.PostMessage(hwnd, SharedConst.QUIT_CMD, IntPtr.Zero, IntPtr.Zero);
             if (!process.WaitForExit(1500))
             {
+                long actualStartTicks = TryGetStartTicks(process);
+                if (expectedStartTicks > 0 && actualStartTicks > 0
+                    && !IsSameProcessInstance(expectedStartTicks, actualStartTicks))
+                {
+                    Logger.Log("Clipboard helper PID was reused; not terminating the unrelated process.");
+                    return;
+                }
+
                 try
                 {
                     process.Kill();
@@ -147,6 +320,19 @@ internal static class PortableClipboardProcess
                     Logger.Log("Clipboard helper could not be terminated: " + e.Message);
                 }
             }
+        }
+    }
+
+    // Never-throwing exit-path entry point. The service-child watchdog in
+    // Program.cs (and any other Environment.Exit path) must call this first;
+    // the job object above is the backstop when it does not.
+    internal static void StopForProcessExit()
+    {
+        try { Stop(); }
+        catch (Exception e)
+        {
+            try { Logger.Log("Clipboard helper shutdown failed: " + e.Message); }
+            catch { /* The process is exiting; nothing else can be done. */ }
         }
     }
 

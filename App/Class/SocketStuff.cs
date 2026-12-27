@@ -3,7 +3,6 @@
 // See the LICENSE file in the project root for more information.
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -148,6 +147,131 @@ namespace MouseWithoutBorders.Class
         }
     }
 
+    /// <summary>
+    /// Counts invalid-handshake attempts per remote IP (not per endpoint:
+    /// rotating source ports must not reset the count), with a hard cap on
+    /// tracked addresses and expiry, so a flood from many addresses cannot
+    /// grow the table without bound. Pure/lock-guarded so it is unit-testable.
+    /// </summary>
+    internal static class FailedAttemptTracker
+    {
+        internal const int MaxEntries = 256;
+        internal const int MaxCount = 1000;
+        private static readonly TimeSpan EntryLifetime = TimeSpan.FromMinutes(10);
+        private static readonly Dictionary<string, (int Count, DateTime LastSeenUtc)> Entries = new();
+        private static readonly object EntriesLock = new();
+
+        internal static int TrackedCount
+        {
+            get
+            {
+                lock (EntriesLock)
+                {
+                    return Entries.Count;
+                }
+            }
+        }
+
+        internal static void ResetForTests()
+        {
+            lock (EntriesLock)
+            {
+                Entries.Clear();
+            }
+        }
+
+        /// <summary>Strips the port from an endpoint string, keeping the IP.</summary>
+        internal static string NormalizeIp(string remoteEndPoint)
+        {
+            if (string.IsNullOrWhiteSpace(remoteEndPoint))
+            {
+                return string.Empty;
+            }
+
+            string value = remoteEndPoint.Trim();
+            if (value.StartsWith("[", StringComparison.Ordinal))
+            {
+                int closing = value.IndexOf(']');
+                return closing > 1 ? value.Substring(1, closing - 1) : value;
+            }
+
+            int lastColon = value.LastIndexOf(':');
+            int firstColon = value.IndexOf(':');
+            // IPv4:port has exactly one colon; a bare IPv6 address has many
+            // and no port to strip.
+            return lastColon > 0 && lastColon == firstColon
+                ? value.Substring(0, lastColon)
+                : value;
+        }
+
+        internal static int Record(string remoteEndPoint, DateTime utcNow)
+        {
+            string ip = NormalizeIp(remoteEndPoint);
+            if (ip.Length == 0)
+            {
+                return 0;
+            }
+
+            lock (EntriesLock)
+            {
+                PruneExpired(utcNow);
+                if (Entries.TryGetValue(ip, out var entry))
+                {
+                    int count = Math.Min(entry.Count + 1, MaxCount);
+                    Entries[ip] = (count, utcNow);
+                    return count;
+                }
+
+                if (Entries.Count >= MaxEntries)
+                {
+                    EvictOldest();
+                }
+
+                Entries[ip] = (1, utcNow);
+                return 1;
+            }
+        }
+
+        private static void PruneExpired(DateTime utcNow)
+        {
+            List<string> expired = null;
+            foreach (var pair in Entries)
+            {
+                if (utcNow - pair.Value.LastSeenUtc > EntryLifetime)
+                {
+                    (expired ??= new List<string>()).Add(pair.Key);
+                }
+            }
+
+            if (expired != null)
+            {
+                foreach (string ip in expired)
+                {
+                    Entries.Remove(ip);
+                }
+            }
+        }
+
+        private static void EvictOldest()
+        {
+            string oldestIp = null;
+            DateTime oldest = DateTime.MaxValue;
+            foreach (var pair in Entries)
+            {
+                if (pair.Value.LastSeenUtc < oldest)
+                {
+                    oldest = pair.Value.LastSeenUtc;
+                    oldestIp = pair.Key;
+                }
+            }
+
+            if (oldestIp != null)
+            {
+                Entries.Remove(oldestIp);
+            }
+        }
+    }
+
     internal class SocketStuff
     {
         private readonly int bASE_PORT;
@@ -158,7 +282,6 @@ namespace MouseWithoutBorders.Class
         internal static bool InvalidKeyFoundOnClientSocket;
 
         internal const int CONNECT_TIMEOUT = 60000;
-        private static readonly ConcurrentDictionary<string, int> FailedAttempt = new();
 
         internal List<TcpSk> TcpSockets
         {
@@ -235,7 +358,13 @@ namespace MouseWithoutBorders.Class
                 if (Common.SocketMutex == null)
                 {
                     firstRun = true;
-                    Common.SocketMutex = new Mutex(false, $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-FF7CDABE-1015-0904-1103-24670FA5D16E");
+                    // Explicit ACL (SYSTEM + interactive users); null when the
+                    // name was squatted with a restrictive ACL, in which case
+                    // AcquireSocketMutex is a no-op instead of this instance
+                    // dying on an access-denied open.
+                    Common.SocketMutex = Common.CreateGlobalMutex(
+                        $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-FF7CDABE-1015-0904-1103-24670FA5D16E",
+                        out _);
                 }
 
                 Common.AcquireSocketMutex();
@@ -1476,12 +1605,29 @@ namespace MouseWithoutBorders.Class
                                     UpdateTcpSockets(currentTcp, SocketStatus.InvalidKey);
 
                                     string remoteEP = currentSocket.RemoteEndPoint.ToString();
+                                    int failedAttempts = FailedAttemptTracker.Record(
+                                        remoteEP, DateTime.UtcNow);
 
-                                    if (FailedAttempt.AddOrUpdate(remoteEP, 1, (key, value) => value + 1) > 10)
+                                    if (failedAttempts > 10)
                                     {
-                                        _ = FailedAttempt.AddOrUpdate(remoteEP, 0, (key, value) => 0);
-
-                                        if (Interlocked.Exchange(ref connectionLimitReported, 1) == 0)
+                                        if (Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop
+                                            || !Common.RunWithNoAdminRight)
+                                        {
+                                            // Service-launched (winlogon/default SYSTEM)
+                                            // instance: never show a dialog on the
+                                            // sign-in desktop and never quit -- a
+                                            // remote attacker must not be able to
+                                            // kill the lock-screen instance with
+                                            // invalid handshakes. Log (throttled)
+                                            // and keep serving.
+                                            if (failedAttempts == 11 || failedAttempts % 50 == 0)
+                                            {
+                                                Logger.Log($"Too many invalid connection attempts from "
+                                                    + $"[{FailedAttemptTracker.NormalizeIp(remoteEP)}] "
+                                                    + $"({failedAttempts}); ignoring on the service instance.");
+                                            }
+                                        }
+                                        else if (Interlocked.Exchange(ref connectionLimitReported, 1) == 0)
                                         {
                                             Common.DoSomethingInUIThread(() =>
                                             {
@@ -2001,6 +2147,15 @@ namespace MouseWithoutBorders.Class
                         {
                             msg += $"\r\n{Common.MachineName}{(tcp.IsClient ? "=>" : "<=")}{tcp.MachineName}:{tcp.Status}";
                         }
+                    }
+
+                    if (Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop
+                        || !Common.RunWithNoAdminRight)
+                    {
+                        // Service instance: no dialog on the sign-in desktop;
+                        // quitting is enough, the monitor relaunches it.
+                        Logger.Log(msg);
+                        return; // finally below quits; the monitor relaunches.
                     }
 
                     _ = Launch.CreateLowIntegrityProcess(

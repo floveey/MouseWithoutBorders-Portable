@@ -425,8 +425,18 @@ public sealed class Rc8SettingsTests
                     Assert.IsTrue(transfers.Visible && transfers.Enabled && form.ClientRectangle.Contains(transfers.Bounds));
                     Assert.IsTrue(form.GetChildAtPoint(new Point(transfers.Left + 3, transfers.Top + 3)) == transfers);
                     Assert.IsTrue(transfers.Width >= TextRenderer.MeasureText(transfers.Text, transfers.Font).Width + 4);
-                    Assert.IsTrue(transfers.Bottom <= tabs.DisplayRectangle.Top,
-                        $"Button covers page at {scalePercent}%: {transfers.Bounds} vs {tabs.DisplayRectangle}");
+                    // Bounds are form-relative; DisplayRectangle is
+                    // tab-control-relative. The button lives in the
+                    // language bar above the tabs, so it must end above
+                    // the tab page area and clear the language selector.
+                    Assert.IsTrue(transfers.Bottom <= tabs.Top + tabs.DisplayRectangle.Top,
+                        $"Button covers page at {scalePercent}%: {transfers.Bounds} vs tabs at {tabs.Top}+{tabs.DisplayRectangle}");
+                    var selector = Descendants(form).OfType<ComboBox>().Single(c => c.Name == "languageSelector");
+                    var selectorBounds = form.RectangleToClient(selector.RectangleToScreen(selector.ClientRectangle));
+                    Assert.IsFalse(transfers.Bounds.IntersectsWith(selectorBounds),
+                        $"Button overlaps language selector at {scalePercent}%: {transfers.Bounds} vs {selectorBounds}");
+                    Assert.IsTrue(Math.Abs(transfers.Height - selector.Height) <= 2,
+                        $"Button height should follow the language selector at {scalePercent}%: {transfers.Height} vs {selector.Height}");
                     for (int i = 0; i < tabs.TabCount; i++)
                         Assert.IsTrue(tabs.GetTabRect(i).Right + 2 <= transfers.Left,
                             $"Tab {i} touches File Transfers at {scalePercent}%: {tabs.GetTabRect(i)} vs {transfers.Bounds}");

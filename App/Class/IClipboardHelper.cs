@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
+using Microsoft.Win32.SafeHandles;
 using MouseWithoutBorders.Core;
 using Newtonsoft.Json;
 using StreamJsonRpc;
@@ -189,7 +190,7 @@ namespace MouseWithoutBorders
             var security = new PipeSecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             security.SetOwner(user);
-            security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.ReadWrite, AccessControlType.Allow));
             if (user.IsWellKnown(WellKnownSidType.LocalSystemSid))
             {
                 // Service mode: the server runs as SYSTEM while the clipboard
@@ -197,23 +198,65 @@ namespace MouseWithoutBorders
                 SecurityIdentifier interactive = InteractiveUserSid();
                 if (interactive != null && !Equals(interactive, user))
                 {
-                    security.AddAccessRule(new PipeAccessRule(interactive, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    security.AddAccessRule(new PipeAccessRule(interactive, PipeAccessRights.ReadWrite, AccessControlType.Allow));
                 }
             }
+            // One server instance at a time: the accept loop recreates it after
+            // each client, so extra instances only help a squatter.
             return NamedPipeServerStreamAcl.Create(
-                pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                pipeName, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
         }
 
         internal static void VerifyServerOwner(NamedPipeClientStream stream)
         {
             using var identity = WindowsIdentity.GetCurrent();
-            var owner = (SecurityIdentifier)stream.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+            var owner = stream.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier
+                ?? throw new UnauthorizedAccessException("The clipboard pipe owner is unavailable.");
             // In service mode the pipe server is the SYSTEM instance while this
             // helper runs as the interactive user; session and executable checks
             // in LocalSelection still apply.
             if (!Equals(owner, identity.User) && !owner.IsWellKnown(WellKnownSidType.LocalSystemSid))
                 throw new UnauthorizedAccessException("The clipboard pipe belongs to a different Windows user.");
+        }
+
+        // The pipe ACL already limits who can connect; verify the connected
+        // client's token SID as well, so a same-session process running as a
+        // different user (or a squatted pipe) is rejected before any RPC.
+        internal static bool IsAllowedClientSid(string clientSid, string ownSid, string interactiveSid) =>
+            !string.IsNullOrEmpty(clientSid)
+            && (string.Equals(clientSid, ownSid, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(clientSid, interactiveSid, StringComparison.OrdinalIgnoreCase));
+
+
+        internal static void VerifyClientSid(NamedPipeServerStream stream)
+        {
+            const uint processQueryLimitedInformation = 0x1000;
+            const uint tokenQuery = 0x0008;
+            if (!IpcNativeMethods.GetNamedPipeClientProcessId(stream.SafePipeHandle, out uint pid) || pid == 0)
+                throw new UnauthorizedAccessException("The local IPC client is unavailable.");
+            IntPtr process = IpcNativeMethods.OpenProcess(processQueryLimitedInformation, false, pid);
+            if (process == IntPtr.Zero)
+                throw new UnauthorizedAccessException("The local IPC client could not be verified.");
+            try
+            {
+                if (!IpcNativeMethods.OpenProcessToken(process, tokenQuery, out IntPtr token) || token == IntPtr.Zero)
+                    throw new UnauthorizedAccessException("The local IPC client could not be verified.");
+                try
+                {
+                    using var clientIdentity = new WindowsIdentity(token);
+                    using var ownIdentity = WindowsIdentity.GetCurrent();
+                    string ownSid = ownIdentity.User?.Value;
+                    // Service mode: server is SYSTEM, the legitimate client is
+                    // the interactive user of this session.
+                    string interactiveSid = ownIdentity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true
+                        ? InteractiveUserSid()?.Value : null;
+                    if (!IsAllowedClientSid(clientIdentity.User?.Value, ownSid, interactiveSid))
+                        throw new UnauthorizedAccessException("The local IPC client belongs to a different Windows user.");
+                }
+                finally { _ = NativeMethods.CloseHandle(token); }
+            }
+            finally { _ = NativeMethods.CloseHandle(process); }
         }
 
         private static SecurityIdentifier InteractiveUserSid()
@@ -253,6 +296,7 @@ namespace MouseWithoutBorders
                     {
                         using var server = CreateServer(pipeName);
                         await server.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+                        VerifyClientSid(server);
                         LocalSelection.VerifyClient(server, typeof(T) == typeof(ClipboardHelper));
                         using var rpc = JsonRpc.Attach(server, new T());
                         await rpc.Completion.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -261,7 +305,7 @@ namespace MouseWithoutBorders
                     catch (Exception e)
                     {
                         Logger.Log("Local IPC disconnected: " + e.Message);
-                        await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+                        await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }, cancellationToken);
@@ -274,6 +318,24 @@ namespace MouseWithoutBorders
     {
         private const string ChannelName = "MouseWithoutBorders";
         private const string RemoteObjectName = "ClipboardHelper";
+
+        // Scope the clipboard pipe to the Windows session so another session's
+        // instance (or squatter) cannot take the name first. The main instance
+        // and its helper always share a session, including service mode where
+        // the SYSTEM instance runs in the interactive session. The SettingsSync
+        // pipe keeps its historical name; its client lives outside this file.
+        internal static string PipeName(int sessionId) =>
+            ChannelName + "/session-" + sessionId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + "/" + RemoteObjectName;
+
+        private static string CurrentPipeName
+        {
+            get
+            {
+                using var self = Process.GetCurrentProcess();
+                return PipeName(self.SessionId);
+            }
+        }
 
 #if !MM_HELPER
         private static void CleanupStream()
@@ -302,7 +364,7 @@ namespace MouseWithoutBorders
                 _serverTaskCancellationSource = new CancellationTokenSource();
                 CancellationToken cancellationToken = _serverTaskCancellationSource.Token;
 
-                IpcChannel<ClipboardHelper>.StartIpcServer(ChannelName + "/" + RemoteObjectName, cancellationToken);
+                IpcChannel<ClipboardHelper>.StartIpcServer(CurrentPipeName, cancellationToken);
                 IpcChannelHelper.IpcChannelCreated = true;
             }
             catch (Exception e)
@@ -319,7 +381,7 @@ namespace MouseWithoutBorders
         {
             try
             {
-                var stream = new NamedPipeClientStream(".", ChannelName + "/" + RemoteObjectName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                var stream = new NamedPipeClientStream(".", CurrentPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                 try
                 {
                     stream.Connect(10000);
@@ -619,6 +681,21 @@ namespace MouseWithoutBorders
     }
 
 #endif
+
+    internal static class IpcNativeMethods
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern IntPtr OpenProcess(uint desiredAccess,
+            [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool OpenProcessToken(IntPtr process, uint desiredAccess, out IntPtr token);
+    }
 
     internal sealed class SharedConst
     {

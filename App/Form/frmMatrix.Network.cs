@@ -273,9 +273,11 @@ internal partial class FrmMatrix
 
     internal static string LastMovement(long stamp, long now)
     {
-        if (stamp == 0) return "none";
+        if (stamp == 0) return UiLanguage.Text("none");
         long elapsed = Math.Max(0, now - Math.Abs(stamp));
-        string age = elapsed < 1000 ? "now" : elapsed < 60000 ? $"{elapsed / 1000} s ago" : $"{elapsed / 60000} min ago";
+        string age = elapsed < 1000 ? UiLanguage.Text("now")
+            : elapsed < 60000 ? UiLanguage.Format("{0} s ago", elapsed / 1000)
+            : UiLanguage.Format("{0} min ago", elapsed / 60000);
         return (stamp > 0 ? "UDP " : "TCP ") + age;
     }
 
@@ -283,7 +285,10 @@ internal partial class FrmMatrix
         delay > 70 || rtt > 150 ? "Slow"
         : rtt > 50 || jitter > 15 || peak > 70 || p99 is > 100 || loss is >= 5 || fallback ? "Variable" : "Good";
 
-    internal static string Summary(ProbeHistory.Snapshot rtt) =>
-        $"Median {rtt.Percentile(50):N1} ms     P95 {rtt.Percentile(95):N1} ms     P99 {rtt.Percentile(99):N1} ms     {rtt.Matched} replies";
+    // Read aloud as the latency plot's accessible description and shown in
+    // the network summary, so it follows the UI language like the rest.
+    internal static string Summary(ProbeHistory.Snapshot rtt) => UiLanguage.Format(
+        "Median {0:N1} ms     P95 {1:N1} ms     P99 {2:N1} ms     {3} replies",
+        rtt.Percentile(50), rtt.Percentile(95), rtt.Percentile(99), rtt.Matched);
 
 }

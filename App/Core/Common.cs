@@ -14,7 +14,9 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -259,65 +261,200 @@ internal static class Common
 
     internal static Mutex SocketMutex { get; set; } // Synchronization between MouseWithoutBorders running in different desktops
 
-    // TODO: For telemetry only, to be removed.
-    private static int socketMutexBalance;
+    // How many times this process successfully acquired SocketMutex. Only a
+    // successful WaitOne counts: a timeout must not be recorded as ownership,
+    // or the matching release throws / releases somebody else's hold.
+    private static int socketMutexHoldCount;
+
+    /// <summary>
+    /// Creates/opens a Global named mutex with an explicit ACL (SYSTEM and
+    /// administrators full, interactive users modify/synchronize) instead of
+    /// the creator's default DACL. Without this, whichever copy creates the
+    /// object first decides who else may open it: a low-privilege process can
+    /// pre-create ("squat") the name with a restrictive ACL and every later
+    /// SYSTEM/interactive instance fails to open it. Returns null when an
+    /// existing object cannot be opened (squatted); callers then continue
+    /// without the guard rather than dying.
+    /// </summary>
+    internal static Mutex CreateGlobalMutex(string name, out bool createdNew)
+    {
+        createdNew = false;
+        try
+        {
+            var security = new MutexSecurity();
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                MutexRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                MutexRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
+                MutexRights.Modify | MutexRights.Synchronize, AccessControlType.Allow));
+            return MutexAcl.Create(false, name, out createdNew, security);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException
+            or WaitHandleCannotBeOpenedException)
+        {
+            Logger.Log($"Cannot open global mutex {name} (already exists with a "
+                + $"restrictive ACL?): {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Event counterpart of <see cref="CreateGlobalMutex"/>.</summary>
+    internal static EventWaitHandle CreateGlobalEvent(string name, out bool createdNew)
+    {
+        createdNew = false;
+        try
+        {
+            var security = new EventWaitHandleSecurity();
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
+                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize,
+                AccessControlType.Allow));
+            return EventWaitHandleAcl.Create(
+                false, EventResetMode.ManualReset, name, out createdNew, security);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException
+            or WaitHandleCannotBeOpenedException)
+        {
+            Logger.Log($"Cannot open global event {name} (already exists with a "
+                + $"restrictive ACL?): {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Owner SID of a named wait handle, or null when it cannot be read.
+    /// Used to tell a genuine second instance (SYSTEM / administrator / this
+    /// user) from a squatted name owned by somebody else.
+    /// </summary>
+    internal static SecurityIdentifier GetWaitHandleOwner(WaitHandle handle)
+    {
+        try
+        {
+            ObjectSecurity security = handle switch
+            {
+                Mutex mutex => mutex.GetAccessControl(),
+                EventWaitHandle eventHandle => eventHandle.GetAccessControl(),
+                _ => null,
+            };
+            return security?.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException
+            or InvalidOperationException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    internal static bool IsTrustedNamedObjectOwner(SecurityIdentifier owner)
+    {
+        if (owner == null)
+        {
+            return false;
+        }
+
+        if (owner.Equals(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null))
+            || owner.Equals(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)))
+        {
+            return true;
+        }
+
+        using var identity = WindowsIdentity.GetCurrent();
+        return owner.Equals(identity.User);
+    }
 
     internal static void ReleaseSocketMutex()
     {
-        if (SocketMutex != null)
-        {
-            Logger.LogDebug("SOCKET MUTEX BEGIN RELEASE.");
-
-            try
-            {
-                _ = Interlocked.Decrement(ref socketMutexBalance);
-                SocketMutex.ReleaseMutex();
-            }
-            catch (ApplicationException e)
-            {
-                // The current thread does not own the mutex, the thread acquired it will own it.
-                Logger.TelemetryLogTrace($"{nameof(ReleaseSocketMutex)}: {e.Message}. {Thread.CurrentThread.ManagedThreadId}/{UIThreadID}.", SeverityLevel.Warning);
-            }
-
-            Logger.LogDebug("SOCKET MUTEX RELEASED.");
-        }
-        else
+        if (SocketMutex == null)
         {
             Logger.LogDebug("SOCKET MUTEX NULL.");
+            return;
         }
+
+        Logger.LogDebug("SOCKET MUTEX BEGIN RELEASE.");
+        if (Volatile.Read(ref socketMutexHoldCount) <= 0)
+        {
+            // Never acquired (wait timed out or the mutex was squatted):
+            // releasing would throw or, worse, be mistaken for ownership.
+            Logger.LogDebug("SOCKET MUTEX NOT HELD; NOT RELEASING.");
+            return;
+        }
+
+        try
+        {
+            SocketMutex.ReleaseMutex();
+            _ = Interlocked.Decrement(ref socketMutexHoldCount);
+        }
+        catch (ApplicationException e)
+        {
+            // The current thread does not own the mutex, the thread acquired it will own it.
+            Logger.TelemetryLogTrace($"{nameof(ReleaseSocketMutex)}: {e.Message}. {Thread.CurrentThread.ManagedThreadId}/{UIThreadID}.", SeverityLevel.Warning);
+        }
+
+        Logger.LogDebug("SOCKET MUTEX RELEASED.");
     }
 
     internal static void AcquireSocketMutex()
     {
-        if (SocketMutex != null)
+        if (SocketMutex == null)
         {
-            Logger.LogDebug("SOCKET MUTEX BEGIN WAIT.");
-            int waitTimeout = 60000; // TcpListener.Stop may take very long to complete for some reason.
+            Logger.LogDebug("SOCKET MUTEX NULL.");
+            return;
+        }
 
-            int socketMutexBalance = int.MinValue;
-
-            bool acquireMutex = ExecuteAndTrace(
-                "Waiting for sockets to close",
-                () =>
-                {
-                    socketMutexBalance = Interlocked.Increment(ref Common.socketMutexBalance);
-                    _ = SocketMutex.WaitOne(waitTimeout); // The app now requires .Net 4.0. Note: .Net20RTM does not have the one-parameter version of the API.
-                },
-                TimeSpan.FromSeconds(5));
-
-            // Took longer than expected.
-            if (!acquireMutex)
+        Logger.LogDebug("SOCKET MUTEX BEGIN WAIT.");
+        int waitTimeout = 60000; // TcpListener.Stop may take very long to complete for some reason.
+        bool acquired = false;
+        bool abandoned = false;
+        bool acquireMutex = ExecuteAndTrace(
+            "Waiting for sockets to close",
+            () =>
             {
-                Process[] ps = Process.GetProcessesByName(Common.BinaryName);
-                Logger.TelemetryLogTrace($"Balance: {socketMutexBalance}, Active: {WinAPI.IsMyDesktopActive()}, Sid/Console: {Process.GetCurrentProcess().SessionId}/{NativeMethods.WTSGetActiveConsoleSessionId()}, Desktop/Input: {WinAPI.GetMyDesktop()}/{WinAPI.GetInputDesktop()}, count: {ps?.Length}.", SeverityLevel.Warning);
-            }
+                try
+                {
+                    acquired = SocketMutex.WaitOne(waitTimeout);
+                }
+                catch (AbandonedMutexException)
+                {
+                    // The previous owner died holding it; ownership passes to us.
+                    acquired = true;
+                    abandoned = true;
+                }
+            },
+            TimeSpan.FromSeconds(5));
 
-            Logger.LogDebug("SOCKET MUTEX ENDED.");
+        if (acquired)
+        {
+            _ = Interlocked.Increment(ref socketMutexHoldCount);
+            if (abandoned)
+            {
+                Logger.Log("Socket mutex was abandoned by its previous owner; ownership taken.");
+            }
         }
         else
         {
-            Logger.LogDebug("SOCKET MUTEX NULL.");
+            // Timed out: another desktop instance (or a squatter holding the
+            // name) still owns it. Proceeding as if we owned it corrupts the
+            // release accounting; log loudly and continue unguarded.
+            Process[] ps = Process.GetProcessesByName(Common.BinaryName);
+            Logger.TelemetryLogTrace($"Socket mutex wait timed out after {waitTimeout} ms; continuing without owning it. Active: {WinAPI.IsMyDesktopActive()}, Sid/Console: {Process.GetCurrentProcess().SessionId}/{NativeMethods.WTSGetActiveConsoleSessionId()}, Desktop/Input: {WinAPI.GetMyDesktop()}/{WinAPI.GetInputDesktop()}, count: {ps?.Length}.", SeverityLevel.Warning);
         }
+
+        if (!acquireMutex)
+        {
+            Logger.LogDebug("Socket mutex acquisition took longer than expected.");
+        }
+
+        Logger.LogDebug("SOCKET MUTEX ENDED.");
     }
 
     internal static bool BlockingUI { get; private set; }

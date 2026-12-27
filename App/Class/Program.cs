@@ -73,6 +73,9 @@ namespace MouseWithoutBorders.Class
                 PortableApplication.SetSettingsPathOverride(prefsOverride);
             }
 
+            PortableApplication.InstallGlobalExceptionHandlers(
+                allowDialogs: !(startupArgs.Length > 1 && startupArgs[1] != null
+                    && !startupArgs[1].Trim().StartsWith("--", StringComparison.Ordinal)));
             string desktopArgument = startupArgs.Length > 1 && startupArgs[1] != null
                 && !startupArgs[1].Trim().StartsWith("--", StringComparison.Ordinal)
                 ? startupArgs[1].Trim()
@@ -309,6 +312,9 @@ namespace MouseWithoutBorders.Class
             return 0;
         }
 
+        internal static string SettingsSyncPipeName() =>
+            $"MouseWithoutBorders/session-{Process.GetCurrentProcess().SessionId}/SettingsSync";
+
         private interface ISettingsSyncHelper
         {
             [JsonObject(MemberSerialization.OptIn)]
@@ -444,7 +450,7 @@ namespace MouseWithoutBorders.Class
             var serverTaskCancellationSource = new CancellationTokenSource();
             CancellationToken cancellationToken = serverTaskCancellationSource.Token;
 
-            IpcChannel<SettingsSyncHelper>.StartIpcServer("MouseWithoutBorders/SettingsSync", cancellationToken);
+            IpcChannel<SettingsSyncHelper>.StartIpcServer(SettingsSyncPipeName(), cancellationToken);
         }
 
         internal static void StartInputCallbackThread()
@@ -501,6 +507,7 @@ namespace MouseWithoutBorders.Class
                             {
                                 Logger.Log("Service mode is off or disabled by policy; "
                                     + "the service-launched instance is exiting.");
+                                PortableApplication.StopClipboardHelperForExit();
                                 Environment.Exit(0);
                             }
                         }
@@ -532,25 +539,56 @@ namespace MouseWithoutBorders.Class
             // whose command line positively identifies them as neither the service
             // nor the winlogon instance; an interactive copy just notifies the
             // service, whose monitor relaunches whatever is missing.
+            if (PowerToys.GPOWrapper.GPOWrapper.GetConfiguredMwbAllowServiceModeValue()
+                == PowerToys.GPOWrapper.GpoRuleConfigured.Disabled)
+            {
+                // Same policy rule as the settings getter, the monitor and the
+                // service start path.
+                Logger.Log("Service mode is disabled by policy; not restarting desktop instances.");
+                return;
+            }
+
             if (!Common.RunWithNoAdminRight && !string.IsNullOrEmpty(Common.BinaryName))
             {
                 try
                 {
                     using Process me = Process.GetCurrentProcess();
+                    // Never terminate ourselves or an ancestor (the service
+                    // monitor that launched this instance is our parent).
+                    var excluded = ServiceMode.BuildSweepExclusionSet(
+                        me.Id, 0, ServiceHost.GetAncestorProcessIds(me.Id));
                     foreach (Process pp in Process.GetProcessesByName(Common.BinaryName))
                     {
                         using (pp)
                         {
-                            if (pp.Id == me.Id)
+                            if (ServiceMode.IsExcludedFromSweep(pp.Id, excluded))
                             {
                                 continue;
                             }
 
                             string commandLine = ServiceHost.TryGetProcessCommandLine(pp.Id);
-                            if (!ServiceMode.ShouldTerminateOnServiceRestart(pp.Id, me.Id, commandLine))
+                            int peerSessionId;
+                            try
+                            {
+                                peerSessionId = pp.SessionId;
+                            }
+                            catch (Exception e) when (e is InvalidOperationException or Win32Exception)
+                            {
+                                continue;
+                            }
+
+                            // Same session, this executable, same preferences:
+                            // a same-named copy in another session (fast user
+                            // switching/RDP) or another portable folder is not
+                            // ours to terminate.
+                            if (!ServiceMode.ShouldTerminateOnServiceRestart(
+                                    pp.Id, me.Id, commandLine,
+                                    peerSessionId, me.SessionId,
+                                    Application.ExecutablePath,
+                                    PortableApplication.CurrentSettingsPath))
                             {
                                 Logger.LogDebug(
-                                    $"Not terminating process {pp.Id}: service, winlogon or unknown command line.");
+                                    $"Not terminating process {pp.Id}: service, winlogon, other session/path/preferences or unknown command line.");
                                 continue;
                             }
 

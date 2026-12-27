@@ -4,12 +4,15 @@
 #if PORTABLE_SINGLE_FILE
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 using Microsoft.PowerToys.Settings.UI.Library;
@@ -72,6 +75,9 @@ internal static class PortableApplication
 
     internal static bool PrepareFirstLaunch()
     {
+        // Earliest point this file controls; Program.Main should also call
+        // InstallGlobalExceptionHandlers first thing for full coverage.
+        InstallGlobalExceptionHandlers(allowDialogs: !IsServiceLaunchedInstance);
         if (IsServiceLaunchedInstance)
         {
             // The service only launches instances for an existing preferences file
@@ -165,6 +171,88 @@ internal static class PortableApplication
             }
         }
     }
+
+    private static int globalExceptionHandlersInstalled;
+    private static readonly object ExceptionReportSync = new();
+    private static readonly Dictionary<string, long> LastExceptionReport = new();
+    internal const long ExceptionReportCooldownMilliseconds = 60_000;
+
+    // A failing UI timer throws on every tick. Report each distinct exception
+    // at most once per cooldown so it cannot stack modal dialogs (or flood
+    // the log) while the app keeps running.
+    internal static bool ShouldReportException(string signature, long nowMilliseconds)
+    {
+        if (string.IsNullOrEmpty(signature)) signature = "unknown";
+        lock (ExceptionReportSync)
+        {
+            if (LastExceptionReport.TryGetValue(signature, out long last)
+                && nowMilliseconds - last < ExceptionReportCooldownMilliseconds)
+            {
+                return false;
+            }
+
+            if (LastExceptionReport.Count > 128) LastExceptionReport.Clear();
+            LastExceptionReport[signature] = nowMilliseconds;
+            return true;
+        }
+    }
+
+    internal static string ExceptionSignature(Exception exception) =>
+        exception == null ? "unknown"
+        : exception.GetType().FullName + "|" + exception.Message;
+
+    // Global exception backstop. Idempotent; safe to call from Program.Main
+    // (preferred, before any form exists), PrepareFirstLaunch, or the helper.
+    // Dialogs are suppressed for service-launched instances and the helper,
+    // where nobody could dismiss them.
+    internal static void InstallGlobalExceptionHandlers(bool allowDialogs = true)
+    {
+        if (Interlocked.Exchange(ref globalExceptionHandlersInstalled, 1) != 0) return;
+        try { Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException); }
+        catch (InvalidOperationException) { /* A form already exists; handlers below still apply. */ }
+
+        Application.ThreadException += (_, e) =>
+        {
+            try
+            {
+                if (!ShouldReportException(ExceptionSignature(e.Exception), Environment.TickCount64)) return;
+                Logger.Log(e.Exception);
+                if (allowDialogs && !IsServiceLaunchedInstance)
+                {
+                    _ = MessageBox.Show(
+                        UiLanguage.Text("Mouse Without Borders hit an unexpected error and will keep running. Details were written to the log.")
+                        + "\r\n\r\n" + e.Exception.Message,
+                        UiLanguage.Text("Mouse Without Borders"),
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            catch { /* The backstop itself must never throw. */ }
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            try
+            {
+                if (e.ExceptionObject is Exception exception) Logger.Log(exception);
+                StopClipboardHelperForExit();
+            }
+            catch { /* The process is going down either way. */ }
+        };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            try
+            {
+                if (ShouldReportException(ExceptionSignature(e.Exception), Environment.TickCount64))
+                    Logger.Log(e.Exception);
+                e.SetObserved();
+            }
+            catch { /* The backstop itself must never throw. */ }
+        };
+    }
+
+    // Exit-path entry point for the service-child watchdog in Program.cs:
+    // call this immediately before Environment.Exit so the clipboard helper
+    // is stopped instead of orphaned. Never throws.
+    internal static void StopClipboardHelperForExit() => PortableClipboardProcess.StopForProcessExit();
 
     internal static bool IsStartWithWindowsEnabled() => IsStartWithWindowsEnabled(CurrentExecutablePath);
 

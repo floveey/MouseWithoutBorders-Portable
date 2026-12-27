@@ -2,17 +2,46 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
 using Microsoft.PowerToys.Settings.UI.Library;
 
 namespace MouseWithoutBorders.Core;
 
-/// <summary>Validates complete documents before replacing any live preferences.</summary>
+/// <summary>
+/// Validates complete documents before replacing any live preferences, and
+/// serializes writers across processes (the interactive copy and the
+/// SYSTEM service-launched instances share one prefs file).
+///
+/// Cross-process exclusion uses a sibling lock file (<c>&lt;prefs&gt;.lock</c>,
+/// opened with <see cref="FileShare.None"/>) rather than a named mutex: a
+/// <c>Global\</c> mutex needs SeCreateGlobalPrivilege, which a standard user
+/// does not hold, while the lock file inherits the prefs folder ACL that both
+/// the user and SYSTEM can already write. The lock file is empty, holds no
+/// secrets, and is deliberately never deleted (deleting it while another
+/// process waits to open it would break the exclusion).
+/// </summary>
 internal static class PortableSettingsStore
 {
-    private static readonly object FileLock = new();
+    // Fields where a stale in-memory snapshot must never resurrect an old
+    // value over a newer on-disk one. On a both-sides-changed conflict the
+    // disk value wins unless this process explicitly modified the field
+    // (see Settings.MarkExplicitField). Names are JSON property names,
+    // matched case-insensitively, at both the document and properties level.
+    private static readonly HashSet<string> DiskWinsOnConflict = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "UseService",
+        "Language",
+        "SecurityKey",
+        "MachineMatrixString",
+        "appMode",
+        "liteInstall",
+    };
 
     private static bool TryGetProperty(JsonElement element, string name, out JsonElement value)
     {
@@ -30,7 +59,93 @@ internal static class PortableSettingsStore
         return found;
     }
 
-    internal static MouseWithoutBordersSettings Read(string path) => Parse(File.ReadAllText(path));
+    /// <summary>
+    /// Shared interpretation of the UseService flag for the settings side and
+    /// the service monitor (ServiceHost.ReadUseServiceState can delegate
+    /// here), so both agree on hand-edited files:
+    /// property names are case-insensitive at every level, the last duplicate
+    /// wins (matching the deserializer), a missing <c>properties</c> object or
+    /// missing <c>UseService</c> field means the default (disabled), and the
+    /// value may be a plain boolean or a <c>{"value": bool}</c> wrapper.
+    /// Returns null when the document cannot be interpreted at all (invalid
+    /// JSON or a non-boolean UseService value): callers must treat that as
+    /// "unavailable / keep current state", never as an explicit off.
+    /// </summary>
+    internal static bool? TryParseUseService(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return TryReadUseService(document.RootElement);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>File variant of <see cref="TryParseUseService"/>; null also covers a missing/locked file.</summary>
+    internal static bool? TryReadUseService(string path)
+    {
+        try
+        {
+            return TryParseUseService(ReadAllTextShared(path));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    private static bool? TryReadUseService(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        if (!TryGetProperty(root, "properties", out var properties))
+        {
+            return false;
+        }
+
+        if (properties.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        if (!TryGetProperty(properties, "UseService", out var useService))
+        {
+            return false;
+        }
+
+        if (useService.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return useService.GetBoolean();
+        }
+
+        if (useService.ValueKind == JsonValueKind.Object
+            && TryGetProperty(useService, "value", out var value)
+            && value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return value.GetBoolean();
+        }
+
+        return null;
+    }
+
+    internal static MouseWithoutBordersSettings Read(string path) => Parse(ReadAllTextShared(path));
+
+    // Open with full sharing so a concurrent atomic replace (or an editor
+    // holding the file) does not fail the read.
+    private static string ReadAllTextShared(string path)
+    {
+        using var stream = new FileStream(
+            path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
 
     internal static MouseWithoutBordersSettings Parse(string json)
     {
@@ -95,60 +210,351 @@ internal static class PortableSettingsStore
         }
     }
 
-    internal static void Write(string path, string json)
+    private static string Canonicalize(string json) =>
+        JsonSerializer.Serialize(Parse(json), SettingsUtils.SerializerOptions);
+
+    /// <summary>
+    /// Three-way, field-level merge of a preferences document.
+    /// <paramref name="baseJson"/> is the last document this process knows was
+    /// on disk, <paramref name="oursJson"/> the snapshot being saved, and
+    /// <paramref name="diskJson"/> the document currently on disk (possibly
+    /// written by another instance or a hand edit). Per field, at the document
+    /// level and inside <c>properties</c>:
+    /// unchanged by us -&gt; disk value; unchanged on disk -&gt; our value;
+    /// changed by both to the same value -&gt; that value; changed by both
+    /// differently -&gt; our value, except the disk-wins fields (UseService,
+    /// Language, SecurityKey, MachineMatrixString, appMode, liteInstall),
+    /// where the disk value wins unless the field is listed in
+    /// <paramref name="explicitFields"/> (this process deliberately set it
+    /// since the base document). A null base means this process has no known
+    /// disk state: our document wins except disk-wins fields, which still
+    /// come from disk unless explicit. All inputs are parsed and
+    /// re-serialized first, so casing, plain-vs-wrapped booleans, missing
+    /// fields (constructor defaults) and formatting never look like changes.
+    /// Returns the canonical merged document.
+    /// </summary>
+    internal static string MergeDocuments(
+        string baseJson, string oursJson, string diskJson, IReadOnlyCollection<string> explicitFields)
     {
-        _ = Parse(json);
-        lock (FileLock)
+        var ours = JsonNode.Parse(Canonicalize(oursJson))!.AsObject();
+        var disk = JsonNode.Parse(Canonicalize(diskJson))!.AsObject();
+        var baseline = baseJson == null ? null : JsonNode.Parse(Canonicalize(baseJson))!.AsObject();
+        var explicitSet = new HashSet<string>(
+            explicitFields ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+
+        var merged = MergeObject(baseline, ours, disk, explicitSet, isProperties: false);
+        return Canonicalize(merged.ToJsonString());
+    }
+
+    private static JsonObject MergeObject(
+        JsonObject baseline, JsonObject ours, JsonObject disk,
+        HashSet<string> explicitSet, bool isProperties)
+    {
+        var result = new JsonObject();
+        var keys = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var source in new[] { disk, ours, baseline })
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-            string temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
+            if (source == null)
             {
-                File.WriteAllText(temporaryPath, json);
+                continue;
+            }
+
+            foreach (var pair in source)
+            {
+                if (seen.Add(pair.Key))
+                {
+                    keys.Add(pair.Key);
+                }
+            }
+        }
+
+        foreach (string key in keys)
+        {
+            JsonNode baseValue = GetNode(baseline, key);
+            JsonNode ourValue = GetNode(ours, key);
+            JsonNode diskValue = GetNode(disk, key);
+
+            // The properties object merges one level deeper, field by field.
+            if (!isProperties
+                && string.Equals(key, "properties", StringComparison.OrdinalIgnoreCase)
+                && ourValue is JsonObject ourProperties
+                && diskValue is JsonObject diskProperties)
+            {
+                result[key] = MergeObject(
+                    baseValue as JsonObject, ourProperties, diskProperties, explicitSet, isProperties: true);
+                continue;
+            }
+
+            JsonNode chosen;
+            if (baseline == null)
+            {
+                // No known disk state: ours wins, except disk-wins fields.
+                chosen = DiskWinsOnConflict.Contains(key) && !explicitSet.Contains(key)
+                    ? diskValue ?? ourValue
+                    : ourValue ?? diskValue;
+            }
+            else if (NodesEqual(ourValue, baseValue))
+            {
+                chosen = diskValue;
+            }
+            else if (NodesEqual(diskValue, baseValue) || NodesEqual(ourValue, diskValue))
+            {
+                chosen = ourValue;
+            }
+            else
+            {
+                // Both sides changed the field to different values.
+                chosen = DiskWinsOnConflict.Contains(key) && !explicitSet.Contains(key)
+                    ? diskValue
+                    : ourValue;
+            }
+
+            if (chosen != null)
+            {
+                result[key] = chosen.DeepClone();
+            }
+        }
+
+        return result;
+    }
+
+    private static JsonNode GetNode(JsonObject source, string key)
+    {
+        if (source == null)
+        {
+            return null;
+        }
+
+        foreach (var pair in source)
+        {
+            if (string.Equals(pair.Key, key, StringComparison.OrdinalIgnoreCase))
+            {
+                return pair.Value;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool NodesEqual(JsonNode left, JsonNode right) =>
+        left == null ? right == null : right != null && JsonNode.DeepEquals(left, right);
+
+    /// <summary>
+    /// Unconditional overwrite (install/first-launch flows that already read
+    /// and decided the whole document), still cross-process locked and still
+    /// self-healing over a corrupt existing file. Returns the canonical
+    /// document actually written.
+    /// </summary>
+    internal static string Write(string path, string json) =>
+        WriteCore(path, baseJson: null, oursJson: json, explicitFields: null, merge: false);
+
+    /// <summary>
+    /// Save <paramref name="oursJson"/> merged against whatever is on disk
+    /// now (see <see cref="MergeDocuments"/>), under the cross-process lock,
+    /// so an older snapshot from this process cannot resurrect stale values
+    /// over another instance's newer edit. If the existing file is corrupt,
+    /// it is preserved as the single <c>.corrupt-*</c> backup (older corrupt
+    /// backups, which are extra copies of the security key, are pruned) and
+    /// the new document is written anyway: a damaged file must never make
+    /// saving — including turning service mode off — permanently impossible.
+    /// Returns the canonical document actually written, which the caller
+    /// should adopt as its new base/in-memory state.
+    /// </summary>
+    internal static string WriteMerged(
+        string path, string baseJson, string oursJson, IReadOnlyCollection<string> explicitFields) =>
+        WriteCore(path, baseJson, oursJson, explicitFields, merge: true);
+
+    private static string WriteCore(
+        string path, string baseJson, string oursJson,
+        IReadOnlyCollection<string> explicitFields, bool merge)
+    {
+        // Validate (and canonicalize) our document before touching the disk.
+        string ours = Canonicalize(oursJson);
+        using var crossProcessLock = CrossProcessLock.Acquire(path);
+
+        string finalDocument = ours;
+        bool replaceExisting = false;
+        if (File.Exists(path))
+        {
+            string diskJson = TryReadValidDocument(path);
+            if (diskJson == null)
+            {
+                // Corrupt existing file: preserve it as the one .corrupt
+                // backup and heal by writing the new document. The previous
+                // .bak (last known good) is left untouched. The file may also
+                // have been deleted since the Exists check; then there is
+                // simply nothing to preserve.
                 if (File.Exists(path))
                 {
-                    // Never turn a damaged external edit into the last-known-good backup.
-                    _ = Read(path);
-                    File.Replace(temporaryPath, path, path + ".bak");
-                }
-                else
-                {
-                    File.Move(temporaryPath, path);
+                    string corruptPath = path + ".corrupt-" + Guid.NewGuid().ToString("N");
+                    File.Move(path, corruptPath);
+                    PruneCorruptBackups(path, keep: corruptPath);
                 }
             }
-            finally
+            else
             {
-                if (File.Exists(temporaryPath))
+                replaceExisting = true;
+                if (merge)
                 {
-                    File.Delete(temporaryPath);
+                    finalDocument = MergeDocuments(baseJson, ours, diskJson, explicitFields);
                 }
             }
+        }
+
+        string temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporaryPath, finalDocument);
+            if (replaceExisting)
+            {
+                // The replaced (valid) disk document becomes the .bak.
+                File.Replace(temporaryPath, path, path + ".bak");
+            }
+            else
+            {
+                File.Move(temporaryPath, path);
+            }
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
+        }
+
+        return finalDocument;
+    }
+
+    // Returns the raw document if it parses as valid preferences, else null.
+    // Retries briefly first: an external editor may be mid-write, and its
+    // finished edit must not be mistaken for corruption and moved aside.
+    private static string TryReadValidDocument(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                string json = ReadAllTextShared(path);
+                _ = Parse(json);
+                return json;
+            }
+            catch (InvalidDataException)
+            {
+                if (attempt >= 2)
+                {
+                    return null;
+                }
+
+                Thread.Sleep(100);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+        }
+    }
+
+    // Keep only the newest .corrupt-* backup; older ones are stale extra
+    // copies of the security key. Best effort: a locked leftover is pruned
+    // on the next heal/restore instead of failing the save.
+    private static void PruneCorruptBackups(string path, string keep)
+    {
+        try
+        {
+            string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
+            string pattern = Path.GetFileName(path) + ".corrupt-*";
+            foreach (string candidate in Directory.GetFiles(directory, pattern))
+            {
+                if (!string.Equals(candidate, keep, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        File.Delete(candidate);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
     internal static void RestoreBackup(string path)
     {
-        lock (FileLock)
+        using var crossProcessLock = CrossProcessLock.Acquire(path);
+        string json = ReadAllTextShared(path + ".bak");
+        _ = Parse(json);
+        string temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        string corruptPath = null;
+        try
         {
-            string json = File.ReadAllText(path + ".bak");
-            _ = Parse(json);
-            string temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
+            File.WriteAllText(temporaryPath, json);
+            if (File.Exists(path))
             {
-                File.WriteAllText(temporaryPath, json);
-                if (File.Exists(path))
-                {
-                    File.Replace(temporaryPath, path, path + ".corrupt-" + Guid.NewGuid().ToString("N"));
-                }
-                else
-                {
-                    File.Move(temporaryPath, path);
-                }
+                corruptPath = path + ".corrupt-" + Guid.NewGuid().ToString("N");
+                File.Replace(temporaryPath, path, corruptPath);
             }
-            finally
+            else
             {
-                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+                File.Move(temporaryPath, path);
             }
         }
+        finally
+        {
+            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+        }
+
+        if (corruptPath != null)
+        {
+            PruneCorruptBackups(path, keep: corruptPath);
+        }
+    }
+
+    /// <summary>
+    /// Advisory cross-process lock on a sibling <c>.lock</c> file. Held only
+    /// for the read-merge-replace critical section. Acquisition retries for
+    /// up to ~10 seconds (a writer's critical section is milliseconds; the
+    /// corrupt-retry pause is the longest hold), then fails the save loudly
+    /// instead of writing unlocked.
+    /// </summary>
+    private sealed class CrossProcessLock : IDisposable
+    {
+        private readonly FileStream _stream;
+
+        private CrossProcessLock(FileStream stream) => _stream = stream;
+
+        internal static CrossProcessLock Acquire(string prefsPath)
+        {
+            string fullPath = Path.GetFullPath(prefsPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            string lockPath = fullPath + ".lock";
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (true)
+            {
+                try
+                {
+                    return new CrossProcessLock(new FileStream(
+                        lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
+                }
+                catch (IOException) when (DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(50);
+                }
+                catch (UnauthorizedAccessException) when (DateTime.UtcNow < deadline)
+                {
+                    // Another instance (e.g. SYSTEM) may have just created the
+                    // lock file; its ACL settles with the folder inheritance.
+                    // A genuinely unwritable folder still fails after the deadline.
+                    Thread.Sleep(50);
+                }
+            }
+        }
+
+        public void Dispose() => _stream.Dispose();
     }
 }

@@ -23,6 +23,7 @@ internal partial class FrmMatrix
     private CheckBox checkBoxEnableKeyboardShortcuts;
     private CheckBox checkBoxMouseEdgeSwitching;
     private ComboBox languageSelector;
+    private FlowLayoutPanel languagePanel;
     private bool refreshingLanguage;
     private bool ensuringOtherOptionsFit;
     private bool portableMachineTilesConfigured;
@@ -40,6 +41,18 @@ internal partial class FrmMatrix
             textBoxEnc,
             UiLanguage.Format("Use the same key on every machine. You can type your own key ({0}+ characters) or click New Key for an easy-to-type {1}-character key. Short custom keys are less secure.",
                 Core.Encryption.MinimumKeyLength, Core.Encryption.GeneratedKeyLength));
+
+        ConfigurePairingGuide();
+        if (SystemInformation.HighContrast)
+        {
+            // The Designer paints tab pages a fixed light beige, which hides
+            // light high-contrast text; use system colors instead.
+            foreach (TabPage page in tabControlSetting.TabPages)
+            {
+                page.BackColor = SystemColors.Control;
+                page.ForeColor = SystemColors.ControlText;
+            }
+        }
 
         ConfigurePortableOtherOptions();
         ConfigurePortableShortcutControls();
@@ -83,9 +96,34 @@ internal partial class FrmMatrix
         }
     }
 
+    // First-pairing guidance where the key is entered, not only in a
+    // tooltip: the same key on every PC is the step new users miss.
+    private void ConfigurePairingGuide()
+    {
+        var guide = new Label
+        {
+            Name = "pairingGuide",
+            AutoSize = false,
+            AutoEllipsis = true,
+            ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : SystemColors.GrayText,
+            Text = "Pairing: use the same security key on every PC, then click Apply.",
+        };
+        toolTip.SetToolTip(guide,
+            "Generate the key on one PC with New Key, type exactly the same key on every other PC, then click Apply on each PC. If the keys differ, the other PC shows as Key mismatch and will not connect.");
+        void Place()
+        {
+            int width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - 14);
+            guide.SetBounds(7, groupBoxKeySetup.ClientSize.Height - guide.Font.Height - 4, width, guide.Font.Height + 2);
+        }
+
+        groupBoxKeySetup.Controls.Add(guide);
+        groupBoxKeySetup.SizeChanged += (_, _) => Place();
+        Place();
+    }
+
     private void InitializeLanguageSelector()
     {
-        var panel = new FlowLayoutPanel
+        var panel = languagePanel = new FlowLayoutPanel
         {
             Name = "languagePanel",
             Dock = DockStyle.Top,
@@ -134,6 +172,7 @@ internal partial class FrmMatrix
         };
         panel.Controls.Add(label);
         panel.Controls.Add(languageSelector);
+        panel.SizeChanged += (_, _) => arrangeFileTransfersButton?.Invoke();
         Controls.Add(panel);
         panel.SendToBack();
         Height += panel.Height;
@@ -271,7 +310,16 @@ internal partial class FrmMatrix
                 aboutVersionLabel.Text = AboutVersionText();
             }
 
+            UiLanguage.ForgetOriginal(this);
             UiLanguage.Apply(this, toolTip);
+            // The title embeds the version, so it has no translation-table
+            // entry; regenerate it (after Apply, which would restore the
+            // remembered English caption) and keep any unsaved suffix.
+            string unsavedSuffix = UiLanguage.Text(" (preferences could not be saved)");
+            bool unsaved = Text.EndsWith(unsavedSuffix, StringComparison.Ordinal)
+                || Text.EndsWith(" (preferences could not be saved)", StringComparison.Ordinal);
+            Text = Application.ProductName + " " + Application.ProductVersion + " - " + UiLanguage.Text("Settings")
+                + (unsaved ? unsavedSuffix : string.Empty);
             RebuildLanguageComboItems();
             matrixSurface?.RefreshLanguage();
             RefreshServiceSection();
@@ -325,6 +373,21 @@ internal partial class FrmMatrix
         }
     }
 
+    // Pure layout for the File Transfers button, anchored to the language
+    // bar: same height as the language selector, vertically centered in
+    // the bar, right-aligned, and never wider than the space right of the
+    // selector (so it cannot overlap the selector or stretch the window).
+    internal static Rectangle FileTransfersButtonBounds(
+        int clientWidth, Rectangle languageBar, int selectorRight, int selectorHeight, Size textSize, int gap)
+    {
+        int height = Math.Max(1, Math.Min(selectorHeight, languageBar.Height));
+        int top = languageBar.Top + Math.Max(0, (languageBar.Height - height) / 2);
+        int desiredWidth = textSize.Width + gap * 3;
+        int available = clientWidth - gap - (selectorRight + gap);
+        int width = Math.Max(1, Math.Min(desiredWidth, available));
+        return new Rectangle(clientWidth - gap - width, top, width, height);
+    }
+
     private void AddFileTransfersButton()
     {
         var tabs = tabControlSetting;
@@ -332,35 +395,25 @@ internal partial class FrmMatrix
         {
             Name = "showFileTransfers", Text = "File Transfers", UseVisualStyleBackColor = true,
             Anchor = AnchorStyles.Top | AnchorStyles.Right, TabIndex = tabs.TabIndex + 1,
+            AutoEllipsis = true,
         };
         toolTip.SetToolTip(transfers, "Show or restore the transfer window.");
         transfers.Click += (_, _) => TransferCenter.Review();
 
-        // Reserve space on the right using the actual native tab rectangles.
-        // A fixed pixel offset would overlap Installation or About at larger fonts.
         bool arranging = false;
         void Arrange()
         {
-            if (arranging || tabs.TabCount == 0 || !tabs.IsHandleCreated || tabs.Parent != this || WindowState == FormWindowState.Minimized) return;
+            if (arranging || languagePanel == null || languageSelector == null
+                || !languagePanel.IsHandleCreated || WindowState == FormWindowState.Minimized) return;
             arranging = true;
             try
             {
                 int gap = Math.Max(4, Font.Height / 3);
                 var text = TextRenderer.MeasureText(transfers.Text, transfers.Font);
-                int width = text.Width + gap * 3;
-                int edge = tabs.GetTabRect(tabs.TabCount - 1).Right;
-                int needed = edge + gap * 2 + width;
-                if (ClientSize.Width < needed) ClientSize = new Size(needed, ClientSize.Height);
-                // Sit in the language panel row at the top of the window,
-                // right-aligned. The tab strip below it is reserved for the
-                // tab pages: a button as tall as the strip placed at
-                // tabs.Top would extend past the tab page's top edge.
-                // Cap the height to the tab strip height and center the
-                // button in the language row so its bottom edge never
-                // crosses into the page area at any scaling.
-                int height = Math.Min(text.Height + 8, Math.Max(1, tabs.DisplayRectangle.Top - 4));
-                int top = Math.Max(0, Math.Min((tabs.Top - height) / 2, tabs.DisplayRectangle.Top - height));
-                transfers.SetBounds(ClientSize.Width - gap - width, top, width, height);
+                // Selector bounds are panel-relative; convert to form space.
+                int selectorRight = languagePanel.Left + languageSelector.Right;
+                transfers.Bounds = FileTransfersButtonBounds(
+                    ClientSize.Width, languagePanel.Bounds, selectorRight, languageSelector.Height, text, gap);
             }
             finally { arranging = false; }
         }
@@ -368,9 +421,8 @@ internal partial class FrmMatrix
         tabs.Padding = new Point(4, 3);
         Controls.Add(transfers);
         transfers.BringToFront();
-        tabs.SizeChanged += (_, _) => Arrange();
+        SizeChanged += (_, _) => Arrange();
         tabs.FontChanged += (_, _) => Arrange();
-        tabs.HandleCreated += (_, _) => Arrange();
         DpiChanged += (_, _) => Arrange();
         Shown += (_, _) => Arrange();
         Arrange();

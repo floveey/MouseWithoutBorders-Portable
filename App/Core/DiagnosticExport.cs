@@ -90,14 +90,27 @@ internal static class DiagnosticExport
 
     internal static string BuildManifest()
     {
+        // Bilingual on purpose: the bundle is read by the user who exported
+        // it and by whoever they send it to, who may not share a language.
         var text = new StringBuilder();
-        text.AppendLine("Mouse Without Borders diagnostics bundle");
+        text.AppendLine("Mouse Without Borders diagnostics bundle / Mouse Without Borders 诊断包");
         text.AppendLine("=======================================");
         text.AppendLine();
-        text.AppendLine("Contents:");
-        foreach (string line in ContentsDescription)
+        text.AppendLine("Contents / 内容：");
+        string[] contentsZh =
+        [
+            "README.txt — 本诊断包包含什么、移除了什么",
+            "diagnostic-report.txt — 应用版本、系统信息、连接状态、网络延迟读数和最近的程序事件",
+            "preferences-redacted.json — 已移除安全密钥和其他密钥材料的偏好设置",
+            "service-log.txt — 服务模式运行过时的最近服务日志",
+        ];
+        for (int i = 0; i < ContentsDescription.Length; i++)
         {
-            text.AppendLine("- " + line);
+            text.AppendLine("- " + ContentsDescription[i]);
+            if (i < contentsZh.Length)
+            {
+                text.AppendLine("  " + contentsZh[i]);
+            }
         }
 
         text.AppendLine();
@@ -107,6 +120,11 @@ internal static class DiagnosticExport
         text.AppendLine("Still included: computer names, IP addresses and local paths,");
         text.AppendLine("because they are usually needed to diagnose connection problems.");
         text.AppendLine("Review the files before sharing this bundle.");
+        text.AppendLine();
+        text.AppendLine("导出前已移除：配对/安全密钥、偏好设置中存储的其他密钥材料，");
+        text.AppendLine("以及剪贴板内容（剪贴板内容从不收集）。");
+        text.AppendLine("仍包含：计算机名、IP 地址和本地路径，因为排查连接问题通常需要它们。");
+        text.AppendLine("分享此诊断包前请先检查其中的文件。");
         return text.ToString();
     }
 

@@ -14,6 +14,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -54,9 +55,29 @@ namespace MouseWithoutBorders.Class
         private MouseWithoutBordersProperties _properties;
         private MouseWithoutBordersSettings _settings;
 
+        // Last document known to be on disk; the merge base for the next save.
         private string _lastDocument;
         private volatile string _pendingDocument;
+        private string _pendingBaseDocument;
+        private HashSet<string> _pendingExplicitFields;
+        private long _pendingSequence;
+        private long _saveSequence;
+        private long _latestCompletedSaveSequence;
         private readonly Lock _writeLock = new();
+
+        // Fields this process deliberately set since _lastDocument. On a
+        // both-sides-changed conflict these win over the disk value; every
+        // other disk-wins field (UseService, Language, ...) follows the
+        // newer on-disk value instead of this process's stale snapshot.
+        // Guarded by _loadingSettingsLock.
+        private readonly HashSet<string> _explicitFields = new(StringComparer.OrdinalIgnoreCase);
+
+        // An external edit arrived while a save was pending, saving was
+        // paused, or a reload failed transiently. The watcher event must not
+        // be consumed and lost: this flag makes the writer / unpause / next
+        // save retry the reload. Guarded by _loadingSettingsLock.
+        private bool _reloadPending;
+        private int _reloadScheduled;
 
         // Hook and motion threads must never wait for preferences on a slow
         // removable drive. Replace the entire read-only view after an edit.
@@ -77,60 +98,170 @@ namespace MouseWithoutBorders.Class
         public bool PauseInstantSaving
         {
             get { lock (_loadingSettingsLock) { return _pauseInstantSaving; } }
-            set { lock (_loadingSettingsLock) { _pauseInstantSaving = value; } }
-        }
-
-        internal void UpdateSettingsFromJson()
-        {
-            bool sendMatrix = false;
-            bool hideCursor = false;
-            bool reopen = false;
-            lock (_loadingSettingsLock)
+            set
             {
-                // A watcher notification for our own write must never roll back a
-                // later in-memory edit or overwrite a pending save.
-                if (_properties != null && (_pendingDocument != null || _pauseInstantSaving)) return;
-                if (_properties == null && !_settingsUtils.SettingsExists("MouseWithoutBorders"))
-                    new MouseWithoutBordersSettings().Save(_settingsUtils);
-                var settings = _settingsUtils.GetSettingsOrDefault<MouseWithoutBordersSettings>("MouseWithoutBorders");
-                string document = JsonSerializer.Serialize(settings, SettingsUtils.SerializerOptions);
-                if (_properties != null && document == _lastDocument) return;
-
-                var previous = _properties;
-                _settings = settings;
-                _properties = settings.Properties;
-                PublishInputFlags();
-                _lastDocument = document;
-                if (previous != null)
+                bool scheduleReload;
+                lock (_loadingSettingsLock)
                 {
-                    if (!string.Equals(UiLanguage.Normalize(previous.Language),
-                        UiLanguage.Normalize(_properties.Language), StringComparison.Ordinal))
-                    {
-                        // External edit of the prefs file: follow it in the UI.
-                        string language = _properties.Language;
-                        Common.DoSomethingInUIThread(() => UiLanguage.SetLanguage(language));
-                    }
+                    _pauseInstantSaving = value;
+                    scheduleReload = !value && _reloadPending;
+                }
 
-                    sendMatrix = previous.WrapMouse != _properties.WrapMouse
-                        || !Enumerable.SequenceEqual(previous.MachineMatrixString, _properties.MachineMatrixString);
-                    hideCursor = previous.DrawMouseCursor && !_properties.DrawMouseCursor;
-                    reopen = previous.SecurityKey.Value != _properties.SecurityKey.Value;
+                if (scheduleReload)
+                {
+                    ScheduleReload();
                 }
             }
+        }
 
-            // Network/UI callbacks must run outside the settings lock to avoid lock inversion.
-            if (hideCursor) CustomCursor.ShowFakeMouseCursor(int.MinValue, int.MinValue);
-            if (reopen)
+        // Caller must hold _loadingSettingsLock. Returns the side effects to
+        // run after releasing it.
+        private (bool SendMatrix, bool HideCursor, bool Reopen) AdoptSettingsLocked(
+            MouseWithoutBordersSettings settings, string lastDocument, bool clearExplicitFields)
+        {
+            var previous = _properties;
+            _settings = settings;
+            _properties = settings.Properties;
+            PublishInputFlags();
+            _lastDocument = lastDocument;
+            if (previous == null)
+            {
+                return default;
+            }
+
+            if (clearExplicitFields)
+            {
+                // The reload replaced our values; marks for the overwritten
+                // edits must not let a later save win a conflict with them.
+                _explicitFields.Clear();
+            }
+
+            if (!string.Equals(UiLanguage.Normalize(previous.Language),
+                UiLanguage.Normalize(_properties.Language), StringComparison.Ordinal))
+            {
+                // External edit of the prefs file: follow it in the UI.
+                string language = _properties.Language;
+                Common.DoSomethingInUIThread(() => UiLanguage.SetLanguage(language));
+            }
+
+            return (
+                previous.WrapMouse != _properties.WrapMouse
+                    || !Enumerable.SequenceEqual(previous.MachineMatrixString, _properties.MachineMatrixString),
+                previous.DrawMouseCursor && !_properties.DrawMouseCursor,
+                previous.SecurityKey.Value != _properties.SecurityKey.Value);
+        }
+
+        // Network/UI callbacks must run outside the settings lock to avoid lock inversion.
+        private void RunAdoptCallbacks((bool SendMatrix, bool HideCursor, bool Reopen) effects)
+        {
+            if (effects.HideCursor) CustomCursor.ShowFakeMouseCursor(int.MinValue, int.MinValue);
+            if (effects.Reopen)
             {
                 Encryption.MyKey = MyKey;
                 SocketStuff.InvalidKeyFound = false;
                 InitAndCleanup.ReopenSocketDueToReadError = true;
                 Common.ReopenSockets(true);
             }
-            if (sendMatrix)
+            if (effects.SendMatrix)
             {
                 MachineStuff.MachineMatrix = null;
                 MachineStuff.SendMachineMatrix();
+            }
+        }
+
+        internal void UpdateSettingsFromJson()
+        {
+            (bool SendMatrix, bool HideCursor, bool Reopen) effects = default;
+            lock (_loadingSettingsLock)
+            {
+                // A watcher notification for our own write must never roll back a
+                // later in-memory edit or overwrite a pending save. But the
+                // notification may also carry a real external edit, so remember
+                // it and retry once the pending save / pause ends instead of
+                // consuming and losing it.
+                if (_properties != null && (_pendingDocument != null || _pauseInstantSaving))
+                {
+                    _reloadPending = true;
+                    return;
+                }
+
+                _reloadPending = false;
+                try
+                {
+                    if (_properties == null && !_settingsUtils.SettingsExists("MouseWithoutBorders"))
+                        new MouseWithoutBordersSettings().Save(_settingsUtils);
+                    var settings = _settingsUtils.GetSettingsOrDefault<MouseWithoutBordersSettings>("MouseWithoutBorders");
+                    string document = JsonSerializer.Serialize(settings, SettingsUtils.SerializerOptions);
+                    if (_properties != null && document == _lastDocument) return;
+
+                    effects = AdoptSettingsLocked(settings, document, clearExplicitFields: true);
+                }
+                catch
+                {
+                    // Keep the reload owed: the next save completion, unpause
+                    // or watcher event retries instead of dropping the edit.
+                    _reloadPending = true;
+                    throw;
+                }
+            }
+
+            RunAdoptCallbacks(effects);
+        }
+
+        // Watcher entry point: an editor may still be mid-write, or the file
+        // may be momentarily locked by a replace, so retry transient failures
+        // with backoff before giving up (the reload stays pending even then).
+        private void ReloadWithRetry()
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    UpdateSettingsFromJson();
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    if (attempt >= 3)
+                    {
+                        Logger.Log("Preferences reload rejected; keeping current settings: " + ex.Message);
+                        return;
+                    }
+
+                    System.Threading.Thread.Sleep(200 << attempt);
+                }
+            }
+        }
+
+        private void ScheduleReload()
+        {
+            if (Interlocked.Exchange(ref _reloadScheduled, 1) == 1)
+            {
+                return;
+            }
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    ReloadWithRetry();
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _reloadScheduled, 0);
+                }
+            });
+        }
+
+        // Caller must hold _loadingSettingsLock. Returns true when the mark
+        // is new, so a failed save can undo exactly its own mark.
+        private bool MarkExplicitField(string field) => _explicitFields.Add(field);
+
+        private void UnmarkExplicitField(string field, bool wasAdded)
+        {
+            if (wasAdded)
+            {
+                _explicitFields.Remove(field);
             }
         }
 
@@ -139,11 +270,13 @@ namespace MouseWithoutBorders.Class
             lock (_loadingSettingsLock)
             {
                 string previous = _properties.SecurityKey.Value;
+                bool marked = MarkExplicitField("SecurityKey");
                 _properties.SecurityKey.Value = key;
                 try { SaveSettingsSynchronously(); }
                 catch
                 {
                     _properties.SecurityKey.Value = previous;
+                    UnmarkExplicitField("SecurityKey", marked);
                     throw;
                 }
             }
@@ -153,9 +286,21 @@ namespace MouseWithoutBorders.Class
         {
             lock (_loadingSettingsLock)
             {
+                string previousAppMode = _settings.AppMode;
+                bool previousLiteInstall = _settings.LiteInstall;
+                bool markedAppMode = MarkExplicitField("appMode");
+                bool markedLiteInstall = MarkExplicitField("liteInstall");
                 _settings.AppMode = appMode;
                 _settings.LiteInstall = false;
-                SaveSettingsSynchronously();
+                try { SaveSettingsSynchronously(); }
+                catch
+                {
+                    _settings.AppMode = previousAppMode;
+                    _settings.LiteInstall = previousLiteInstall;
+                    UnmarkExplicitField("appMode", markedAppMode);
+                    UnmarkExplicitField("liteInstall", markedLiteInstall);
+                    throw;
+                }
             }
         }
 
@@ -178,7 +323,13 @@ namespace MouseWithoutBorders.Class
             {
                 // Serialize while holding the owner lock: no mutable object crosses
                 // to the worker, and one worker coalesces pending writes in order.
+                // Capture the merge base and explicit-field marks with the
+                // snapshot, so the worker merges against the state this
+                // snapshot was taken from even if a synchronous save lands first.
                 _pendingDocument = SnapshotDocument();
+                _pendingBaseDocument = _lastDocument;
+                _pendingExplicitFields = new HashSet<string>(_explicitFields, StringComparer.OrdinalIgnoreCase);
+                _pendingSequence = ++_saveSequence;
                 if (_writerRunning) return;
                 _writerRunning = true;
                 _ = Task.Run(WritePendingSettings);
@@ -188,16 +339,54 @@ namespace MouseWithoutBorders.Class
         internal void SaveSettingsSynchronously()
         {
             if (Common.RunOnLogonDesktop) return;
+            (bool SendMatrix, bool HideCursor, bool Reopen) effects = default;
+            bool scheduleReload;
             lock (_loadingSettingsLock)
             {
                 string document = SnapshotDocument();
+                var explicitFields = new HashSet<string>(_explicitFields, StringComparer.OrdinalIgnoreCase);
+                long sequence = ++_saveSequence;
+                string finalDocument;
                 lock (_writeLock)
                 {
-                    _settingsUtils.SaveSettings(document, "MouseWithoutBorders");
-                    _lastDocument = document;
-                    SaveFailed = false;
-                    _pendingDocument = null;
+                    // Re-reads and field-merges the disk document under the
+                    // cross-process lock: another instance's newer UseService /
+                    // Language / key is not rolled back by this snapshot, and a
+                    // corrupt disk file heals instead of blocking the save.
+                    finalDocument = _settingsUtils.SaveSettingsMerged(
+                        document, _lastDocument, explicitFields, "MouseWithoutBorders");
                 }
+
+                _latestCompletedSaveSequence = sequence;
+                _explicitFields.ExceptWith(explicitFields);
+                SaveFailed = false;
+                _pendingDocument = null;
+                _pendingBaseDocument = null;
+                _pendingExplicitFields = null;
+                if (finalDocument != document)
+                {
+                    // The merge adopted newer on-disk fields; follow them in memory.
+                    effects = AdoptSettingsLocked(
+                        PortableSettingsStore.Parse(finalDocument), finalDocument, clearExplicitFields: false);
+                }
+                else
+                {
+                    _lastDocument = finalDocument;
+                }
+
+                scheduleReload = _reloadPending;
+            }
+
+            // The caller may still hold the settings lock (compound setters),
+            // so side effects run asynchronously rather than under it.
+            if (effects != default)
+            {
+                _ = Task.Run(() => RunAdoptCallbacks(effects));
+            }
+
+            if (scheduleReload)
+            {
+                ScheduleReload();
             }
         }
 
@@ -207,23 +396,119 @@ namespace MouseWithoutBorders.Class
             {
                 try
                 {
-                    // Never acquire the settings lock while holding the writer
-                    // lock. A synchronous save may supersede a waiting snapshot.
                     while (true)
                     {
-                        string document = _pendingDocument;
-                        lock (_writeLock)
-                        {
-                            if (document != null && ReferenceEquals(document, _pendingDocument))
-                                _settingsUtils.SaveSettings(document, "MouseWithoutBorders");
-                        }
+                        string document;
+                        string baseDocument;
+                        HashSet<string> explicitFields;
+                        long sequence;
                         lock (_loadingSettingsLock)
                         {
-                            if (!ReferenceEquals(document, _pendingDocument)) continue;
-                            if (document != null) _lastDocument = document;
-                            _pendingDocument = null;
-                            SaveFailed = false;
-                            _writerRunning = false;
+                            document = _pendingDocument;
+                            baseDocument = _pendingBaseDocument;
+                            explicitFields = _pendingExplicitFields;
+                            sequence = _pendingSequence;
+                            if (document == null)
+                            {
+                                _writerRunning = false;
+                                return;
+                            }
+                        }
+
+                        string finalDocument = null;
+                        lock (_writeLock)
+                        {
+                            // Never acquire the settings lock while holding the writer
+                            // lock. A synchronous save may supersede a waiting snapshot.
+                            if (ReferenceEquals(document, _pendingDocument))
+                            {
+                                finalDocument = _settingsUtils.SaveSettingsMerged(
+                                    document, baseDocument, explicitFields, "MouseWithoutBorders");
+                            }
+                        }
+
+                        if (finalDocument == null)
+                        {
+                            continue;
+                        }
+
+                        (bool SendMatrix, bool HideCursor, bool Reopen) effects = default;
+                        bool done;
+                        bool scheduleReload;
+                        lock (_loadingSettingsLock)
+                        {
+                            if (explicitFields != null)
+                            {
+                                _explicitFields.ExceptWith(explicitFields);
+                            }
+
+                            if (_latestCompletedSaveSequence > sequence)
+                            {
+                                // A synchronous save landed after this snapshot
+                                // was taken and already merged over (or past)
+                                // this write; its adopted state is newer, so
+                                // do not roll memory or the merge base back.
+                                done = _pendingDocument == null;
+                                if (done)
+                                {
+                                    _writerRunning = false;
+                                }
+
+                                scheduleReload = done && _reloadPending;
+                            }
+                            else
+                            {
+                                _latestCompletedSaveSequence = sequence;
+                                SaveFailed = false;
+                                if (ReferenceEquals(document, _pendingDocument))
+                                {
+                                    _pendingDocument = null;
+                                    _pendingBaseDocument = null;
+                                    _pendingExplicitFields = null;
+                                }
+
+                                // The written document is the new merge base even
+                                // if adopting it into memory were to fail below.
+                                _lastDocument = finalDocument;
+
+                                // Adopt fields the merge took from disk, without
+                                // clobbering edits made while the write ran: merge
+                                // current memory against the written document.
+                                string current = SnapshotDocument();
+                                string adoptDocument = current == document
+                                    ? finalDocument
+                                    : PortableSettingsStore.MergeDocuments(
+                                        document, current, finalDocument, _explicitFields);
+                                if (adoptDocument != current)
+                                {
+                                    effects = AdoptSettingsLocked(
+                                        PortableSettingsStore.Parse(adoptDocument),
+                                        finalDocument,
+                                        clearExplicitFields: false);
+                                }
+                                else
+                                {
+                                    _lastDocument = finalDocument;
+                                }
+
+                                done = _pendingDocument == null;
+                                if (done)
+                                {
+                                    _writerRunning = false;
+                                }
+
+                                scheduleReload = done && _reloadPending;
+                            }
+                        }
+
+                        RunAdoptCallbacks(effects);
+                        if (scheduleReload)
+                        {
+                            ScheduleReload();
+                        }
+
+                        if (done)
+                        {
                             return;
                         }
                     }
@@ -232,7 +517,7 @@ namespace MouseWithoutBorders.Class
                 {
                     Logger.Log("Could not save preferences: " + ex.Message);
                 }
-                Thread.Sleep(500);
+                System.Threading.Thread.Sleep(500);
             }
             lock (_loadingSettingsLock)
             {
@@ -256,14 +541,7 @@ namespace MouseWithoutBorders.Class
             UpdateSettingsFromJson();
             if (watchChanges)
             {
-                _watcher = SettingsHelper.GetFileWatcher("MouseWithoutBorders", "settings.json", () =>
-                {
-                    try { UpdateSettingsFromJson(); }
-                    catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
-                    {
-                        Logger.Log("Preferences reload rejected; keeping current settings: " + ex.Message);
-                    }
-                });
+                _watcher = SettingsHelper.GetFileWatcher("MouseWithoutBorders", "settings.json", ReloadWithRetry);
             }
         }
 
@@ -294,6 +572,7 @@ namespace MouseWithoutBorders.Class
                 {
                     if (value.Length != MachineStuff.MAX_MACHINE || !value.All(MachineStuff.ValidTileName))
                         throw new ArgumentException("Invalid computer layout.", nameof(value));
+                    MarkExplicitField("MachineMatrixString");
                     _properties.MachineMatrixString = new List<string>(value);
                     if (!PauseInstantSaving)
                     {
@@ -551,6 +830,7 @@ namespace MouseWithoutBorders.Class
             {
                 lock (_loadingSettingsLock)
                 {
+                    MarkExplicitField("SecurityKey");
                     _properties.SecurityKey.Value = value;
                     if (!PauseInstantSaving)
                     {
@@ -1014,9 +1294,15 @@ namespace MouseWithoutBorders.Class
             lock (_loadingSettingsLock)
             {
                 string previous = _properties.Language;
+                bool marked = MarkExplicitField("Language");
                 _properties.Language = UiLanguage.Normalize(language);
                 try { SaveSettingsSynchronously(); }
-                catch { _properties.Language = previous; throw; }
+                catch
+                {
+                    _properties.Language = previous;
+                    UnmarkExplicitField("Language", marked);
+                    throw;
+                }
             }
         }
 
@@ -1349,6 +1635,9 @@ namespace MouseWithoutBorders.Class
                 lock (_loadingSettingsLock)
                 {
                     bool previous = _properties.UseService;
+                    // Explicit toggle: this value wins a merge conflict with a
+                    // concurrent disk edit; an unmarked stale snapshot would not.
+                    bool marked = MarkExplicitField("UseService");
                     _properties.UseService = value;
                     if (!PauseInstantSaving)
                     {
@@ -1359,6 +1648,7 @@ namespace MouseWithoutBorders.Class
                         catch
                         {
                             _properties.UseService = previous;
+                            UnmarkExplicitField("UseService", marked);
                             throw;
                         }
                     }

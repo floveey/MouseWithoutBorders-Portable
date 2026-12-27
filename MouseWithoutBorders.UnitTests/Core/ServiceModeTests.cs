@@ -1,6 +1,7 @@
 // Licensed under the MIT license.
 using Microsoft.PowerToys.Settings.UI.Library;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders.UnitTests.Core;
@@ -303,4 +304,191 @@ public sealed class ServiceModeTests
             Directory.Delete(directory, recursive: true);
         }
     }
+    [TestMethod]
+    public void SweepExclusionProtectsCallerAndAncestors()
+    {
+        // The settings window asking for install/uninstall may itself be the
+        // SYSTEM default-desktop instance; it and both ancestor chains are
+        // never swept, unrelated orphans still are.
+        var excluded = ServiceMode.BuildSweepExclusionSet(
+            selfProcessId: 500, callerProcessId: 400,
+            ancestorProcessIds: new[] { 300, 200, 100, 0, -1 });
+
+        Assert.IsTrue(ServiceMode.IsExcludedFromSweep(500, excluded));
+        Assert.IsTrue(ServiceMode.IsExcludedFromSweep(400, excluded));
+        Assert.IsTrue(ServiceMode.IsExcludedFromSweep(300, excluded));
+        Assert.IsTrue(ServiceMode.IsExcludedFromSweep(100, excluded));
+        Assert.IsFalse(ServiceMode.IsExcludedFromSweep(401, excluded));
+        Assert.IsTrue(ServiceMode.IsExcludedFromSweep(0, excluded));
+        Assert.IsFalse(ServiceMode.IsExcludedFromSweep(401, null));
+
+        var noCaller = ServiceMode.BuildSweepExclusionSet(500, 0, null);
+        Assert.IsTrue(ServiceMode.IsExcludedFromSweep(500, noCaller));
+        Assert.IsFalse(ServiceMode.IsExcludedFromSweep(400, noCaller));
+    }
+
+    [TestMethod]
+    public void DesiredDesktopsUnionsCustomWithStandardCoverage()
+    {
+        CollectionAssert.AreEqual(
+            new[] { "winlogon" },
+            ServiceMode.DesiredDesktops(null, userSignedIn: false));
+        CollectionAssert.AreEqual(
+            new[] { "winlogon", "default" },
+            ServiceMode.DesiredDesktops(null, userSignedIn: true));
+        // A custom (screen-saver) desktop is added, never substituted.
+        CollectionAssert.AreEqual(
+            new[] { "winlogon", "default", "Screen-saver" },
+            ServiceMode.DesiredDesktops("Screen-saver", userSignedIn: true));
+        CollectionAssert.AreEqual(
+            new[] { "winlogon", "Screen-saver" },
+            ServiceMode.DesiredDesktops("Screen-saver", userSignedIn: false));
+        // Naming a standard desktop does not duplicate or drop the other.
+        CollectionAssert.AreEqual(
+            new[] { "winlogon", "default" },
+            ServiceMode.DesiredDesktops("default", userSignedIn: true));
+        CollectionAssert.AreEqual(
+            new[] { "winlogon", "default" },
+            ServiceMode.DesiredDesktops("WINLOGON", userSignedIn: true));
+        // Invalid names are ignored, standard coverage remains.
+        CollectionAssert.AreEqual(
+            new[] { "winlogon", "default" },
+            ServiceMode.DesiredDesktops("--uninstall-service", userSignedIn: true));
+    }
+
+    [TestMethod]
+    public void FailedAttemptsAggregateByIpAndAreCapped()
+    {
+        FailedAttemptTracker.ResetForTests();
+        try
+        {
+            var now = new DateTime(2026, 12, 27, 0, 0, 0, DateTimeKind.Utc);
+            Assert.AreEqual("192.0.2.1", FailedAttemptTracker.NormalizeIp("192.0.2.1:51234"));
+            Assert.AreEqual("2001:db8::1", FailedAttemptTracker.NormalizeIp("[2001:db8::1]:51234"));
+            Assert.AreEqual("2001:db8::1", FailedAttemptTracker.NormalizeIp("2001:db8::1"));
+
+            // Rotating source ports does not reset the per-IP count.
+            Assert.AreEqual(1, FailedAttemptTracker.Record("192.0.2.1:1000", now));
+            Assert.AreEqual(2, FailedAttemptTracker.Record("192.0.2.1:1001", now));
+            Assert.AreEqual(3, FailedAttemptTracker.Record("192.0.2.1:1002", now));
+            Assert.AreEqual(1, FailedAttemptTracker.Record("192.0.2.2:1000", now));
+
+            // The table is capped however many addresses flood in.
+            for (int i = 0; i < FailedAttemptTracker.MaxEntries * 3; i++)
+            {
+                FailedAttemptTracker.Record($"198.51.{i / 256}.{i % 256}:1000", now);
+            }
+
+            Assert.IsTrue(FailedAttemptTracker.TrackedCount <= FailedAttemptTracker.MaxEntries);
+
+            // Entries expire instead of counting forever.
+            FailedAttemptTracker.ResetForTests();
+            Assert.AreEqual(1, FailedAttemptTracker.Record("192.0.2.9:1000", now));
+            Assert.AreEqual(
+                1,
+                FailedAttemptTracker.Record("192.0.2.9:1000", now.AddMinutes(11)));
+        }
+        finally
+        {
+            FailedAttemptTracker.ResetForTests();
+        }
+    }
+
+    [TestMethod]
+    public void ReadUseServiceStateMatchesMainProgramParsing()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "mwb-service-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "MouseWithoutBorders.prefs.json");
+
+            // Case-insensitive property names, as the main deserializer.
+            File.WriteAllText(path, "{\"Properties\":{\"useservice\":true}}");
+            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":{\"Value\":false}}}");
+            Assert.AreEqual(UseServiceState.Disabled, ServiceHost.ReadUseServiceState(path));
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":\"true\"}}");
+            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+
+            // A missing field is not an explicit off.
+            File.WriteAllText(path, "{\"properties\":{}}");
+            Assert.AreEqual(UseServiceState.Unavailable, ServiceHost.ReadUseServiceState(path));
+            File.WriteAllText(path, "{}");
+            Assert.AreEqual(UseServiceState.Unavailable, ServiceHost.ReadUseServiceState(path));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void WriteUseServiceFlagPreservesOtherPreferences()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "mwb-service-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "MouseWithoutBorders.prefs.json");
+            File.WriteAllText(
+                path,
+                "{\"properties\":{\"UseService\":false,\"MyKey\":\"secret-key\"},\"name\":\"x\"}");
+
+            Assert.IsTrue(ServiceHost.WriteUseServiceFlag(path, enabled: true));
+            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+            StringAssert.Contains(File.ReadAllText(path), "secret-key");
+
+            Assert.IsTrue(ServiceHost.WriteUseServiceFlag(path, enabled: false));
+            Assert.AreEqual(UseServiceState.Disabled, ServiceHost.ReadUseServiceState(path));
+            StringAssert.Contains(File.ReadAllText(path), "secret-key");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void FilteredServiceRestartTerminationChecksSessionPathAndPrefs()
+    {
+        string child = ServiceMode.BuildChildCommandLine(Exe, "default", Prefs);
+
+        Assert.IsTrue(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, processSessionId: 1, currentSessionId: 1, Exe, Prefs));
+        // Another session (fast user switching/RDP) is not ours to kill.
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, processSessionId: 2, currentSessionId: 1, Exe, Prefs));
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, processSessionId: -1, currentSessionId: 1, Exe, Prefs));
+        // Another portable copy / another preferences file.
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, 1, 1, @"C:\Other\MouseWithoutBorders.exe", Prefs));
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, 1, 1, Exe, @"C:\Users\Other\MouseWithoutBorders.prefs.json"));
+        // Winlogon stays protected under the filtered overload too.
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, ServiceMode.BuildChildCommandLine(Exe, "winlogon", Prefs),
+            1, 1, Exe, Prefs));
+        // A screen-saver child is a service child for sweep/adoption.
+        Assert.IsTrue(ServiceMode.IsServiceChildCommandLine(
+            ServiceMode.BuildChildCommandLine(Exe, "Screen-saver", Prefs), Exe, Prefs));
+    }
+
+    [TestMethod]
+    public void DesktopRequestRoundTripsAndRejectsInjection()
+    {
+        Assert.IsTrue(ServiceMode.TryParseDesktopRequest(
+            ServiceMode.BuildDesktopRequest("Screen-saver"), out string desktop));
+        Assert.AreEqual("Screen-saver", desktop);
+
+        Assert.IsFalse(ServiceMode.TryParseDesktopRequest(null, out _));
+        Assert.IsFalse(ServiceMode.TryParseDesktopRequest("not json", out _));
+        Assert.IsFalse(ServiceMode.TryParseDesktopRequest("{}", out _));
+        Assert.IsFalse(ServiceMode.TryParseDesktopRequest(
+            "{\"desktop\":\"--uninstall-service\"}", out _));
+        Assert.IsFalse(ServiceMode.TryParseDesktopRequest(
+            "{\"desktop\":\"winsta0\\\\winlogon\"}", out _));
+    }
+
 }

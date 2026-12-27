@@ -38,7 +38,7 @@ internal partial class FrmMatrix
         var headingFont = new Font(Font.FontFamily, Font.SizeInPoints * 1.35f, FontStyle.Bold);
         var title = new Label
         {
-            Text = "Mouse Without Borders", ForeColor = Color.DarkGreen, AutoSize = true,
+            Text = "Mouse Without Borders", ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : Color.DarkGreen, AutoSize = true,
             Font = headingFont,
             Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
         };
@@ -77,7 +77,7 @@ internal partial class FrmMatrix
         content.Add(Explanation("Save a zip with version, system, connection and network latency details plus recent logs for feedback. The security key and clipboard contents are never included."));
 
         var credit = Explanation("Created by Truong Do and developed by Microsoft and PowerToys contributors. "
-            + "This unofficial portable edition is maintained by aeae1.");
+            + "This unofficial portable edition is maintained by floveey, building on the portable fork by aeae1.");
         credit.Padding = new Padding(0, gap * 2, 0, 0);
         content.Add(credit);
         HostStack(tab, content);

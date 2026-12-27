@@ -417,11 +417,13 @@ namespace Microsoft.PowerToys.Settings.UI.Library
             where T : new()
         {
             var path = PathForModule(moduleName);
-            string json = File.ReadAllText(path);
             if (typeof(T) == typeof(MouseWithoutBordersSettings))
             {
-                return (T)(object)MouseWithoutBorders.Core.PortableSettingsStore.Parse(json);
+                // Shared-open read: a concurrent atomic replace must not fail the reload.
+                return (T)(object)MouseWithoutBorders.Core.PortableSettingsStore.Read(path);
             }
+
+            string json = File.ReadAllText(path);
 
             return JsonSerializer.Deserialize<T>(json, SerializerOptions)
                 ?? throw new InvalidDataException("The settings document is empty.");
@@ -430,6 +432,18 @@ namespace Microsoft.PowerToys.Settings.UI.Library
         public void SaveSettings(string json, string moduleName)
         {
             MouseWithoutBorders.Core.PortableSettingsStore.Write(PathForModule(moduleName), json);
+        }
+
+        // Merged save: re-reads the disk document under the cross-process
+        // lock and field-merges it with this snapshot (see
+        // PortableSettingsStore.MergeDocuments). Returns the document
+        // actually written so the caller can adopt it.
+        public string SaveSettingsMerged(
+            string json, string baseJson,
+            System.Collections.Generic.IReadOnlyCollection<string> explicitFields, string moduleName)
+        {
+            return MouseWithoutBorders.Core.PortableSettingsStore.WriteMerged(
+                PathForModule(moduleName), baseJson, json, explicitFields);
         }
 
         internal static string GetSettingsPath(string moduleName)
@@ -470,7 +484,11 @@ namespace Microsoft.PowerToys.Settings.UI.Library.Utilities
         {
             private readonly FileSystemWatcher _watcher;
             private readonly Action _callback;
-            private Timer _debounceTimer;
+            private readonly object _gate = new();
+            private readonly Timer _debounceTimer;
+            private bool _pendingCallback;
+            private bool _callbackRunning;
+            private bool _disposed;
 
             public LocalFileWatcher(string moduleName, string fileName, Action callback)
             {
@@ -483,6 +501,7 @@ namespace Microsoft.PowerToys.Settings.UI.Library.Utilities
                 fileName = Path.GetFileName(settingsPath);
 #endif
 
+                _debounceTimer = new Timer(_ => RunCallback(), null, Timeout.Infinite, Timeout.Infinite);
                 _watcher = new FileSystemWatcher(directory, fileName)
                 {
                     NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime | NotifyFilters.Size,
@@ -492,17 +511,71 @@ namespace Microsoft.PowerToys.Settings.UI.Library.Utilities
                 _watcher.Changed += OnChanged;
                 _watcher.Created += OnChanged;
                 _watcher.Renamed += OnChanged;
+                _watcher.Deleted += OnChanged;
             }
 
             private void OnChanged(object sender, FileSystemEventArgs args)
             {
-                _debounceTimer?.Dispose();
-                _debounceTimer = new Timer(_ => _callback(), null, 150, Timeout.Infinite);
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    // Coalesce bursts, but never drop the trailing event: if a
+                    // callback is already running (or the debounce is armed),
+                    // the pending flag guarantees one more run afterwards.
+                    _pendingCallback = true;
+                    _debounceTimer.Change(150, Timeout.Infinite);
+                }
+            }
+
+            private void RunCallback()
+            {
+                lock (_gate)
+                {
+                    if (_disposed || _callbackRunning || !_pendingCallback)
+                    {
+                        return;
+                    }
+
+                    _pendingCallback = false;
+                    _callbackRunning = true;
+                }
+
+                try
+                {
+                    _callback();
+                }
+                catch
+                {
+                    // The callback (Settings reload) logs and retries its own
+                    // transient failures; an escaping exception must not kill
+                    // the watcher thread or lose later events.
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        _callbackRunning = false;
+                        if (_pendingCallback && !_disposed)
+                        {
+                            _debounceTimer.Change(150, Timeout.Infinite);
+                        }
+                    }
+                }
             }
 
             public void Dispose()
             {
-                _debounceTimer?.Dispose();
+                lock (_gate)
+                {
+                    _disposed = true;
+                    _pendingCallback = false;
+                }
+
+                _debounceTimer.Dispose();
                 _watcher.Dispose();
             }
         }

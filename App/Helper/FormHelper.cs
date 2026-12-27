@@ -9,6 +9,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -49,6 +50,11 @@ namespace MouseWithoutBorders
 
         public FormHelper()
         {
+#if PORTABLE_SINGLE_FILE
+            // The helper must never block on an exception dialog; log only.
+            Core.PortableApplication.InstallGlobalExceptionHandlers(allowDialogs: false);
+#endif
+            StartParentWatchdog();
             remoteClipboardHelper = IpcHelper.CreateIpcClient();
 
             if (remoteClipboardHelper == null)
@@ -107,6 +113,130 @@ namespace MouseWithoutBorders
                 Debug.WriteLine("MWB clipboard helper lost its local connection.");
                 Process.GetCurrentProcess().Kill();
             }
+        }
+
+        // The helper is owned by the main instance that launched it. If that
+        // parent dies (watchdog Environment.Exit, crash, service stop) the
+        // helper must not linger as an orphan holding the clipboard. The
+        // parent's job object is the primary mechanism; this poll is the
+        // fallback for when job assignment was unavailable. Identity is the
+        // parent PID plus its start time, so a reused PID does not count as
+        // the parent still being alive.
+        internal static bool IsParentInstanceAlive(int expectedPid, long expectedStartTicks,
+            int observedPid, long observedStartTicks) =>
+            expectedPid > 0 && observedPid == expectedPid
+            && (expectedStartTicks <= 0 || observedStartTicks <= 0
+                || Math.Abs(expectedStartTicks - observedStartTicks) <= 1_000_000);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessBasicInformation
+        {
+            internal IntPtr Reserved1;
+            internal IntPtr PebBaseAddress;
+            internal IntPtr Reserved2_0;
+            internal IntPtr Reserved2_1;
+            internal UIntPtr UniqueProcessId;
+            internal UIntPtr InheritedFromUniqueProcessId;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryInformationProcess(IntPtr process, int infoClass,
+            ref ProcessBasicInformation info, uint infoLength, out uint returnLength);
+
+        private static int ParentProcessId()
+        {
+            try
+            {
+                using var self = Process.GetCurrentProcess();
+                var info = new ProcessBasicInformation();
+                int status = NtQueryInformationProcess(self.Handle, 0, ref info,
+                    (uint)Marshal.SizeOf<ProcessBasicInformation>(), out _);
+                return status >= 0 ? checked((int)info.InheritedFromUniqueProcessId.ToUInt64()) : 0;
+            }
+            catch (Exception e) when (e is InvalidOperationException
+                or System.ComponentModel.Win32Exception or OverflowException) { return 0; }
+        }
+
+        private static long TryGetStartTicks(Process process)
+        {
+            try { return process.StartTime.ToUniversalTime().Ticks; }
+            catch (Exception e) when (e is InvalidOperationException
+                or System.ComponentModel.Win32Exception or NotSupportedException) { return 0; }
+        }
+
+        private void StartParentWatchdog()
+        {
+            int parentPid = ParentProcessId();
+            if (parentPid <= 0 || parentPid == Environment.ProcessId) return;
+            long parentStartTicks = 0;
+            try
+            {
+                using var parent = Process.GetProcessById(parentPid);
+                using var self = Process.GetCurrentProcess();
+                if (parent.SessionId != self.SessionId) { QuitDueToCommunicationError(); return; }
+                parentStartTicks = TryGetStartTicks(parent);
+#if PORTABLE_SINGLE_FILE
+                string parentPath = null;
+                try { parentPath = parent.MainModule?.FileName; }
+                catch (System.ComponentModel.Win32Exception) { /* SYSTEM parent in service mode. */ }
+                // A readable parent that is not this executable (e.g. Explorer
+                // after a manual launch) did not launch us as its helper. The
+                // portable product is a single EXE, so parent and helper match.
+                if (parentPath != null && Environment.ProcessPath != null
+                    && !string.Equals(parentPath, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    QuitDueToCommunicationError();
+                    return;
+                }
+#endif
+            }
+            catch (ArgumentException)
+            {
+                // Parent already gone before we finished starting.
+                QuitDueToCommunicationError();
+                return;
+            }
+            catch (Exception e) when (e is InvalidOperationException
+                or System.ComponentModel.Win32Exception)
+            {
+                // Parent identity could not be captured; rely on the job object.
+                return;
+            }
+
+            var watchdog = new Thread(() =>
+            {
+                while (true)
+                {
+                    Thread.Sleep(1000);
+                    try
+                    {
+                        using var parent = Process.GetProcessById(parentPid);
+                        if (parent.HasExited
+                            || !IsParentInstanceAlive(parentPid, parentStartTicks,
+                                parent.Id, TryGetStartTicks(parent)))
+                        {
+                            QuitDueToCommunicationError();
+                            return;
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                        QuitDueToCommunicationError();
+                        return;
+                    }
+                    catch (Exception e) when (e is InvalidOperationException
+                        or System.ComponentModel.Win32Exception)
+                    {
+                        // Transient query failure; the job object and the next
+                        // poll still guard against orphaning.
+                    }
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "Clipboard helper parent watchdog",
+            };
+            watchdog.Start();
         }
 
         private void FormHelper_DragEnter(object sender, DragEventArgs e)

@@ -209,9 +209,38 @@ internal static class QueuedFileTransfer
         });
     }
 
-    internal static void Receive(Socket socket, Stream output, Stream input, string peerName = null) => ReceiveInto(socket, output, input,
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "MouseWithoutBorders"),
-        CheckReceivePolicy, FileTransferForm.ShowTransfers, peerName);
+    internal static void Receive(Socket socket, Stream output, Stream input, string peerName = null)
+    {
+        // Default folder is the interactive user's desktop even when this
+        // instance runs as SYSTEM (see TransferReceivePreferences).
+        string folder = TransferReceivePreferences.DesktopFolder;
+        if (!Launch.IsRunningAsSystem())
+        {
+            ReceiveInto(socket, output, input, folder,
+                CheckReceivePolicy, FileTransferForm.ShowTransfers, peerName);
+            return;
+        }
+
+        // Receive as the interactive user so created files are owned by that
+        // user. If nobody is signed in, fail instead of landing files in the
+        // SYSTEM profile.
+        Exception error = null;
+        bool impersonated = Launch.ImpersonateLoggedOnUserAndDoSomething(() =>
+        {
+            try
+            {
+                ReceiveInto(socket, output, input, folder,
+                    CheckReceivePolicy, FileTransferForm.ShowTransfers, peerName);
+            }
+            catch (Exception e) { error = e; }
+        });
+        if (error != null) Logger.Log(error);
+        else if (!impersonated)
+        {
+            Logger.Log("File receive rejected: no signed-in user to receive files as.");
+            socket.Dispose();
+        }
+    }
 
     internal static void ReceiveInto(Socket socket, Stream output, Stream input, string folder,
         Action checkPolicy, Action<FileTransferSession[]> showTransfers, string peerName = null)

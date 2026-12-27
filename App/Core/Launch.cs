@@ -25,7 +25,14 @@ internal static class Launch
 {
     private static bool RunElevated()
     {
-        return WindowsIdentity.GetCurrent().Owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.Owner?.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) == true;
+    }
+
+    internal static bool IsRunningAsSystem()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
     }
 
     internal static bool ImpersonateLoggedOnUserAndDoSomething(Action targetFunc)
@@ -46,7 +53,8 @@ internal static class Launch
             {
                 using var asyncFlowControl = System.Threading.ExecutionContext.SuppressFlow();
 
-                uint dwSessionId = (uint)Process.GetCurrentProcess().SessionId;
+                uint dwSessionId;
+                using (var self = Process.GetCurrentProcess()) dwSessionId = (uint)self.SessionId;
                 uint rv = NativeMethods.WTSQueryUserToken(dwSessionId, ref hUserToken);
                 var lastError = rv == 0 ? Marshal.GetLastWin32Error() : 0;
 
@@ -135,32 +143,51 @@ internal static class Launch
         }
     }
 
-    internal static int CreateProcessInInputDesktopSession(string commandLine, string arg, string desktop, short wShowWindow, bool lowIntegrity = false)
+    internal static int CreateProcessInInputDesktopSession(string commandLine, string arg, string desktop, short wShowWindow, bool lowIntegrity = false) =>
+        TryCreateProcessInInputDesktopSession(commandLine, arg, desktop, wShowWindow, out int processId, out _, lowIntegrity)
+            ? processId : 0;
 
-    // As user who runs explorer.exe
+    // As user who runs explorer.exe. Also reports the new process's creation
+    // time so callers that only receive a PID can detect PID reuse before
+    // adopting (or terminating) the process.
+    internal static bool TryCreateProcessInInputDesktopSession(string commandLine, string arg, string desktop, short wShowWindow,
+        out int processId, out long startTimeUtcTicks, bool lowIntegrity = false)
     {
+        processId = 0;
+        startTimeUtcTicks = 0;
         if (Common.RunWithNoAdminRight)
         {
             ProcessStartInfo s = new(commandLine, arg);
             s.WindowStyle = wShowWindow != 0 ? ProcessWindowStyle.Normal : ProcessWindowStyle.Hidden;
-            Process p = Process.Start(s);
-
-            return p == null ? 0 : p.Id;
+            using Process p = Process.Start(s);
+            if (p == null) return false;
+            processId = p.Id;
+            try { startTimeUtcTicks = p.StartTime.ToUniversalTime().Ticks; }
+            catch (Exception e) when (e is InvalidOperationException or Win32Exception) { }
+            return true;
         }
 
         string commandLineWithArg = commandLine + " " + arg;
-        int lastError;
-        int dwSessionId;
         IntPtr hUserToken = IntPtr.Zero, hUserTokenDup = IntPtr.Zero;
+        IntPtr pEnv = IntPtr.Zero, pIntegritySid = IntPtr.Zero;
+        NativeMethods.PROCESS_INFORMATION pi = default;
 
         Logger.LogDebug("CreateProcessInInputDesktopSession called, launching " + commandLineWithArg + " on " + desktop);
 
         try
         {
-            dwSessionId = Process.GetCurrentProcess().SessionId;
+            int dwSessionId;
+            using (var self = Process.GetCurrentProcess()) dwSessionId = self.SessionId;
 
-            // Get the user token used by DuplicateTokenEx
-            lastError = (int)NativeMethods.WTSQueryUserToken((uint)dwSessionId, ref hUserToken);
+            // Get the user token used by DuplicateTokenEx. WTSQueryUserToken
+            // returns BOOL; on failure there is no token to duplicate.
+            if (NativeMethods.WTSQueryUserToken((uint)dwSessionId, ref hUserToken) == 0
+                || hUserToken == IntPtr.Zero)
+            {
+                Logger.Log(string.Format(CultureInfo.CurrentCulture,
+                    "WTSQueryUserToken error: {0}", Marshal.GetLastWin32Error()));
+                return false;
+            }
 
             NativeMethods.STARTUPINFO si = default;
             si.cb = Marshal.SizeOf(si);
@@ -172,10 +199,8 @@ internal static class Launch
 
             if (!NativeMethods.DuplicateTokenEx(hUserToken, NativeMethods.MAXIMUM_ALLOWED, ref sa, (int)NativeMethods.SECURITY_IMPERSONATION_LEVEL.SecurityIdentification, (int)NativeMethods.TOKEN_TYPE.TokenPrimary, ref hUserTokenDup))
             {
-                lastError = Marshal.GetLastWin32Error();
-                Logger.Log(string.Format(CultureInfo.CurrentCulture, "DuplicateTokenEx error: {0} Token does not have the privilege.", lastError));
-                _ = NativeMethods.CloseHandle(hUserToken);
-                return 0;
+                Logger.Log(string.Format(CultureInfo.CurrentCulture, "DuplicateTokenEx error: {0} Token does not have the privilege.", Marshal.GetLastWin32Error()));
+                return false;
             }
 
             if (lowIntegrity)
@@ -185,32 +210,23 @@ internal static class Launch
                 // Low
                 string sIntegritySid = "S-1-16-4096";
 
-                bool rv = NativeMethods.ConvertStringSidToSid(sIntegritySid, out IntPtr pIntegritySid);
-
-                if (!rv)
+                if (!NativeMethods.ConvertStringSidToSid(sIntegritySid, out pIntegritySid))
                 {
-                    Logger.Log("ConvertStringSidToSid failed");
-                    _ = NativeMethods.CloseHandle(hUserToken);
-                    _ = NativeMethods.CloseHandle(hUserTokenDup);
-                    return 0;
+                    Logger.Log("ConvertStringSidToSid failed: " + Marshal.GetLastWin32Error());
+                    return false;
                 }
 
                 tIL.Label.Attributes = NativeMethods.SE_GROUP_INTEGRITY;
                 tIL.Label.Sid = pIntegritySid;
 
-                rv = NativeMethods.SetTokenInformation(hUserTokenDup, NativeMethods.TOKEN_INFORMATION_CLASS.TokenIntegrityLevel, ref tIL, (uint)Marshal.SizeOf(tIL) + (uint)IntPtr.Size);
-
-                if (!rv)
+                if (!NativeMethods.SetTokenInformation(hUserTokenDup, NativeMethods.TOKEN_INFORMATION_CLASS.TokenIntegrityLevel, ref tIL, (uint)Marshal.SizeOf(tIL) + (uint)IntPtr.Size))
                 {
-                    Logger.Log("SetTokenInformation failed");
-                    _ = NativeMethods.CloseHandle(hUserToken);
-                    _ = NativeMethods.CloseHandle(hUserTokenDup);
-                    return 0;
+                    Logger.Log("SetTokenInformation failed: " + Marshal.GetLastWin32Error());
+                    return false;
                 }
             }
 
             uint dwCreationFlags = NativeMethods.NORMAL_PRIORITY_CLASS | NativeMethods.CREATE_NEW_CONSOLE;
-            IntPtr pEnv = IntPtr.Zero;
 
             if (NativeMethods.CreateEnvironmentBlock(ref pEnv, hUserTokenDup, true))
             {
@@ -218,10 +234,12 @@ internal static class Launch
             }
             else
             {
+                // A failed call may still leave a partial block behind.
+                if (pEnv != IntPtr.Zero) _ = DestroyEnvironmentBlock(pEnv);
                 pEnv = IntPtr.Zero;
             }
 
-            _ = NativeMethods.CreateProcessAsUser(
+            bool created = NativeMethods.CreateProcessAsUser(
                 hUserTokenDup,        // client's access token
                 null,                   // file to execute
                 commandLineWithArg,     // command line
@@ -232,24 +250,56 @@ internal static class Launch
                 pEnv,                   // pointer to new environment block
                 null,                   // name of current directory
                 ref si,                 // pointer to STARTUPINFO structure
-                out NativeMethods.PROCESS_INFORMATION pi); // receives information about new process
+                out pi);                // receives information about new process
 
-            // GetLastError should be 0
-            int iResultOfCreateProcessAsUser = Marshal.GetLastWin32Error();
-            Logger.LogDebug("CreateProcessAsUser returned " + iResultOfCreateProcessAsUser.ToString(CultureInfo.CurrentCulture));
+            // The BOOL result decides success. GetLastError is only meaningful
+            // on failure and may hold a stale value after a successful call.
+            if (!created)
+            {
+                Logger.Log("CreateProcessAsUser failed: " + Marshal.GetLastWin32Error());
+                return false;
+            }
 
-            // Close handles task
-            _ = NativeMethods.CloseHandle(hUserToken);
-            _ = NativeMethods.CloseHandle(hUserTokenDup);
+            processId = (int)pi.dwProcessId;
+            if (pi.hProcess != IntPtr.Zero
+                && GetProcessTimes(pi.hProcess, out long creation, out _, out _, out _))
+            {
+                // FILETIME (100 ns since 1601) to DateTime ticks (since 0001).
+                startTimeUtcTicks = creation + 504911232000000000L;
+            }
 
-            return (iResultOfCreateProcessAsUser == 0) ? (int)pi.dwProcessId : 0;
+            return processId > 0;
         }
         catch (Exception e)
         {
             Logger.Log(e);
-            return 0;
+            processId = 0;
+            startTimeUtcTicks = 0;
+            return false;
+        }
+        finally
+        {
+            if (pi.hThread != IntPtr.Zero) _ = NativeMethods.CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) _ = NativeMethods.CloseHandle(pi.hProcess);
+            if (pEnv != IntPtr.Zero) _ = DestroyEnvironmentBlock(pEnv);
+            if (pIntegritySid != IntPtr.Zero) _ = LocalFree(pIntegritySid);
+            if (hUserTokenDup != IntPtr.Zero) _ = NativeMethods.CloseHandle(hUserTokenDup);
+            if (hUserToken != IntPtr.Zero) _ = NativeMethods.CloseHandle(hUserToken);
         }
     }
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyEnvironmentBlock(IntPtr environment);
+
+    // ConvertStringSidToSid allocates with LocalAlloc; LocalFree releases it.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(IntPtr process, out long creationTime,
+        out long exitTime, out long kernelTime, out long userTime);
 
 #if CUSTOMIZE_LOGON_SCREEN
     internal static bool CreateLowIntegrityProcess(string commandLine, string args, int wait, bool killIfTimedOut, long limitedMem, short wShowWindow = 0)
@@ -269,14 +319,9 @@ internal static class Launch
                 while (true)
                 {
                     Process p;
-
                     try
                     {
-                        if ((p = Process.GetProcessById(processId)) == null)
-                        {
-                            Logger.Log("Process exited!");
-                            break;
-                        }
+                        p = Process.GetProcessById(processId);
                     }
                     catch (ArgumentException)
                     {
@@ -284,10 +329,13 @@ internal static class Launch
                         break;
                     }
 
-                    if ((!p.HasExited && p.PrivateMemorySize64 > limitedMem) || (++sec > (wait / 1000)))
+                    using (p)
                     {
-                        Logger.Log(string.Format(CultureInfo.CurrentCulture, "Process log (mem): {0}, {1}", sec, p.PrivateMemorySize64));
-                        return false;
+                        if ((!p.HasExited && p.PrivateMemorySize64 > limitedMem) || (++sec > (wait / 1000)))
+                        {
+                            Logger.Log(string.Format(CultureInfo.CurrentCulture, "Process log (mem): {0}, {1}", sec, p.PrivateMemorySize64));
+                            return false;
+                        }
                     }
 
                     Thread.Sleep(1000);
@@ -295,17 +343,19 @@ internal static class Launch
             }
             else
             {
-                Process p;
-
-                if ((p = Process.GetProcessById(processId)) == null)
+                try
+                {
+                    using Process p = Process.GetProcessById(processId);
+                    if (NativeMethods.WaitForSingleObject(p.Handle, wait) != NativeMethods.WAIT_OBJECT_0 && killIfTimedOut)
+                    {
+                        Logger.Log("Process log (time).");
+                        TerminateProcessTree(p.Handle, (uint)processId, -1);
+                        return false;
+                    }
+                }
+                catch (ArgumentException)
                 {
                     Logger.Log("Process exited!");
-                }
-                else if (NativeMethods.WaitForSingleObject(p.Handle, wait) != NativeMethods.WAIT_OBJECT_0 && killIfTimedOut)
-                {
-                    Logger.Log("Process log (time).");
-                    TerminateProcessTree(p.Handle, (uint)processId, -1);
-                    return false;
                 }
             }
         }
@@ -318,10 +368,13 @@ internal static class Launch
         if (processID > 0 && hProcess.ToInt32() > 0)
         {
             Process[] processes = Process.GetProcesses();
-            int dwSessionId = Process.GetCurrentProcess().SessionId;
+            int dwSessionId;
+            using (var self = Process.GetCurrentProcess()) dwSessionId = self.SessionId;
 
             foreach (Process p in processes)
             {
+              using (p)
+              {
                 if (p.SessionId == dwSessionId)
                 {
                     NativeMethods.PROCESS_BASIC_INFORMATION processBasicInformation = default;
@@ -347,6 +400,7 @@ internal static class Launch
                         continue;
                     }
                 }
+              }
             }
 
             _ = NativeMethods.TerminateProcess(hProcess, (IntPtr)exitCode);

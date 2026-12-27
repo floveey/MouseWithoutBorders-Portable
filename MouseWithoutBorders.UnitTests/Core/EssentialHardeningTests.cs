@@ -34,14 +34,21 @@ public sealed class EssentialHardeningTests
     }
 
     [TestMethod]
-    public void CorruptPreferencesArePreservedAndRejected()
+    public void CorruptPreferencesAreRejectedOnReadButHealOnSave()
     {
         File.WriteAllText(path, "broken JSON");
         var utils = new SettingsUtils(path);
+        // Reading never silently resets a damaged file...
         Assert.ThrowsException<InvalidDataException>(() => utils.GetSettingsOrDefault<MouseWithoutBordersSettings>("MouseWithoutBorders"));
         Assert.AreEqual("broken JSON", File.ReadAllText(path));
-        Assert.ThrowsException<InvalidDataException>(() => PortableSettingsStore.Write(path, Document("new-key")));
-        Assert.AreEqual("broken JSON", File.ReadAllText(path));
+
+        // ...but saving a new configuration heals it instead of being blocked
+        // forever; the damaged original is preserved as the .corrupt backup.
+        PortableSettingsStore.Write(path, Document("new-key"));
+        Assert.AreEqual("new-key", PortableSettingsStore.Read(path).Properties.SecurityKey.Value);
+        string[] corruptBackups = Directory.GetFiles(directory, "*.corrupt-*");
+        Assert.AreEqual(1, corruptBackups.Length);
+        Assert.AreEqual("broken JSON", File.ReadAllText(corruptBackups[0]));
     }
 
     [TestMethod]

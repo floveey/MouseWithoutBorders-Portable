@@ -69,6 +69,10 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(640, 575);
+        // At high DPI on a small screen the scaled dialog can exceed the
+        // working area; clamp it (OnLoad/DpiChanged) and scroll instead of
+        // pushing the Install/Cancel buttons off screen.
+        AutoScroll = true;
         // System colors keep the dialog readable in high contrast, where a
         // hard-coded white background would hide the light system text.
         BackColor = SystemColors.Window;
@@ -103,6 +107,16 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         languageSelector.SelectedIndexChanged += (_, _) =>
         {
             UiLanguage.SetLanguage(SelectedLanguage);
+            if (installingExistingPreferences)
+            {
+                // The install path moves the existing preferences file, so
+                // persist the choice there now; otherwise the installed
+                // copy starts in the previously saved language. (First
+                // launch passes SelectedLanguage to the initial save.)
+                try { Setting.Values.SetLanguage(SelectedLanguage); }
+                catch (Exception) { /* Installation re-saves preferences; keep the dialog usable. */ }
+            }
+
             RefreshLanguage();
         };
 
@@ -291,6 +305,46 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         installDirectoryTextBox.TextChanged += (_, _) => RefreshInstallChoices();
         RefreshInstallChoices();
         RefreshLanguage();
+    }
+
+    // Pure clamp used on load and DPI changes: never larger than the
+    // working area once window chrome is accounted for.
+    internal static Size ClampClientSize(Size desired, Size workingArea, Size frame)
+    {
+        return new Size(
+            Math.Max(1, Math.Min(desired.Width, workingArea.Width - frame.Width)),
+            Math.Max(1, Math.Min(desired.Height, workingArea.Height - frame.Height)));
+    }
+
+    private void ClampToWorkingArea()
+    {
+        var screen = IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen;
+        if (screen == null)
+        {
+            return;
+        }
+
+        var work = screen.WorkingArea;
+        var frame = new Size(Width - ClientSize.Width, Height - ClientSize.Height);
+        ClientSize = ClampClientSize(ClientSize, work.Size, frame);
+        if (WindowState == FormWindowState.Normal)
+        {
+            Location = new Point(
+                Math.Clamp(Left, work.Left, Math.Max(work.Left, work.Right - Width)),
+                Math.Clamp(Top, work.Top, Math.Max(work.Top, work.Bottom - Height)));
+        }
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        ClampToWorkingArea();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        ClampToWorkingArea();
     }
 
     private void RefreshLanguage()

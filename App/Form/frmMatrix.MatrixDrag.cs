@@ -72,8 +72,8 @@ internal partial class FrmMatrix
             this.owner = owner;
             order = (Machine[])owner.machines.Clone();
             Name = "computerMatrixSurface";
-            AccessibleName = "Computer layout";
-            AccessibleDescription = "Drag monitors to arrange computers. Use arrow keys to select a monitor and Control plus arrow keys to move it. Escape cancels a drag.";
+            AccessibleName = UiLanguage.Text("Computer layout");
+            AccessibleDescription = UiLanguage.Text("Drag monitors to arrange computers. Use arrow keys to select a monitor and Control plus arrow keys to move it. Escape cancels a drag.");
             TabStop = true;
             // The legacy GroupBox is transparent. Resolve the actual background
             // instead of making the buffered surface repaint its ancestors.
@@ -88,8 +88,8 @@ internal partial class FrmMatrix
                 machine.NameEditor.Dock = DockStyle.None;
                 Controls.Add(machine.NameEditor);
                 Controls.Add(machine.EnabledBox);
-                machine.NameEditor.AccessibleName = "Computer name";
-                machine.EnabledBox.AccessibleName = "Enable computer";
+                machine.NameEditor.AccessibleName = UiLanguage.Text("Computer name");
+                machine.EnabledBox.AccessibleName = UiLanguage.Text("Enable computer");
                 machine.NameEditor.TextChanged += (_, _) => Invalidate();
                 machine.EnabledBox.CheckedChanged += (_, _) => Invalidate();
             }

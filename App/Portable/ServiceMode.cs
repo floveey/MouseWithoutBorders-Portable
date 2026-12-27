@@ -17,6 +17,7 @@ using System.Windows.Forms;
 
 using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
+using PowerToys.GPOWrapper;
 
 namespace MouseWithoutBorders.Core;
 
@@ -78,6 +79,9 @@ internal static class ServiceMode
     internal const string StatusArgument = "--service-status";
     internal const string PrefsArgument = "--prefs";
     internal const string UserSidArgument = "--user-sid";
+    internal const string CallerPidArgument = "--caller-pid";
+    internal const string CallerStartTicksArgument = "--caller-start-ticks";
+    internal const string DesktopRequestFileName = "MouseWithoutBorders.desktop-request.json";
 
     internal const string RegistryKeyPath = @"SOFTWARE\MouseWithoutBordersPortable";
     internal const string RegistryPrefsValue = "PrefsPath";
@@ -94,6 +98,7 @@ internal static class ServiceMode
     private const uint SERVICE_START = 0x0010;
     private const uint SERVICE_STOP = 0x0020;
     private const uint SERVICE_STOPPED = 0x00000001;
+    private const uint SERVICE_RUNNING = 0x00000004;
 
     internal static bool IsServiceInvocation(string[] args) => HasArgument(args, ServiceArgument);
 
@@ -369,6 +374,146 @@ internal static class ServiceMode
         && arguments[1].Equals(desktop, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Desktops the monitor must keep covered. A requested custom desktop
+    /// (screen-saver and similar) is <em>added</em> to the standard set, never
+    /// a replacement for it: winlogon is always covered and default is covered
+    /// whenever a user is signed in, so passing a custom desktop can no longer
+    /// leave the sign-in/lock screen without an instance.
+    /// </summary>
+    internal static List<string> DesiredDesktops(string desktopArg, bool userSignedIn)
+    {
+        var wanted = new List<string> { "winlogon" };
+        if (userSignedIn)
+        {
+            wanted.Add("default");
+        }
+
+        if (!string.IsNullOrWhiteSpace(desktopArg)
+            && TryNormalizeDesktopName(desktopArg, out string custom)
+            && !wanted.Exists(d => d.Equals(custom, StringComparison.OrdinalIgnoreCase)))
+        {
+            wanted.Add(custom);
+        }
+
+        return wanted;
+    }
+
+    /// <summary>
+    /// A custom-desktop request handed to an already-running monitor. A service
+    /// start argument only reaches the monitor when the service was stopped,
+    /// so a screen-saver desktop requested while it runs is passed through
+    /// this small file next to the preferences instead. The desktop name is
+    /// whitelist-validated on both sides; the file carries nothing else.
+    /// </summary>
+    internal static string BuildDesktopRequest(string desktop) =>
+        "{\"desktop\":" + System.Text.Json.JsonSerializer.Serialize(desktop) + "}";
+
+    internal static bool TryParseDesktopRequest(string json, out string desktop)
+    {
+        desktop = null;
+        if (string.IsNullOrWhiteSpace(json) || json.Length > 4096)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("desktop", out var value)
+                || value.ValueKind != System.Text.Json.JsonValueKind.String)
+            {
+                return false;
+            }
+
+            return TryNormalizeDesktopName(value.GetString(), out desktop);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Process ids an orphan sweep must never terminate: the maintenance
+    /// command itself, the settings window that asked for it (which may be the
+    /// SYSTEM default-desktop instance, indistinguishable from an orphan by
+    /// command line alone) and every ancestor of either. Pure so the exclusion
+    /// rule is unit-testable without real processes.
+    /// </summary>
+    internal static HashSet<int> BuildSweepExclusionSet(
+        int selfProcessId, int callerProcessId, IEnumerable<int> ancestorProcessIds)
+    {
+        var excluded = new HashSet<int>();
+        if (selfProcessId > 0)
+        {
+            excluded.Add(selfProcessId);
+        }
+
+        if (callerProcessId > 0)
+        {
+            excluded.Add(callerProcessId);
+        }
+
+        if (ancestorProcessIds != null)
+        {
+            foreach (int ancestor in ancestorProcessIds)
+            {
+                if (ancestor > 0)
+                {
+                    excluded.Add(ancestor);
+                }
+            }
+        }
+
+        return excluded;
+    }
+
+    internal static bool IsExcludedFromSweep(int processId, HashSet<int> excluded) =>
+        processId <= 0 || (excluded != null && excluded.Contains(processId));
+
+    /// <summary>
+    /// Filtered variant for the SYSTEM instance restarting desktop instances:
+    /// besides <see cref="ShouldTerminateOnServiceRestart(int,int,string)"/>,
+    /// only a process in the same session, running this executable and (when it
+    /// names one) the same preferences file may be terminated. A same-named
+    /// copy in another session (fast user switching, RDP) or another portable
+    /// folder is left alone. Unknown session/executable fails closed.
+    /// </summary>
+    internal static bool ShouldTerminateOnServiceRestart(
+        int processId, int currentProcessId, string commandLine,
+        int processSessionId, int currentSessionId,
+        string executablePath, string prefsPath)
+    {
+        if (processSessionId < 0 || currentSessionId < 0 || processSessionId != currentSessionId)
+        {
+            return false;
+        }
+
+        if (!ShouldTerminateOnServiceRestart(processId, currentProcessId, commandLine)
+            || !TryParseCommandLineArguments(commandLine, out var arguments))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(executablePath) && !PathsEqual(arguments[0], executablePath))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(prefsPath))
+        {
+            string named = GetPrefsFromCommandLine(commandLine);
+            if (!string.IsNullOrEmpty(named) && !PathsEqual(named, prefsPath))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// True when a command line is a desktop instance the service launched:
     /// this executable, a winlogon/default desktop argument and a <c>--prefs</c>
     /// value (matching <paramref name="prefsPath"/> when one is given). Used to
@@ -387,8 +532,10 @@ internal static class ServiceMode
             return false;
         }
 
-        if (!arguments[1].Equals("winlogon", StringComparison.OrdinalIgnoreCase)
-            && !arguments[1].Equals("default", StringComparison.OrdinalIgnoreCase))
+        // Any desktop the monitor may launch on (winlogon, default, Screen-saver
+        // or another requested desktop), not only the two standard ones: an
+        // orphaned screen-saver instance must be swept/adopted too.
+        if (!TryNormalizeDesktopName(arguments[1], out _))
         {
             return false;
         }
@@ -711,6 +858,14 @@ internal static class ServiceMode
     /// </summary>
     internal static bool TryStartService(string desktop = null)
     {
+        // Same policy rule the settings getter and the monitor apply: a
+        // GPO-disabled service mode is never started, whoever asks.
+        if (GPOWrapper.GetConfiguredMwbAllowServiceModeValue() == GpoRuleConfigured.Disabled)
+        {
+            Logger.Log("Service mode is disabled by policy; not starting the service.");
+            return false;
+        }
+
         if (!string.IsNullOrWhiteSpace(desktop)
             && !TryNormalizeDesktopName(desktop, out desktop))
         {
@@ -719,6 +874,27 @@ internal static class ServiceMode
             // the winlogon/default instances are still ensured.
             Logger.Log("Ignoring an invalid desktop name for the service start request.");
             desktop = null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(desktop))
+        {
+            // Reach an already-running monitor too: the start argument below
+            // is dropped by the SCM when the service is already running.
+            try
+            {
+                string directory = Path.GetDirectoryName(PortableApplication.CurrentSettingsPath);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    File.WriteAllText(
+                        Path.Combine(directory, DesktopRequestFileName),
+                        BuildDesktopRequest(desktop));
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException)
+            {
+                Logger.Log("Cannot write the desktop request for the service monitor: " + e.Message);
+            }
         }
 
         IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
@@ -743,16 +919,26 @@ internal static class ServiceMode
                 if (StartServiceW(service, startArgs?.Length ?? 0, startArgs))
                 {
                     Logger.Log("Service mode: service start requested" + (desktop == null ? "." : $" for desktop {desktop}."));
-                    return true;
+                }
+                else
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != ErrorServiceAlreadyRunning)
+                    {
+                        Logger.Log($"Cannot start the service: {new Win32Exception(error).Message}");
+                        return false;
+                    }
                 }
 
-                int error = Marshal.GetLastWin32Error();
-                if (error == ErrorServiceAlreadyRunning)
+                // Do not report success for a start that immediately stops
+                // again (for example because the preferences say service mode
+                // is off): only a service that reaches RUNNING counts.
+                if (WaitForServiceState(service, SERVICE_RUNNING, 15_000))
                 {
                     return true;
                 }
 
-                Logger.Log($"Cannot start the service: {new Win32Exception(error).Message}");
+                Logger.Log("The service did not reach the running state.");
                 return false;
             }
             finally
@@ -785,13 +971,27 @@ internal static class ServiceMode
 
             try
             {
-                if (ControlService(service, 0x00000001 /* SERVICE_CONTROL_STOP */, out _))
+                if (!ControlService(service, 0x00000001 /* SERVICE_CONTROL_STOP */, out _))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 1062 /* ERROR_SERVICE_NOT_ACTIVE */)
+                    {
+                        return true;
+                    }
+
+                    Logger.Log($"Cannot stop the service: {new Win32Exception(error).Message}");
+                    return false;
+                }
+
+                // A stop request being accepted is not the service being
+                // stopped; only report success once it actually is.
+                if (WaitForServiceState(service, SERVICE_STOPPED, 15_000))
                 {
                     return true;
                 }
 
-                int error = Marshal.GetLastWin32Error();
-                return error == 1062 /* ERROR_SERVICE_NOT_ACTIVE */;
+                Logger.Log("The service did not stop within 15 seconds.");
+                return false;
             }
             finally
             {
@@ -824,10 +1024,27 @@ internal static class ServiceMode
         }
 
         string userSid = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
+        // Identify this (settings) process to the elevated command: its orphan
+        // sweep must never terminate the window that asked for the operation,
+        // which in service mode is itself a SYSTEM desktop instance. The start
+        // ticks let the elevated side reject a recycled PID.
+        long callerStartTicks = 0;
+        try
+        {
+            using var self = Process.GetCurrentProcess();
+            callerStartTicks = self.StartTime.ToUniversalTime().Ticks;
+        }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            // The PID alone still identifies the caller for the sweep exclusion.
+        }
+
         var startInfo = new ProcessStartInfo(
             executablePath,
             argument + " " + PrefsArgument + " " + QuoteArgument(PortableApplication.CurrentSettingsPath)
-                + " " + UserSidArgument + " " + QuoteArgument(userSid))
+                + " " + UserSidArgument + " " + QuoteArgument(userSid)
+                + " " + CallerPidArgument + " " + Environment.ProcessId.ToString(CultureInfo.InvariantCulture)
+                + " " + CallerStartTicksArgument + " " + callerStartTicks.ToString(CultureInfo.InvariantCulture))
         {
             UseShellExecute = true,
             Verb = "runas",
@@ -905,6 +1122,36 @@ internal static class ServiceMode
                     ? "The service could not be uninstalled. See the {0} log for details."
                     : "The service could not be installed. See the {0} log for details.",
                     Application.ProductName);
+        }
+    }
+
+    private static bool WaitForServiceState(IntPtr service, uint wantedState, int timeoutMilliseconds)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
+        while (true)
+        {
+            if (!QueryServiceStatus(service, out SERVICE_STATUS status))
+            {
+                return false;
+            }
+
+            if (status.dwCurrentState == wantedState)
+            {
+                return true;
+            }
+
+            // A terminal state other than the wanted one will not turn into it.
+            if (status.dwCurrentState == SERVICE_STOPPED && wantedState == SERVICE_RUNNING)
+            {
+                return false;
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                return false;
+            }
+
+            System.Threading.Thread.Sleep(250);
         }
     }
 

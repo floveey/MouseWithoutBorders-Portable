@@ -1096,14 +1096,84 @@ internal static class MachineStuff
 
     internal static void AssertOneInstancePerDesktopSession()
     {
-        string eventName = $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-{WinAPI.GetMyDesktop()}-{Common.CurrentProcess.SessionId}";
-        oneInstanceCheck = new EventWaitHandle(false, EventResetMode.ManualReset, eventName, out bool created);
+        string desktop = WinAPI.GetMyDesktop();
+        string eventName = $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-{desktop}-{Common.CurrentProcess.SessionId}";
+        oneInstanceCheck = Common.CreateGlobalEvent(eventName, out bool created);
 
-        if (!created)
+        if (created)
+        {
+            return;
+        }
+
+        // The name already existed. That is only a genuine second instance
+        // when another copy of this executable is actually running on this
+        // desktop/session; a name squatted by an unrelated process (or left
+        // with a restrictive ACL, in which case CreateGlobalEvent returned
+        // null) must not make this instance kill itself.
+        bool ownerTrusted = oneInstanceCheck != null
+            && Common.IsTrustedNamedObjectOwner(Common.GetWaitHandleOwner(oneInstanceCheck));
+        if (HasPeerInstanceOnDesktop(desktop))
         {
             Logger.TelemetryLogTrace($"Second instance found: {eventName}.", SeverityLevel.Warning, true);
             Common.CurrentProcess.KillProcess(true);
+            return;
         }
+
+        Logger.Log($"Global event {eventName} already existed "
+            + $"(trusted owner: {ownerTrusted}) but no peer instance is running; "
+            + "treating it as squatted/stale and continuing without the one-instance guard.");
+        oneInstanceCheck?.Close();
+        oneInstanceCheck = null;
+    }
+
+    private static bool HasPeerInstanceOnDesktop(string desktop)
+    {
+        try
+        {
+            int sessionId = Common.CurrentProcess.SessionId;
+            foreach (var process in Process.GetProcessesByName(Common.BinaryName))
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (process.Id == Common.CurrentProcess.Id
+                            || process.SessionId != sessionId)
+                        {
+                            continue;
+                        }
+
+                        string commandLine = ServiceHost.TryGetProcessCommandLine(process.Id);
+                        if (commandLine == null
+                            || !ServiceMode.TryParseCommandLineArguments(commandLine, out var arguments)
+                            || !ServiceMode.PathsEqual(arguments[0], Application.ExecutablePath))
+                        {
+                            continue;
+                        }
+
+                        string peerDesktop = arguments.Count > 1
+                            && !arguments[1].StartsWith("--", StringComparison.Ordinal)
+                            ? arguments[1]
+                            : "default";
+                        if (peerDesktop.Equals(desktop, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+                    catch (Exception e) when (e is InvalidOperationException
+                        or System.ComponentModel.Win32Exception or NotSupportedException)
+                    {
+                        // Process exited while inspecting.
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Logger.Log(e);
+        }
+
+        return false;
     }
 
     internal static ID IdFromName(string name)

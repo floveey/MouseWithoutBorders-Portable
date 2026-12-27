@@ -472,10 +472,19 @@ namespace MouseWithoutBorders
             // 1 sec
             if (helperTimerCounter % 5 == 0)
             {
-                const string unsaved = " (preferences could not be saved)";
+                string unsaved = UiLanguage.Text(" (preferences could not be saved)");
                 bool unsavedChanges = Setting.Values.SaveFailed;
-                if (unsavedChanges != Text.EndsWith(unsaved, StringComparison.Ordinal))
-                    Text = unsavedChanges ? Text + unsaved : Text[..^unsaved.Length];
+                bool hasSuffix = Text.EndsWith(unsaved, StringComparison.Ordinal)
+                    || Text.EndsWith(" (preferences could not be saved)", StringComparison.Ordinal);
+                if (unsavedChanges && !Text.EndsWith(unsaved, StringComparison.Ordinal))
+                {
+                    if (hasSuffix) Text = Text[..Text.LastIndexOf(" (", StringComparison.Ordinal)];
+                    Text += unsaved;
+                }
+                else if (!unsavedChanges && hasSuffix)
+                {
+                    Text = Text[..Text.LastIndexOf(" (", StringComparison.Ordinal)];
+                }
 #if PORTABLE_SINGLE_FILE
                 RefreshPortableEasyMouseControls();
 #else
@@ -565,7 +574,12 @@ namespace MouseWithoutBorders
                             Application.ProductName, keyNotMatchedMachines, FrmAbout.AssemblyVersion),
                         20000,
                         ToolTipIcon.Warning,
-                        Setting.Values.ShowClipNetStatus);
+                        showBalloonTip: true,
+                        // A key mismatch blocks pairing entirely, so it is
+                        // shown even when background notifications are off
+                        // (their default); otherwise first pairing fails
+                        // silently apart from the tile status.
+                        forceShow: true);
                 }
             }
             else

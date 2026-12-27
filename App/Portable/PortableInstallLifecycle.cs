@@ -1,4 +1,4 @@
-// Copyright (c) Mouse Without Borders Portable contributors
+﻿// Copyright (c) Mouse Without Borders Portable contributors
 // Licensed under the MIT license.
 #if PORTABLE_SINGLE_FILE
 using System;
@@ -20,7 +20,7 @@ namespace MouseWithoutBorders.Core;
 internal static class PortableInstallLifecycle
 {
     internal const string LaunchArgument = "--mwb-launch-installed";
-    private const string SettingsPipe = "MouseWithoutBorders/SettingsSync";
+    private static string SettingsPipe => Program.SettingsSyncPipeName();
 
     internal static ProcessStartInfo CreateLaunchHelperStartInfo(string executable, string directory, int parentId, long parentStarted)
     {

@@ -120,7 +120,7 @@ internal partial class FrmMatrix
     private static SettingsStack Section(string title, bool compact = false)
     {
         var stack = new SettingsStack(compact: compact);
-        stack.Add(new Label { Text = title, AutoSize = true, ForeColor = Color.DarkGreen, UseMnemonic = false });
+        stack.Add(new Label { Text = title, AutoSize = true, ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : Color.DarkGreen, UseMnemonic = false });
         return stack;
     }
     private void SetOptionTip(Control option, string defaults, string explanation)
@@ -393,7 +393,10 @@ internal partial class FrmMatrix
     private void SettingsError(Exception error)
     {
         Logger.Log("Settings: " + error.Message);
-        MessageBox.Show(IsDisposed ? null : this, error.Message, UiLanguage.Text("Could not change setting"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        MessageBox.Show(IsDisposed ? null : this,
+            UiLanguage.Text("The setting could not be saved. Your previous value is unchanged.") + "\r\n\r\n"
+                + UiLanguage.Text("Details:") + " " + error.Message,
+            UiLanguage.Text("Could not change setting"), MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private void AddPortableSettingsTab()
@@ -486,17 +489,32 @@ internal partial class FrmMatrix
             ServiceInstallState.InstalledForThisPath when prefsMatch && !useService => "Enable service mode",
             ServiceInstallState.InstalledForThisPath when prefsMatch => "Repair service registration…",
             ServiceInstallState.InstalledForAnotherPath => "Point the service at this copy…",
+            ServiceInstallState.Unknown => "Check service state again",
             _ => "Install and enable service…",
         });
         bool policyDisabled = Setting.Values.AllowServiceModeIsGpoConfigured;
-        if (policyDisabled)
+        if (policyDisabled && !serviceBusy)
         {
             serviceStatusLabel.Text = UiLanguage.Text("Service mode is disabled by administrator policy.");
         }
 
-        serviceInstallButton.Enabled = !policyDisabled && !serviceBusy && state != ServiceInstallState.Unknown
-            && !(state == ServiceInstallState.InstalledForThisPath && prefsMatch && useService && running);
-        serviceUninstallButton.Enabled = !serviceBusy && state == ServiceInstallState.InstalledForThisPath;
+        if (serviceBusy)
+        {
+            serviceStatusLabel.Text = UiLanguage.Text("Working on the service… Windows may ask for administrator approval. Please wait.");
+        }
+        else if (state == ServiceInstallState.Unknown && !policyDisabled)
+        {
+            serviceStatusLabel.Text = UiLanguage.Text("The service state could not be read. Choose Check service state again; if it keeps failing, restart Mouse Without Borders or uninstall the service from Windows Services (MouseWithoutBorders.Portable.Service).");
+        }
+
+        // Repair stays available while the service is running: a running
+        // service can still have a stale registration, preferences path or
+        // DACL, and disabling the button left no way to fix it short of
+        // uninstalling. Unknown keeps a retry path instead of a dead end,
+        // and a service registered for another copy can still be removed.
+        serviceInstallButton.Enabled = !policyDisabled && !serviceBusy;
+        serviceUninstallButton.Enabled = !serviceBusy
+            && state is ServiceInstallState.InstalledForThisPath or ServiceInstallState.InstalledForAnotherPath;
     }
 
     // Persists UseService durably before any restart is offered: the restarted
@@ -528,21 +546,77 @@ internal partial class FrmMatrix
         }
     }
 
+    // Why a preferences path cannot host the service, as an English source
+    // string for UiLanguage; null when the path is acceptable. Pure and
+    // testable: the elevated side would grant ACLs on the preferences
+    // folder, so a drive root or the Windows directory must be rejected
+    // here, before the confirmation dialog and the UAC prompt.
+    internal static string ServicePrefsPathProblem(string prefsPath, string windowsDirectory)
+    {
+        if (ServiceMode.TryValidatePrefsPath(prefsPath, windowsDirectory, out _))
+        {
+            return null;
+        }
+
+        string folder = null;
+        try { folder = Path.GetDirectoryName(prefsPath); } catch (ArgumentException) { }
+        if (!string.IsNullOrEmpty(folder))
+        {
+            string root = Path.GetPathRoot(folder);
+            if (!string.IsNullOrEmpty(root)
+                && folder.TrimEnd('\\', '/').Equals(root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            {
+                return "Mouse Without Borders is running from the root of a drive ({0}). The system service cannot be installed from there, because Windows would have to grant the service access to the whole drive.\r\n\r\nMove this folder somewhere like Documents or Desktop, start Mouse Without Borders from the new location, then install the service again. Nothing was changed and no administrator approval was requested.";
+            }
+
+            if (!string.IsNullOrWhiteSpace(windowsDirectory)
+                && (folder.Equals(windowsDirectory.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+                    || folder.StartsWith(windowsDirectory.TrimEnd('\\', '/') + "\\", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "Mouse Without Borders is running from inside the Windows folder ({0}). The system service cannot be installed from there.\r\n\r\nMove this folder somewhere like Documents or Desktop, start Mouse Without Borders from the new location, then install the service again. Nothing was changed and no administrator approval was requested.";
+            }
+        }
+
+        return "The preferences file location ({0}) cannot be used by the system service. Move this folder somewhere like Documents or Desktop, start Mouse Without Borders from the new location, then install the service again. Nothing was changed and no administrator approval was requested.";
+    }
+
+    private void SetServiceBusy(bool busy)
+    {
+        serviceBusy = busy;
+        if (!IsDisposed)
+        {
+            UseWaitCursor = busy;
+        }
+
+        RefreshServiceSection();
+    }
+
     private void ServiceInstallButton_Click(object sender, EventArgs e)
     {
-        var state = ServiceMode.Query(out string registeredPath, out bool running);
+        if (serviceBusy)
+        {
+            return;
+        }
+
+        var state = ServiceMode.Query(out string registeredPath, out _);
+        if (state == ServiceInstallState.Unknown)
+        {
+            // Retry path for an unreadable state instead of a dead end.
+            RefreshServiceSection();
+            return;
+        }
+
         string registeredPrefs = ServiceMode.GetPrefsFromCommandLine(registeredPath);
         bool prefsMatch = ServiceMode.PathsEqual(registeredPrefs, PortableApplication.CurrentSettingsPath);
 
-        if (state == ServiceInstallState.InstalledForThisPath && prefsMatch
-            && (!Setting.Values.UseService || running))
+        if (state == ServiceInstallState.InstalledForThisPath && prefsMatch && !Setting.Values.UseService)
         {
-            // "Enable service mode" (registration already matches) or the service
-            // is already running: nothing to rewrite, just persist and restart.
-            // The remaining matched-but-not-running case is "Repair service
-            // registration…": fall through to Install below so the registration,
-            // preferences path and DACL are rewritten and the service is started,
-            // instead of only offering a restart that changes nothing.
+            // "Enable service mode": the registration already matches, so
+            // nothing is rewritten; just persist and restart. The matched
+            // and already-enabled cases are "Repair service registration…"
+            // (including while the service is running) and fall through to
+            // Install below so the registration, preferences path and DACL
+            // are rewritten and the service is started.
             if (!TrySetUseService(true))
             {
                 return;
@@ -550,6 +624,21 @@ internal partial class FrmMatrix
 
             RefreshServiceSection();
             OfferRestartForServiceMode();
+            return;
+        }
+
+        // Pre-flight before the confirmation and any UAC prompt: running
+        // from a drive root or the Windows folder can never host the
+        // service, and the user should learn that here, not from an
+        // elevated failure after approving.
+        string problem = ServicePrefsPathProblem(
+            PortableApplication.CurrentSettingsPath,
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        if (problem != null)
+        {
+            MessageBox.Show(this,
+                UiLanguage.Format(problem, Path.GetDirectoryName(PortableApplication.CurrentSettingsPath) ?? PortableApplication.CurrentSettingsPath),
+                UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -562,11 +651,10 @@ internal partial class FrmMatrix
             return;
         }
 
-        serviceBusy = true;
-        RefreshServiceSection();
+        SetServiceBusy(true);
         ServiceMode.Install(result =>
         {
-            serviceBusy = false;
+            SetServiceBusy(false);
             if (result == ServiceInstallResult.Succeeded)
             {
                 // Persist even if the window closed during the UAC prompt,
@@ -596,6 +684,11 @@ internal partial class FrmMatrix
 
     private void ServiceUninstallButton_Click(object sender, EventArgs e)
     {
+        if (serviceBusy)
+        {
+            return;
+        }
+
         if (MessageBox.Show(this,
             UiLanguage.Text("Uninstall the Mouse Without Borders service and turn service mode off?\r\n\r\nThe sign-in, lock and UAC screens will no longer be shared. Your preferences are kept. Administrator approval is required."),
             UiLanguage.Text("System service mode"),
@@ -604,11 +697,10 @@ internal partial class FrmMatrix
             return;
         }
 
-        serviceBusy = true;
-        RefreshServiceSection();
+        SetServiceBusy(true);
         ServiceMode.Uninstall(result =>
         {
-            serviceBusy = false;
+            SetServiceBusy(false);
             if (result == ServiceInstallResult.Succeeded)
             {
                 // Persist even if the window closed during the UAC prompt, so a
