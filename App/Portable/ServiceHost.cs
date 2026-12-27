@@ -3429,9 +3429,54 @@ internal static class ServiceHost
     /// </summary>
     internal static bool HasCompletePriorInstallCapture(
         bool created, string priorBinaryPath, string priorDaclSddl) =>
-        created
-        || (TryParsePriorServiceBinaryPath(priorBinaryPath, out _, out _)
-            && IsRestorableDaclSddl(priorDaclSddl));
+        ClassifyPriorInstallCapture(created, priorBinaryPath, priorDaclSddl)
+            == PriorInstallCaptureStatus.Complete;
+
+    /// <summary>
+    /// Why a prior-install capture is (in)complete, distinguishing a
+    /// transient SCM/security query failure (nothing captured; a
+    /// retry may succeed) from a registration or DACL that was read
+    /// but is malformed or not in a form this product wrote (retrying
+    /// the repair can never succeed; the service must be uninstalled
+    /// and installed again). Pure for tests apart from the DACL
+    /// restorability conversion.
+    /// </summary>
+    internal enum PriorInstallCaptureStatus
+    {
+        Complete,
+        RegistrationUnreadable,
+        RegistrationMalformed,
+        SecurityDescriptorUnreadable,
+        SecurityDescriptorMalformed,
+    }
+
+    internal static PriorInstallCaptureStatus ClassifyPriorInstallCapture(
+        bool created, string priorBinaryPath, string priorDaclSddl)
+    {
+        if (created)
+        {
+            return PriorInstallCaptureStatus.Complete;
+        }
+
+        if (string.IsNullOrWhiteSpace(priorBinaryPath))
+        {
+            return PriorInstallCaptureStatus.RegistrationUnreadable;
+        }
+
+        if (!TryParsePriorServiceBinaryPath(priorBinaryPath, out _, out _))
+        {
+            return PriorInstallCaptureStatus.RegistrationMalformed;
+        }
+
+        if (string.IsNullOrWhiteSpace(priorDaclSddl))
+        {
+            return PriorInstallCaptureStatus.SecurityDescriptorUnreadable;
+        }
+
+        return IsRestorableDaclSddl(priorDaclSddl)
+            ? PriorInstallCaptureStatus.Complete
+            : PriorInstallCaptureStatus.SecurityDescriptorMalformed;
+    }
 
     /// <summary>
     /// The UseService value an install rollback must write back, or
@@ -3612,24 +3657,44 @@ internal static class ServiceHost
                         + "preferences path as unchanged for rollback.");
                 }
 
-                if (!HasCompletePriorInstallCapture(
-                        created, priorBinaryPath, priorDaclSddl))
+                PriorInstallCaptureStatus captureStatus =
+                    ClassifyPriorInstallCapture(
+                        created, priorBinaryPath, priorDaclSddl);
+                if (captureStatus != PriorInstallCaptureStatus.Complete)
                 {
-                    // Repair/reinstall with an unreadable prior
+                    // Repair/reinstall without a restorable prior
                     // registration or DACL: nothing has been changed
                     // yet (the service was not even stopped), and
                     // proceeding would overwrite state that a later
                     // failure could not roll back -- or silently drop
                     // the installing user's DACL entry while reporting
-                    // success. Abort before any change instead.
-                    Log("Cannot capture a restorable prior service "
-                        + (TryParsePriorServiceBinaryPath(
-                                priorBinaryPath, out _, out _)
+                    // success. Abort before any change instead. The
+                    // guidance differs by cause: a transient query
+                    // failure may clear on retry, but a malformed
+                    // registration/descriptor will fail every repair
+                    // identically, so only uninstall + install helps.
+                    // (Service log text is English-only, like the rest
+                    // of this file; no translation keys.)
+                    bool malformed = captureStatus
+                        is PriorInstallCaptureStatus.RegistrationMalformed
+                        or PriorInstallCaptureStatus.SecurityDescriptorMalformed;
+                    string subject = captureStatus
+                        is PriorInstallCaptureStatus.SecurityDescriptorUnreadable
+                        or PriorInstallCaptureStatus.SecurityDescriptorMalformed
                             ? "security descriptor"
-                            : "registration")
-                        + "; leaving it unchanged and aborting the install "
-                        + "so it can be rolled back safely. Retry the repair, "
-                        + "or uninstall and install again.");
+                            : "registration";
+                    Log(malformed
+                        ? "The existing service " + subject
+                            + " is malformed or not in a form this product "
+                            + "wrote, so it cannot be captured for rollback; "
+                            + "leaving it unchanged and aborting the install. "
+                            + "Retrying the repair will not help: uninstall "
+                            + "the service, then install it again."
+                        : "Cannot capture a restorable prior service "
+                            + subject
+                            + "; leaving it unchanged and aborting the install "
+                            + "so it can be rolled back safely. Retry the repair, "
+                            + "or uninstall and install again.");
                     return 1;
                 }
 

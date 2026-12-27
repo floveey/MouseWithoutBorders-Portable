@@ -1019,10 +1019,18 @@ namespace MouseWithoutBorders
                     return HeartbeatProbeOutcome.UiUnavailable;
                 }
 
+                // Cancel the losing delay so a resident helper does
+                // not leave two idle timers behind every probe.
+                using var uiDelayCts = new CancellationTokenSource();
                 Task completed = await Task.WhenAny(
-                    uiAlive.Task, Task.Delay(uiTimeoutMilliseconds))
+                    uiAlive.Task,
+                    Task.Delay(uiTimeoutMilliseconds, uiDelayCts.Token))
                     .ConfigureAwait(false);
-                if (completed != uiAlive.Task)
+                if (completed == uiAlive.Task)
+                {
+                    uiDelayCts.Cancel();
+                }
+                else
                 {
                     // Hung UI (or a dropped post). The queued callback
                     // owns the gate until it runs or the claim lease
@@ -1045,10 +1053,15 @@ namespace MouseWithoutBorders
                 }
 
                 Task rpc = Task.Run(sendHeartbeat);
+                using var rpcDelayCts = new CancellationTokenSource();
                 completed = await Task.WhenAny(
-                    rpc, Task.Delay(rpcTimeoutMilliseconds))
+                    rpc, Task.Delay(rpcTimeoutMilliseconds, rpcDelayCts.Token))
                     .ConfigureAwait(false);
-                if (completed != rpc)
+                if (completed == rpc)
+                {
+                    rpcDelayCts.Cancel();
+                }
+                else
                 {
                     // Slow/wedged pipe. The RPC thread keeps the gate
                     // until it actually returns or the claim lease

@@ -172,6 +172,66 @@ public sealed class Review135GroupCTests
         Assert.IsFalse(reminder.Observe(keyMismatch: true, t0 + stale, t0, t0));
     }
 
+    // 1.3.6 P1: InvalidKey sockets are pruned after ~60s, so socket
+    // evidence alone expires the flag while a peer is still retrying.
+    // The last noted invalid-key tick must be folded in.
+    [TestMethod]
+    public void LastInvalidKeyTickKeepsMismatchEvidenceYoung()
+    {
+        Assert.IsNull(FrmScreen.CombineNewestInvalidKeyTick(null, 0));
+        Assert.IsNull(FrmScreen.CombineNewestInvalidKeyTick(null, -1));
+        Assert.AreEqual(10L, FrmScreen.CombineNewestInvalidKeyTick(10, 0));
+        Assert.AreEqual(20L, FrmScreen.CombineNewestInvalidKeyTick(null, 20));
+        Assert.AreEqual(20L, FrmScreen.CombineNewestInvalidKeyTick(10, 20));
+        Assert.AreEqual(30L, FrmScreen.CombineNewestInvalidKeyTick(30, 20));
+
+        // Episode first seen at 0; by 4h01m the socket is long pruned
+        // (null) but the peer retried at 3h58m, so no expiry.
+        var reminder = new FrmScreen.KeyMismatchReminder();
+        Assert.IsTrue(reminder.Observe(keyMismatch: true, 0, 0, 0));
+        long? evidence = FrmScreen.CombineNewestInvalidKeyTick(
+            socketInvalidTick: null,
+            lastInvalidKeyTick: 3 * Hour + 58 * Minute);
+        Assert.IsTrue(reminder.Observe(
+            keyMismatch: true, 4 * Hour + Minute, evidence, null));
+
+        // Contrast: without the noted tick the same moment expires.
+        var pruned = new FrmScreen.KeyMismatchReminder();
+        Assert.IsTrue(pruned.Observe(keyMismatch: true, 0, 0, 0));
+        Assert.IsFalse(pruned.Observe(
+            keyMismatch: true, 4 * Hour + Minute, null, null));
+    }
+
+    // 1.3.6 P3b: tray truncation stays within 127 chars, reserves the
+    // ellipsis, never splits a surrogate pair, never stacks markers.
+    [TestMethod]
+    public void TrayTextTruncationBoundaries()
+    {
+        Assert.AreEqual("PC", FrmScreen.TrayTextWithKeyMismatch("PC", false));
+        string marked = FrmScreen.TrayTextWithKeyMismatch("PC", true);
+        Assert.AreEqual(marked, FrmScreen.TrayTextWithKeyMismatch(marked, true));
+
+        string longName = new string('a', 300);
+        string truncated = FrmScreen.TrayTextWithKeyMismatch(longName, true);
+        Assert.IsTrue(truncated.Length <= 127, truncated.Length.ToString());
+        Assert.IsTrue(truncated.Contains("\u2026"));
+
+        // High surrogate exactly at the cut point backs off by one.
+        string marker = "\n\u25CF Key mismatch";
+        int keep = 127 - marker.Length - 1;
+        string emojiName = new string('a', keep - 1) + "\U0001F600"
+            + new string('b', 50);
+        string emojiCut = FrmScreen.TrayTextWithKeyMismatch(emojiName, true);
+        Assert.IsTrue(emojiCut.Length <= 127, emojiCut.Length.ToString());
+        Assert.IsFalse(char.IsHighSurrogate(emojiCut[keep - 2]));
+        Assert.AreEqual('\u2026', emojiCut[keep - 1]);
+
+        Assert.IsTrue(
+            FrmScreen.TrayTextWithKeyMismatch(null, true).Length <= 127);
+        Assert.IsTrue(FrmScreen.TrayTextWithKeyMismatch(
+            new string('a', 127), true).Length <= 127);
+    }
+
     [TestMethod]
     public void KeyMismatchJitterIsBoundedAndDeterministic()
     {

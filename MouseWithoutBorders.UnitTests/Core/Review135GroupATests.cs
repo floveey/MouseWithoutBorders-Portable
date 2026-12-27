@@ -152,6 +152,53 @@ public sealed class Review135GroupATests
             created: true, null, null));
     }
 
+    // 1.3.6 P2: transient SCM query failure (retry may help) is
+    // distinguished from a malformed prior registration/DACL (only
+    // uninstall + install helps), so repair guidance is not a loop.
+    [TestMethod]
+    public void PriorCaptureClassificationDistinguishesUnreadableFromMalformed()
+    {
+        const string binaryPath =
+            "\"C:\\MWB\\MouseWithoutBorders.exe\" --service --prefs "
+            + "\"C:\\MWB\\MouseWithoutBorders.prefs.json\"";
+        const string dacl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)";
+
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.Complete,
+            ServiceHost.ClassifyPriorInstallCapture(true, null, null));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.Complete,
+            ServiceHost.ClassifyPriorInstallCapture(false, binaryPath, dacl));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.RegistrationUnreadable,
+            ServiceHost.ClassifyPriorInstallCapture(false, null, dacl));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.RegistrationUnreadable,
+            ServiceHost.ClassifyPriorInstallCapture(false, "  ", dacl));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.RegistrationMalformed,
+            ServiceHost.ClassifyPriorInstallCapture(false, "garbage", dacl));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.SecurityDescriptorUnreadable,
+            ServiceHost.ClassifyPriorInstallCapture(false, binaryPath, null));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.SecurityDescriptorUnreadable,
+            ServiceHost.ClassifyPriorInstallCapture(false, binaryPath, "  "));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.SecurityDescriptorMalformed,
+            ServiceHost.ClassifyPriorInstallCapture(
+                false, binaryPath, "not an sddl"));
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.SecurityDescriptorMalformed,
+            ServiceHost.ClassifyPriorInstallCapture(false, binaryPath, "O:SYG:BA"));
+
+        // Registration is judged before the descriptor, so a doubly
+        // broken capture reports the registration first.
+        Assert.AreEqual(
+            ServiceHost.PriorInstallCaptureStatus.RegistrationMalformed,
+            ServiceHost.ClassifyPriorInstallCapture(false, "garbage", null));
+    }
+
     // ---- G3: rollback flag with unknown prior value ----
 
     [TestMethod]

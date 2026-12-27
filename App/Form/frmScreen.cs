@@ -1127,11 +1127,32 @@ namespace MouseWithoutBorders
 
             if (text.Length + marker.Length > 127)
             {
+                // Defensive bounds: the marker alone can fill (or
+                // overfill) the shell limit if a translation grows,
+                // leaving no room for any base text. Never index or
+                // slice with a non-positive keep, and never split a
+                // surrogate pair (a lone half renders as a
+                // replacement glyph).
+                if (marker.Length >= 127)
+                {
+                    int markerKeep = 127;
+                    if (char.IsHighSurrogate(marker[markerKeep - 1]))
+                    {
+                        markerKeep--;
+                    }
+
+                    return marker[..markerKeep];
+                }
+
                 // Reserve one character for the ellipsis so a cut peer
-                // name reads as truncated, and never split a surrogate
-                // pair (a lone half renders as a replacement glyph).
+                // name reads as truncated.
                 int keep = 127 - marker.Length - 1;
-                if (keep > 0 && char.IsHighSurrogate(text[keep - 1]))
+                if (keep <= 0)
+                {
+                    return marker;
+                }
+
+                if (char.IsHighSurrogate(text[keep - 1]))
                 {
                     keep--;
                 }
@@ -1230,9 +1251,35 @@ namespace MouseWithoutBorders
                 isKeyMismatch: true);
         }
 
+        // Newest invalid-key evidence from the sockets still tracked
+        // and the last invalid-key note (pure for tests). InvalidKey
+        // sockets are pruned after about a minute, so socket evidence
+        // alone would look stale hours before the reminder's expiry
+        // window even though a peer kept retrying; the noted tick
+        // survives pruning. A non-positive noted tick means none was
+        // recorded.
+        internal static long? CombineNewestInvalidKeyTick(
+            long? socketInvalidTick, long lastInvalidKeyTick)
+        {
+            if (lastInvalidKeyTick <= 0)
+            {
+                return socketInvalidTick;
+            }
+
+            return !socketInvalidTick.HasValue
+                || lastInvalidKeyTick > socketInvalidTick.Value
+                    ? lastInvalidKeyTick
+                    : socketInvalidTick;
+        }
+
         // Newest socket birth times (TickCount64) as mismatch evidence:
         // the newest invalid-key socket, and the newest socket of any
-        // kind (a just-born one may be an unjudged handshake).
+        // kind (a just-born one may be an unjudged handshake). The
+        // invalid side also folds in SocketStuff.LastInvalidKeyTick:
+        // the caller sampled the invalid-key generation before this
+        // read, so a fresh note landing during it bumps the generation
+        // and the compare-and-clear fails instead of wiping the new
+        // episode on stale evidence.
         private static (long? NewestInvalid, long? NewestAny) KeyMismatchEvidence()
         {
             long? newestInvalid = null;
@@ -1266,6 +1313,8 @@ namespace MouseWithoutBorders
                 }
             }
 
+            newestInvalid = CombineNewestInvalidKeyTick(
+                newestInvalid, SocketStuff.LastInvalidKeyTick);
             return (newestInvalid, newestAny);
         }
 
