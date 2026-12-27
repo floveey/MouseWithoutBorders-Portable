@@ -62,7 +62,6 @@ internal partial class FrmMatrix
         private Point start, offset, pointer;
         private bool dragging, finishing;
         private bool toolTipWasActive;
-        private bool cursorHidden;
         private int focusedSlot;
         internal bool IsDragging => dragging;
         internal Rectangle[] Slots => (Rectangle[])slots.Clone();
@@ -243,19 +242,15 @@ internal partial class FrmMatrix
             if (!dragging)
             {
                 dragging = true;
-                // Anything floating over the surface mid-drag -- a hover
-                // tooltip from any control on the form, the pointer itself
-                // flickering through the repaint -- leaves stale pixels
-                // behind when it moves or hides. Suppress tooltips form-wide
-                // and hide the pointer for the drag (the tile is the drag
-                // visual), hide the native editors, and present the result
-                // synchronously once, at the transition only.
+                // A hover tooltip floating over the surface mid-drag leaves
+                // stale pixels behind when it moves or hides. Suppress
+                // tooltips form-wide, hide the native editors, and present
+                // the result synchronously once, at the transition only.
+                // The pointer stays visible: it is the drag handle.
                 toolTipWasActive = owner.toolTip.Active;
                 owner.toolTip.Active = false;
                 owner.toolTip.Hide(this);
                 owner.toolTip.SetToolTip(this, null);
-                Cursor.Hide();
-                cursorHidden = true;
                 PlaceEditors();
                 Invalidate(true);
                 Present();
@@ -342,7 +337,6 @@ internal partial class FrmMatrix
                 owner.toolTip.SetToolTip(this, AccessibleDescription);
                 if (wasDragging)
                 {
-                    if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
                     // The form's Deactivate handler owns tooltip activation
                     // while inactive; only restore it for a focused form.
                     owner.toolTip.Active = toolTipWasActive && owner.ContainsFocus;

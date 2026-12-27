@@ -640,6 +640,19 @@ public sealed class Rc8SettingsTests
                 ((CheckBox)Descendants(form).Single(c => c.Name == "checkBoxTwoRow")).Checked = twoRows;
                 Application.DoEvents();
                 var surface = Descendants(form).OfType<MouseWithoutBorders.FrmMatrix.MatrixSurface>().Single();
+                // The repaint check below screenshots the surface from the
+                // screen. On a small runner desktop the centered settings
+                // window can overlap the taskbar, and the animated tray icon
+                // then shows up as "stale pixels" that have nothing to do
+                // with drag painting. Align the surface itself (not the
+                // form, whose title bar may go off-screen) with the working
+                // area's top-left so the capture stays clear of the taskbar.
+                var workingArea = Screen.FromControl(form).WorkingArea;
+                var surfaceScreen = new Rectangle(surface.PointToScreen(Point.Empty), surface.Size);
+                form.Location = new Point(
+                    workingArea.Left - (surfaceScreen.Left - form.Left),
+                    workingArea.Top - (surfaceScreen.Top - form.Top));
+                Application.DoEvents();
                 var previewDir = Path.Combine(Environment.GetEnvironmentVariable("RUNNER_TEMP") ?? Path.GetTempPath(), "mwb-ui-previews");
                 Directory.CreateDirectory(previewDir);
                 using (var preview = new Bitmap(form.Width, form.Height))
@@ -677,11 +690,24 @@ public sealed class Rc8SettingsTests
                 Assert.IsTrue(surface.IsDragging, $"Drag did not start: surface {surface.Bounds}, slots {string.Join("; ", slots)}, names {string.Join("; ", initial.Select(m => m.NameEditor.Bounds))}");
                 Assert.AreSame(initial[0], surface.Order[3], "Two-row swaps must not require a timed wait");
                 Assert.IsTrue(initial.All(m => !m.NameEditor.Visible && !m.EnabledBox.Visible));
-                using var before = new Bitmap(surface.Width, surface.Height);
-                using (var g = Graphics.FromImage(before)) g.CopyFromScreen(surface.PointToScreen(Point.Empty), Point.Empty, before.Size);
+                // Capture only the part of the surface inside the working
+                // area, in case the window manager clamped the move above.
+                // Every tile must still be inside the capture, otherwise the
+                // repaint comparison would silently cover less than the drag.
+                surfaceScreen = new Rectangle(surface.PointToScreen(Point.Empty), surface.Size);
+                var captureScreen = Rectangle.Intersect(surfaceScreen, Screen.FromRectangle(surfaceScreen).WorkingArea);
+                foreach (var slot in slots)
+                {
+                    var slotScreen = new Rectangle(
+                        surfaceScreen.Left + slot.Left, surfaceScreen.Top + slot.Top, slot.Width, slot.Height);
+                    Assert.IsTrue(captureScreen.Contains(slotScreen),
+                        $"Tile {slot} is outside the working-area capture {captureScreen}; surface on screen {surfaceScreen}");
+                }
+                using var before = new Bitmap(captureScreen.Width, captureScreen.Height);
+                using (var g = Graphics.FromImage(before)) g.CopyFromScreen(captureScreen.Location, Point.Empty, before.Size);
                 surface.Invalidate(true); surface.Update(); Application.DoEvents();
-                using var after = new Bitmap(surface.Width, surface.Height);
-                using (var g = Graphics.FromImage(after)) g.CopyFromScreen(surface.PointToScreen(Point.Empty), Point.Empty, after.Size);
+                using var after = new Bitmap(captureScreen.Width, captureScreen.Height);
+                using (var g = Graphics.FromImage(after)) g.CopyFromScreen(captureScreen.Location, Point.Empty, after.Size);
                 int changed = 0, minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
                 for (int y = 0; y < before.Height; y++) for (int x = 0; x < before.Width; x++)
                     if (before.GetPixel(x, y) != after.GetPixel(x, y))
@@ -695,7 +721,7 @@ public sealed class Rc8SettingsTests
                     before.Save(Path.Combine(previewDir, $"drag-before-{twoRows}-{scale}-{scaleGeometry}.png"));
                     after.Save(Path.Combine(previewDir, $"drag-after-{twoRows}-{scale}-{scaleGeometry}.png"));
                 }
-                Assert.IsTrue(changed < 100, $"{changed} stale pixels remained during dragging; bbox=({minX},{minY})-({maxX},{maxY}); surface={surface.Width}x{surface.Height}; slots={string.Join(";", slots)}");
+                Assert.IsTrue(changed < 100, $"{changed} stale pixels remained during dragging; bbox=({minX},{minY})-({maxX},{maxY}); capture={captureScreen}; surface={surface.Width}x{surface.Height}; slots={string.Join(";", slots)}");
                 Mouse("OnMouseUp", MouseButtons.Left, Center(slots[3]));
                 Assert.IsFalse(surface.IsDragging);
                 Assert.AreSame(initial[0], surface.Order[3]);
