@@ -153,8 +153,23 @@ jobs:
           $exe = Get-Item (Join-Path $portableRoot 'MouseWithoutBorders.exe')
           python .github/scripts/check-portable.py $exe.FullName portable
           if ($LASTEXITCODE -ne 0) { throw 'Invalid self-contained bundle' }
-          Write-Host "SHA256 $((Get-FileHash $exe.FullName -Algorithm SHA256).Hash)"
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "SHA256 $hash"
+          "$hash  MouseWithoutBorders.exe" | Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP 'MouseWithoutBorders.exe.sha256')
+          @(
+            '### MouseWithoutBorders.exe'
+            ''
+            "SHA-256: ``$hash``"
+          ) >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Smoke test the packaged service entry point
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'portable\MouseWithoutBorders.exe'
+          $process = Start-Process -FilePath $exe -ArgumentList '--service-status' -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) {
+            throw "Packaged --service-status smoke test failed with exit code $($process.ExitCode). The service entry point must answer without elevation and without installing anything."
+          }
       - name: Launch the packaged app and clipboard helper on an active console
         shell: pwsh
         env:
@@ -167,7 +182,14 @@ jobs:
           name: MouseWithoutBorders-portable-x64-${{ github.sha }}
           path: ${{ runner.temp }}/portable/MouseWithoutBorders.exe
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
+      - name: Upload portable checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: MouseWithoutBorders-portable-x64-${{ github.sha }}-sha256
+          path: ${{ runner.temp }}/MouseWithoutBorders.exe.sha256
+          if-no-files-found: error
+          retention-days: 30
 
   publish-release:
     name: Attach build to GitHub release
