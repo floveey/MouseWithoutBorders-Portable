@@ -661,7 +661,8 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
         if (preparing) return name + UiLanguage.Text(" — Preparing…");
         if (jobs.Length == 0) return name;
         int issues = jobs.Count(j => j.State is "Error" or "Skipped");
-        if (issues > 0) return name + UiLanguage.Format(" — {0} items need attention", issues);
+        if (issues > 0) return name + UiLanguage.Format(
+            issues == 1 ? " — {0} item needs attention" : " — {0} items need attention", issues);
         if (jobs.All(j => j.State == "Completed")) return name + UiLanguage.Text(" — Completed");
         if (jobs.All(j => j.Terminal)) return name + " — " + UiLanguage.Text(jobs.All(j => j.State == "Cancelled") ? "Cancelled" : "Finished · some cancelled");
         if (jobs.Where(j => !j.Terminal).All(j => j.State == "Paused")) return name + UiLanguage.Text(" — Paused");

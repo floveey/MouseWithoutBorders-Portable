@@ -57,6 +57,10 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
 
 internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
 {
+    private readonly Label title;
+    private readonly Label message;
+    private readonly FlowLayoutPanel buttons;
+
     internal ClearTransfersDialog()
     {
         Text = UiLanguage.Text("File Transfers");
@@ -69,34 +73,24 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         BackColor = palette.Canvas;
         ForeColor = palette.Text;
         HandleCreated += (_, _) => palette.ApplyTitle(this);
-        // Dock Fill with a percent column (not AutoSize): the title, message
-        // and button pair stay centered in the actual client area even when
-        // font/DPI scaling makes the dialog wider than its preferred size.
-        // An autosizing table shrinks to its widest row and anchors that
-        // block at the left edge instead.
-        var layout = new TableLayoutPanel
+        // Center every row explicitly in OnLayout. A TableLayoutPanel here
+        // sized itself to its widest row and anchored that block at the
+        // left edge, so when font/DPI scaling widened the dialog the
+        // title sat at x=2 instead of the middle of the client area.
+        title = new Label
         {
-            ColumnCount = 1, RowCount = 3,
-            Padding = new Padding(24, 17, 24, 17), Dock = DockStyle.Fill
+            Text = UiLanguage.Text("Clear finished transfers?"), AutoSize = true,
+            Font = new Font(Font, FontStyle.Bold), Margin = Padding.Empty
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(new Label
-        {
-            Text = UiLanguage.Text("Clear finished transfers?"), Anchor = AnchorStyles.None, AutoSize = true,
-            Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 4, 0, 10)
-        });
-        layout.Controls.Add(new Label
+        message = new Label
         {
             Text = UiLanguage.Text("This removes finished transfers from the list.\nYour files and active transfers stay in place."),
             ForeColor = palette.Secondary, TextAlign = ContentAlignment.MiddleCenter, AutoSize = true,
-            Anchor = AnchorStyles.None, Margin = new Padding(0, 0, 0, 18)
-        });
-        var buttons = new FlowLayoutPanel
+            Margin = Padding.Empty
+        };
+        buttons = new FlowLayoutPanel
         {
-            Anchor = AnchorStyles.None, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = Padding.Empty, WrapContents = false
         };
         Button Add(string text, DialogResult result)
@@ -111,11 +105,26 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         clear.ForeColor = palette.Blue;
         CancelButton = cancel;
         ActiveControl = null;
-        layout.Controls.Add(buttons);
-        Controls.Add(layout);
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        Controls.Add(title);
+        Controls.Add(message);
+        Controls.Add(buttons);
+        int contentWidth = Math.Max(title.PreferredWidth,
+            Math.Max(message.PreferredWidth, buttons.PreferredSize.Width));
+        int contentHeight = title.PreferredHeight + 14 + message.PreferredHeight + 18
+            + buttons.PreferredSize.Height;
+        ClientSize = new Size(contentWidth + 48, contentHeight + 34);
         Shown += (_, _) => cancel.Focus();
+    }
+
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        base.OnLayout(e);
+        int y = 17;
+        title.Location = new Point(Math.Max(0, (ClientSize.Width - title.Width) / 2), y);
+        y += title.Height + 14;
+        message.Location = new Point(Math.Max(0, (ClientSize.Width - message.Width) / 2), y);
+        y += message.Height + 18;
+        buttons.Location = new Point(Math.Max(0, (ClientSize.Width - buttons.Width) / 2), y);
     }
 }
 

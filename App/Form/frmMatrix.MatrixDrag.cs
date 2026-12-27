@@ -209,7 +209,19 @@ internal partial class FrmMatrix
             var threshold = new Rectangle(start.X - SystemInformation.DragSize.Width / 2,
                 start.Y - SystemInformation.DragSize.Height / 2, SystemInformation.DragSize.Width, SystemInformation.DragSize.Height);
             if (!dragging && threshold.Contains(pointer)) return;
-            if (!dragging) { dragging = true; PlaceEditors(); }
+            if (!dragging)
+            {
+                dragging = true;
+                // A hover tooltip popping up mid-drag (or native editor
+                // remnants where the editors just hid) leaves stale pixels
+                // on the surface. Suppress the tooltip for the drag and
+                // repaint synchronously once, at the transition only.
+                owner.toolTip.Hide(this);
+                owner.toolTip.SetToolTip(this, null);
+                PlaceEditors();
+                Invalidate(true);
+                Update();
+            }
             // A target must be entered decisively, avoiding flip-flop at its boundary.
             for (int i = 0; i < slots.Length; i++)
             {
@@ -278,7 +290,8 @@ internal partial class FrmMatrix
                     focusedSlot = Array.IndexOf(order, held);
                 }
                 held = null; dragging = false; Capture = false;
-                PlaceEditors(); Invalidate();
+                owner.toolTip.SetToolTip(this, AccessibleDescription);
+                PlaceEditors(); Invalidate(true); Update();
             }
             finally { finishing = false; }
         }

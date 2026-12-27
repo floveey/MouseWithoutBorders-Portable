@@ -24,6 +24,7 @@ internal partial class FrmMatrix
     private CheckBox checkBoxMouseEdgeSwitching;
     private ComboBox languageSelector;
     private bool refreshingLanguage;
+    private bool otherOptionsFitChecked;
     private bool portableMachineTilesConfigured;
     private bool layingOutMatrix;
 
@@ -47,6 +48,21 @@ internal partial class FrmMatrix
         InitializeLanguageSelector();
         AddFileTransfersButton();
         EnsureOtherOptionsFits();
+        // At load time the hidden Other Options page may not have its final
+        // size or layout yet, so the measurement above can miss the deficit
+        // at large text scaling. Re-check once the window is shown and laid
+        // out, and again the first time the page is actually selected.
+        tabControlSetting.SelectedIndexChanged += (_, _) =>
+        {
+            if (tabControlSetting.SelectedTab == tabPageOther)
+            {
+                EnsureOtherOptionsFits(finalCheck: true);
+            }
+        };
+        if (IsHandleCreated)
+        {
+            BeginInvoke(new Action(() => EnsureOtherOptionsFits()));
+        }
         InitAll();
         ConfigurePortableMachineTiles();
         // Apply only after every English caption rewrite above, so the remembered
@@ -61,6 +77,8 @@ internal partial class FrmMatrix
         if (!IsDisposed)
         {
             RefreshLanguage();
+            otherOptionsFitChecked = false;
+            EnsureOtherOptionsFits(finalCheck: tabControlSetting.SelectedTab == tabPageOther);
         }
     }
 
@@ -126,21 +144,45 @@ internal partial class FrmMatrix
     // original size, matching how the machine tiles already grow the
     // window for larger text. At normal scaling the content fits and
     // this is a no-op.
-    private void EnsureOtherOptionsFits()
+    private void EnsureOtherOptionsFits(bool finalCheck = false)
     {
+        if (otherOptionsFitChecked || IsDisposed)
+        {
+            return;
+        }
+
         var content = tabPageOther.Controls.OfType<SettingsStack>().FirstOrDefault();
         if (content == null || tabPageOther.ClientSize.Height <= 0)
         {
             return;
         }
 
+        // Force the hidden page to lay out at its real width before
+        // measuring; a deferred layout reports stale, smaller heights.
+        tabPageOther.PerformLayout();
+        content.PerformLayout();
         int width = Math.Max(1, tabPageOther.ClientSize.Width - tabPageOther.Padding.Horizontal);
-        int needed = Math.Max(content.Height,
-            content.GetPreferredSize(new Size(width, 0)).Height) + tabPageOther.Padding.Vertical;
+        int needed = Math.Max(
+            Math.Max(content.Height, content.Bottom + tabPageOther.Padding.Bottom),
+            content.GetPreferredSize(new Size(width, 0)).Height + tabPageOther.Padding.Vertical);
         int deficit = needed - tabPageOther.ClientSize.Height;
         if (deficit > 0)
         {
             Height += deficit;
+            // Keep the recorded original height in step so the two-row
+            // toggle does not shrink the window back below the fit.
+            if (formOrgHeight > 0)
+            {
+                formOrgHeight += deficit;
+            }
+
+            otherOptionsFitChecked = true;
+        }
+        else if (finalCheck)
+        {
+            // The page was visible and laid out and it fits; do not grow
+            // the window later if the user resizes it by hand.
+            otherOptionsFitChecked = true;
         }
     }
 

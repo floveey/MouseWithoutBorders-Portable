@@ -316,7 +316,8 @@ internal sealed partial class TransferCenter
                 ? UiLanguage.Format("{0} of {1} files", files.Count(j => j.State == "Completed"), files.Length)
                 : UiLanguage.Format("{0} of {1} folders", complete, jobs.Length);
             if (cancelled > 0) summary += UiLanguage.Format(" · {0} cancelled", cancelled);
-            if (issues > 0) summary += UiLanguage.Format(" · {0} need attention", issues);
+            if (issues > 0) summary += UiLanguage.Format(
+                issues == 1 ? " · {0} needs attention" : " · {0} need attention", issues);
             string name = group?.Name ?? Item.Name;
             string savedName = Item.Sending || group?.Folder == null ? name : Path.GetFileName(group.Folder);
             UpdateLabel(title, savedName + "  ·  " + summary);
