@@ -27,7 +27,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 Copy-Item "$env:RUNNER_TEMP\fresh-settings.json" "$work\MouseWithoutBorders.prefs.json"
 Copy-Item "$env:RUNNER_TEMP\portable\MouseWithoutBorders.exe" $work
 $exe = Get-Item "$work\MouseWithoutBorders.exe"
-$title = "Mouse Without Borders $($exe.VersionInfo.ProductVersion) - Settings"
+$titles = @("Mouse Without Borders $($exe.VersionInfo.ProductVersion) - Settings", "Mouse Without Borders $($exe.VersionInfo.ProductVersion) - 设置")
 $env:DOTNET_ROOT = Join-Path $env:RUNNER_TEMP 'no-shared-runtime'
 $env:DOTNET_ROOT_X64 = $env:DOTNET_ROOT
 $env:DOTNET_MULTILEVEL_LOOKUP = '0'
@@ -38,7 +38,11 @@ try {
         Start-Sleep -Milliseconds 200
         $app.Refresh()
         if ($app.HasExited) { throw "Early desktop exit $($app.ExitCode)" }
-        $settings = [DesktopCheck]::WindowOwner($title)
+        $settings = 0
+        foreach ($title in $titles) {
+            $owner = [DesktopCheck]::WindowOwner($title)
+            if ($owner -eq $app.Id) { $settings = $owner; break }
+        }
         $helper = [DesktopCheck]::WindowOwner('Mouse without Borders Helper')
         if (!$settingsReady -and $settings -eq $app.Id) { $settingsReady = $clock.ElapsedMilliseconds }
         if (!$helperReady -and $helper -gt 0) { $helperReady = $clock.ElapsedMilliseconds }
