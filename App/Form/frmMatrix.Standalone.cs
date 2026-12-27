@@ -527,7 +527,41 @@ internal partial class FrmMatrix
         panel.SizeChanged += (_, _) => arrangeFileTransfersButton?.Invoke();
         Controls.Add(panel);
         panel.SendToBack();
+        FitLanguageBarToSelector(growForm: false);
         Height += panel.Height;
+    }
+
+    // A ComboBox does not honour an arbitrary Height: WinForms sizes
+    // it to its font (PreferredHeight), which at 150% text scaling is
+    // taller than the SmallButtonHeight token the bar was sized from
+    // (selector 33px vs a 30px bar once LargeTextChrome trims the bar
+    // padding). The File Transfers button then clamped to the bar
+    // height instead of following the selector. Grow the bar to the
+    // selector's actual height so the button can match it and still
+    // end above the tab strip.
+    private void FitLanguageBarToSelector(bool growForm)
+    {
+        if (languagePanel == null || languageSelector == null)
+        {
+            return;
+        }
+
+        int chrome = LargeTextChrome ? 2 : LogicalToDeviceUnits(UiTokens.Space4);
+        int selectorHeight = Math.Max(languageSelector.Height, languageSelector.PreferredHeight);
+        int needed = selectorHeight + chrome;
+        if (languagePanel.Height >= needed)
+        {
+            return;
+        }
+
+        int delta = needed - languagePanel.Height;
+        languagePanel.Height = needed;
+        if (growForm)
+        {
+            // Keep the tab area its current height; the working-area
+            // clamp still caps the form afterwards at large scaling.
+            Height += delta;
+        }
     }
 
     // At large text scaling the Other Options sections wrap taller than the
@@ -1220,6 +1254,12 @@ internal partial class FrmMatrix
             arranging = true;
             try
             {
+                // The selector's real height is only known once its
+                // handle exists; re-fit the bar here so the button
+                // height below follows it instead of the bar clamp.
+                // Panel/form resizes re-enter Arrange, which the
+                // arranging guard turns into no-ops.
+                FitLanguageBarToSelector(growForm: true);
                 // Page margin, so the button's right edge lines up with
                 // the footer buttons and the language selector's left.
                 int gap = LogicalToDeviceUnits(UiTokens.PageMargin);
