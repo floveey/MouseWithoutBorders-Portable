@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -117,16 +118,16 @@ internal sealed class TransferFolderBar : TableLayoutPanel
             BackColor = palette.Tint(location.Sending);
             ForeColor = palette.Text;
             caption.ForeColor = glyph.ForeColor = count.ForeColor = location.Sending ? palette.Blue : palette.Green;
-            caption.Text = location.Sending ? "Source folder" : "Receiving folder";
+            caption.Text = UiLanguage.Text(location.Sending ? "Source folder" : "Receiving folder");
             glyph.Sending = location.Sending;
             glyph.Invalidate();
             path.Text = location.Folder;
-            open.Text = location.Sending ? "Open source folder" : "Open folder";
+            open.Text = UiLanguage.Text(location.Sending ? "Open source folder" : "Open folder");
             palette.Style(open);
             palette.Style(fold, false);
             fold.Visible = canFold;
             fold.Text = summary.Length > 0 ? "▶" : "▼";
-            fold.AccessibleName = (summary.Length > 0 ? "Expand " : "Collapse ") + location.Folder;
+            fold.AccessibleName = UiLanguage.Text(summary.Length > 0 ? "Expand " : "Collapse ") + location.Folder;
             count.Text = summary;
             count.Visible = summary.Length > 0;
             tips.SetToolTip(fold, fold.AccessibleName);

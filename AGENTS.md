@@ -54,9 +54,14 @@ self-install. The default install location is
 `%LOCALAPPDATA%\Programs\Mouse Without Borders`, and Start with Windows is
 optional and off by default.
 
-The portable product deliberately does not install a Windows service. Protected
-UAC prompts and the Windows sign-in screen are unsupported; do not claim those
-scenarios work unless the product direction changes and they are tested again.
+Normal desktop mode remains the default and installs no Windows service. An
+optional system service mode (off by default, enabled in Settings > Installation
+with administrator approval) hosts the same single-file EXE as
+`MouseWithoutBorders.Portable.Service` so the sign-in, lock and UAC screens can
+be shared; see `docs/SERVICE_MODE.md`. Do not claim those scenarios work until
+they are tested on real hardware. The UI defaults to Simplified Chinese with an
+English switch in Settings; keep new UI strings in the embedded translation
+table (`App/Properties/UiTranslations.json`).
 
 ## Portable compatibility layers
 

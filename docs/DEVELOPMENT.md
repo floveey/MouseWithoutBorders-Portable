@@ -43,7 +43,7 @@ Unless a change is explicitly intentional, preserve these behaviors:
 2. Clipboard text/image sharing.
 3. Local Explorer copy/paste and cross-PC drag-and-drop transfers.
 4. Machine matrix behavior and connection discovery.
-5. Normal-desktop operation without an installed Windows service.
+5. Normal-desktop operation without an installed Windows service (service mode is optional and off by default).
 6. Named IPC/event strings used by current PowerToys MWB.
 7. Current PowerToys settings shape where practical inside the portable prefs file.
 
@@ -148,7 +148,7 @@ The portable build intentionally excludes the legacy one-minute security-key enf
 
 Startup must not access `Setting.Values` before `PortableApplication.PrepareFirstLaunch()` returns successfully. The settings singleton creates a default prefs file when none exists, so initializing it before the first-launch choice would bypass setup and could leave the first process hidden. `StandaloneBootstrap.InitializeAfterFirstLaunch()` deliberately runs immediately afterward.
 
-No Windows service is registered, so protected UAC and Windows sign-in-screen input are intentionally unsupported in the portable product.
+By default no Windows service is registered. Optional service mode registers the same single-file EXE as `MouseWithoutBorders.Portable.Service` (LocalSystem, auto-start) with the current preferences path in its command line, so SYSTEM instances on the winlogon/default desktops share the interactive copy's prefs and key; see `SERVICE_MODE.md`. The UI language defaults to Simplified Chinese (`Language` in prefs, `zh-CN`/`en-US`), switches immediately from the top of Settings, and is translated through the embedded `App/Properties/UiTranslations.json` table keyed by the English source text.
 
 ### Application and tray icons
 
@@ -168,7 +168,7 @@ Tags beginning with `mwb-v` run the focused build and then attach the tested `Mo
 
 Public versions use semantic versioning. The `0.1.0-test.*` series recorded exploratory hardware tests, `1.0.0-rc.*` identified feature-complete release candidates undergoing final real-PC validation, and `1.0.0` was the first stable portable release. The `1.0.1-rc.*` development series became stable `1.1.0` because it adds substantial transfer and settings features. Keep `Directory.Build.props`, the Git tag, release title, and release notes aligned so About, diagnostics, Explorer metadata, and GitHub all identify the same build.
 
-Temporary workflow copies of the portable EXE use a one-day retention period. They exist only to carry a tested binary into the release job and support immediate diagnosis; GitHub Release assets are the durable distribution channel.
+Temporary workflow copies of the portable EXE use a 30-day retention period so manual `workflow_dispatch` builds can be downloaded and tested; the SHA-256 is published as a separate artifact and in the job summary (the main artifact must contain exactly one EXE for the release job). GitHub Release assets are the durable distribution channel.
 
 After publishing an RC, the release job retains the two newest tags matching `mwb-vX.Y.Z-rc.N` on the Releases page and deletes older matching release entries and their assets. It deliberately leaves the corresponding Git tags and commit history intact. Test-series and stable releases do not match this cleanup rule.
 

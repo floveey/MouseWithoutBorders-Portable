@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -49,7 +50,7 @@ internal static class TransferFileOpen
         catch (Exception error)
         {
             Logger.Log("Open transfer file: " + error.Message);
-            MessageBox.Show(owner, "Could not open this file. Check that it is still available on this PC.\n\n" + path,
+            MessageBox.Show(owner, UiLanguage.Text("Could not open this file. Check that it is still available on this PC.\n\n") + path,
                 "Mouse Without Borders", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }

@@ -57,6 +57,9 @@ internal static class PortableSettingsStore
             }
 
             var properties = settings.Properties;
+            // A hand-edited or unsupported language value must not condemn the whole
+            // document; normalize it to the default instead of rejecting the file.
+            properties.Language = MouseWithoutBorders.Class.UiLanguage.Normalize(properties.Language);
             // Missing optional fields use constructor defaults for older preferences. Explicit nulls
             // cannot be used by the imported settings accessors; reject them before adoption.
             foreach (var property in typeof(MouseWithoutBordersProperties).GetProperties())

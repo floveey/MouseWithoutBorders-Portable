@@ -47,7 +47,7 @@ internal static class PortableInstallLifecycle
         catch (Exception error)
         {
             Logger.Log("Installed launch: " + error.Message);
-            MessageBox.Show("Installation completed, but the app could not start automatically. Exit the previous copy, then open Mouse Without Borders from the Start menu.\n\n" + error.Message,
+            MessageBox.Show(UiLanguage.Text("Installation completed, but the app could not start automatically. Exit the previous copy, then open Mouse Without Borders from the Start menu.\n\n") + error.Message,
                 "Mouse Without Borders", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         return true;

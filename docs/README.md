@@ -11,7 +11,7 @@ The `main` branch contains a portable Windows build of Mouse Without Borders der
 - [Network readings](RELEASE_1.2.6.md#reading-the-network-tab)
 - [File transfers and recovery](FILE_TRANSFERS.md) · [Undo a clear](FILE_TRANSFERS.md#undo-a-clear)
 - [Previous stable release](RELEASE_1.2.6.md) · [Old clipboard copies](RELEASE_1.2.5.md#old-clipboard-copies)
-- [Development guide](DEVELOPMENT.md) and [upstream tracking](UPSTREAM_SYNC.md)
+- [Development guide](DEVELOPMENT.md), [upstream tracking](UPSTREAM_SYNC.md) and [roadmap](ROADMAP.md)
 - [Original 1.0 extraction notes](EXTRACTION_HISTORY.md) and [1.1.1 release notes](RELEASE_1.1.1.md)
 
 The rest of this page records earlier development work. Use the guides above for current controls, packaging and release behavior.

@@ -135,7 +135,7 @@ Leave each PC’s `MouseWithoutBorders.prefs.json` and recovery files in place. 
 
 ## About this project
 
-This independent fork of Microsoft PowerToys Mouse Without Borders runs on the normal Windows desktop without a Windows service. Protected UAC prompts and the Windows sign-in screen are outside its control. The EXE is unsigned, so Windows may show a SmartScreen prompt.
+This independent fork of Microsoft PowerToys Mouse Without Borders runs on the normal Windows desktop without a Windows service by default. An optional system service mode (Settings → Installation, administrator approval required) can keep sharing working on the Windows sign-in, lock and UAC screens; see [docs/SERVICE_MODE.md](docs/SERVICE_MODE.md). The interface defaults to Simplified Chinese and can be switched to English at the top of Settings. Settings → About can export a diagnostics zip for feedback; it never includes the security key or clipboard contents. The EXE is unsigned, so Windows may show a SmartScreen prompt.
 
 Truong Do created Mouse Without Borders. Microsoft and the PowerToys contributors developed the upstream version. This fork is maintained by `aeae1` with assistance from ChatGPT. Microsoft does not endorse or maintain this fork.
 

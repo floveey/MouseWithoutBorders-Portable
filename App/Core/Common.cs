@@ -750,10 +750,11 @@ internal static class Common
     // Status is opt-in and tray-only. Never anchor network events to Settings,
     // which may have moved, lost focus or closed before a retry completes.
     internal static void ShowToolTip(string tip, int timeOutInMilliseconds = 5000,
-        ToolTipIcon icon = ToolTipIcon.Info, bool showBalloonTip = true)
+        ToolTipIcon icon = ToolTipIcon.Info, bool showBalloonTip = true, bool forceShow = false)
     {
-        if (!showBalloonTip || !Setting.Values.ShowClipNetStatus || RunOnLogonDesktop || RunOnScrSaverDesktop)
+        if (!showBalloonTip || (!forceShow && !Setting.Values.ShowClipNetStatus) || RunOnLogonDesktop || RunOnScrSaverDesktop)
             return;
+        tip = UiLanguage.Text(tip);
         DoSomethingInUIThread(() => MainForm?.ShowToolTip(tip, timeOutInMilliseconds, icon));
     }
 
@@ -761,6 +762,8 @@ internal static class Common
 
     internal static void ToggleShowTopMostMessage(string text, string bigText, int timeOut)
     {
+        text = UiLanguage.Text(text);
+        bigText = UiLanguage.Text(bigText);
         DoSomethingInUIThread(() =>
         {
             if (topMostMessageForm == null)

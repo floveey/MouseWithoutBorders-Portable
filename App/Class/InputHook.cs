@@ -154,7 +154,7 @@ namespace MouseWithoutBorders.Class
                 if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
                 {
                     _ = MessageBox.Show(
-                        "Error installing keyboard/Mouse hook!",
+                        UiLanguage.Text("Error installing keyboard/Mouse hook!"),
                         Application.ProductName,
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
@@ -526,7 +526,7 @@ namespace MouseWithoutBorders.Class
                     {
                         Setting.Values.EasyMouse = (int)(easyMouseOption == EasyMouseOption.Disable ? EasyMouseOption.Enable : EasyMouseOption.Disable);
 
-                        Common.ShowToolTip($"Easy Mouse has been toggled to [{(EasyMouseOption)Setting.Values.EasyMouse}] by a hotkey. You can change the hotkey in the Settings form.", 5000);
+                        Common.ShowToolTip(UiLanguage.Format("Easy Mouse has been toggled to [{0}] by a hotkey. You can change the hotkey in the Settings form.", UiLanguage.Text(((EasyMouseOption)Setting.Values.EasyMouse).ToString())), 5000);
                         return false;
                     }
                 }
@@ -604,9 +604,9 @@ namespace MouseWithoutBorders.Class
             if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
             {
                 string message = selected
-                    ? (previous == Common.DesMachineID ? $"Already controlling {name}." : $"Switched to {name}.")
-                    : (EmergencyReturn.CanSwitch ? $"Cannot switch to {name}. The PC is not connected."
-                        : "Just returned to this PC. Try switching again in a moment.");
+                    ? (previous == Common.DesMachineID ? UiLanguage.Format("Already controlling {0}.", name) : UiLanguage.Format("Switched to {0}.", name))
+                    : (EmergencyReturn.CanSwitch ? UiLanguage.Format("Cannot switch to {0}. The PC is not connected.", name)
+                        : UiLanguage.Text("Just returned to this PC. Try switching again in a moment."));
                 Common.ShowToolTip(message, 3000);
             }
 

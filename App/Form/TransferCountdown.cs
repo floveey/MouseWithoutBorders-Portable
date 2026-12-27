@@ -1,6 +1,7 @@
 // Licensed under the MIT license.
 using System;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 
 namespace MouseWithoutBorders;
 
@@ -50,7 +51,7 @@ internal sealed class TransferCountdown : Label, IMessageFilter
         }
         long remaining = 10 - (now - started.Value) / 1000;
         if (remaining <= 0) { ResetTimer(); return true; }
-        Text = $"Closing in {remaining} {(remaining == 1 ? "second" : "seconds")}. Click anywhere in this window to keep it open.";
+        Text = UiLanguage.Format("Closing in {0} seconds. Click anywhere in this window to keep it open.", remaining);
         FitNotice();
         Visible = true;
         return false;

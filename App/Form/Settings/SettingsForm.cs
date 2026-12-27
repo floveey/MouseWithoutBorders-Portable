@@ -5,6 +5,7 @@
 using System;
 using System.Drawing;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 using MouseWithoutBorders.Form.Settings;
 
@@ -35,6 +36,22 @@ namespace MouseWithoutBorders
             {
                 SetControlPage(new SetupPage1());
             }
+
+            UiLanguage.Changed += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (!IsDisposed)
+            {
+                UiLanguage.Apply(this);
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            UiLanguage.Changed -= OnLanguageChanged;
+            base.OnFormClosed(e);
         }
 
         protected override void OnFormClosing(System.Windows.Forms.FormClosingEventArgs e)
@@ -73,6 +90,7 @@ namespace MouseWithoutBorders
                 page.Location = contentPanel.Location;
                 page.Visible = true;
                 Controls.Add(page);
+                UiLanguage.Apply(page);
             }
 
             _currentPage = page;
@@ -129,7 +147,7 @@ namespace MouseWithoutBorders
         internal void ShowTip(ToolTipIcon icon, string msg, int durationInMilliseconds)
         {
             int x = 0;
-            string text = msg + $"\r\n {(lastMessage.Equals(msg, StringComparison.OrdinalIgnoreCase) ? string.Empty : $"\r\nPrevious message/error: {lastMessage}")} ";
+            string text = UiLanguage.Text(msg) + $"\r\n {(lastMessage.Equals(msg, StringComparison.OrdinalIgnoreCase) ? string.Empty : UiLanguage.Format("\r\nPrevious message/error: {0}", UiLanguage.Text(lastMessage)))} ";
             lastMessage = msg;
             int y = (-text.Split(Separator, StringSplitOptions.None).Length * 15) - 30;
 

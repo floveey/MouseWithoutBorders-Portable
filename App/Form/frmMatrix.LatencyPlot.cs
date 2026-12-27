@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -28,7 +29,7 @@ internal partial class FrmMatrix
             FlatStyle = FlatStyle.Flat;
             TabStop = false;
             AccessibleRole = AccessibleRole.ColumnHeader;
-            AccessibleName = string.Join(", ", Headers);
+            AccessibleName = string.Join(", ", Headers.Select(h => UiLanguage.Text(h)));
         }
 
         internal void Bind(Reading value)
@@ -38,8 +39,8 @@ internal partial class FrmMatrix
             Cursor = TabStop ? Cursors.Hand : Cursors.Default;
             AccessibleRole = TabStop ? AccessibleRole.PushButton : AccessibleRole.StaticText;
             cells = value?.Cells;
-            AccessibleName = cells == null ? "" : string.Join(", ", Headers.Zip(cells, (key, text) => key + " " + text));
-            AccessibleDescription = TabStop ? "Select to highlight this computer. Select again to show all lines equally." : "";
+            AccessibleName = cells == null ? "" : string.Join(", ", Headers.Zip(cells, (key, text) => UiLanguage.Text(key) + " " + UiLanguage.Text(text)));
+            AccessibleDescription = TabStop ? UiLanguage.Text("Select to highlight this computer. Select again to show all lines equally.") : "";
             Invalidate();
         }
 
@@ -57,7 +58,7 @@ internal partial class FrmMatrix
             Color ink = header ? SystemColors.ControlText : selected ? SystemColors.HighlightText :
                 Data?.Online == true ? SystemColors.WindowText : SystemColors.GrayText;
             g.Clear(back);
-            string[] values = header ? Headers : cells;
+            string[] values = header ? Headers.Select(h => UiLanguage.Text(h)).ToArray() : cells?.Select(c => UiLanguage.Text(c)).ToArray();
             if (values == null) return;
             int pad = Math.Max(2, Font.Height / 3);
             int dot = Font.Height / 2;
@@ -90,7 +91,7 @@ internal partial class FrmMatrix
             DoubleBuffered = true;
             ResizeRedraw = true;
             BackColor = SystemColors.Window;
-            AccessibleName = "TCP round-trip latency, last minute";
+            AccessibleName = UiLanguage.Text("TCP round-trip latency, last minute");
             AccessibleRole = AccessibleRole.Graphic;
         }
 
@@ -98,8 +99,9 @@ internal partial class FrmMatrix
         {
             data = readings;
             highlighted = highlight;
+            AccessibleName = UiLanguage.Text("TCP round-trip latency, last minute");
             AccessibleDescription = string.Join(Environment.NewLine, data.Select(row =>
-                row.Name + " " + (row.HasSamples ? Summary(row.Timing) : row.Status)));
+                row.Name + " " + (row.HasSamples ? Summary(row.Timing) : UiLanguage.Text(row.Status))));
             Invalidate();
         }
 
@@ -118,8 +120,8 @@ internal partial class FrmMatrix
             int h = Font.Height;
             if (!data.Any(row => row.HasSamples))
             {
-                string message = data.Any(row => row.Online) ? "No timing data from connected PCs yet." :
-                    "The graph will appear when a PC connects.";
+                string message = UiLanguage.Text(data.Any(row => row.Online) ? "No timing data from connected PCs yet." :
+                    "The graph will appear when a PC connects.");
                 TextRenderer.DrawText(g, message, Font, ClientRectangle, SystemColors.WindowText,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
                 return;
@@ -137,8 +139,8 @@ internal partial class FrmMatrix
                     SystemColors.WindowText, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             }
             var flags = TextFormatFlags.VerticalCenter;
-            TextRenderer.DrawText(g, "60 s ago", Font, new Rectangle(left, bottom, right - left, 2*h), SystemColors.WindowText, flags);
-            TextRenderer.DrawText(g, "Now", Font, new Rectangle(left, bottom, right - left, 2*h), SystemColors.WindowText, flags | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, UiLanguage.Text("60 s ago"), Font, new Rectangle(left, bottom, right - left, 2*h), SystemColors.WindowText, flags);
+            TextRenderer.DrawText(g, UiLanguage.Text("Now"), Font, new Rectangle(left, bottom, right - left, 2*h), SystemColors.WindowText, flags | TextFormatFlags.Right);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             // Draw the selected line last so a similar trace cannot obscure it.
             for (int i = 0; i < data.Length; i++)

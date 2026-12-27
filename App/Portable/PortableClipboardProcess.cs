@@ -50,10 +50,29 @@ internal static class PortableClipboardProcess
             if (now < nextLaunch) return false;
             try
             {
-                // Keep the process returned by CreateProcess. A later PID lookup
-                // could refer to an unrelated application after an unexpected exit.
-                child = Process.Start(StartInfo(PortableApplication.CurrentExecutablePath))
-                    ?? throw new InvalidOperationException("The clipboard helper could not start.");
+                if (Common.RunWithNoAdminRight)
+                {
+                    // Keep the process returned by CreateProcess. A later PID lookup
+                    // could refer to an unrelated application after an unexpected exit.
+                    child = Process.Start(StartInfo(PortableApplication.CurrentExecutablePath))
+                        ?? throw new InvalidOperationException("The clipboard helper could not start.");
+                }
+                else
+                {
+                    // Service mode: this instance runs as SYSTEM, but the clipboard
+                    // belongs to the interactive user. Launch the helper with the
+                    // logged-on user's token on the default desktop instead of
+                    // inheriting SYSTEM.
+                    int pid = Launch.CreateProcessInInputDesktopSession(
+                        "\"" + PortableApplication.CurrentExecutablePath + "\"",
+                        PortableApplication.ClipboardHelperArgument, "default", 0);
+                    if (pid <= 0)
+                    {
+                        throw new InvalidOperationException("The clipboard helper could not start as the logged-on user.");
+                    }
+
+                    child = Process.GetProcessById(pid);
+                }
                 started = now;
                 return true;
             }

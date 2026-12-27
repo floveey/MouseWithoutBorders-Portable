@@ -800,7 +800,7 @@ internal static class MachineStuff
         {
             Logger.Log("Not physical console session.");
             _ = MessageBox.Show(
-                "Please run the program in the physical console session.\r\nThe program does not work in a remote desktop or virtual machine session.",
+                UiLanguage.Text("Please run the program in the physical console session.\r\nThe program does not work in a remote desktop or virtual machine session."),
                 Application.ProductName,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Stop);
@@ -853,7 +853,7 @@ internal static class MachineStuff
 
         if (Process.GetCurrentProcess().SessionId != NativeMethods.WTSGetActiveConsoleSessionId())
         {
-            Common.ShowToolTip(Application.ProductName + " cannot be used in a remote desktop or virtual machine session.", 5000);
+            Common.ShowToolTip(UiLanguage.Format("{0} cannot be used in a remote desktop or virtual machine session.", Application.ProductName), 5000);
         }
 
 #if NEW_SETTINGS_FORM

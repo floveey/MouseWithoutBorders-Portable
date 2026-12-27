@@ -75,7 +75,7 @@ namespace MouseWithoutBorders
             catch (Win32Exception e)
             {
                 _ = MessageBox.Show(
-                    "Error installing Mouse/keyboard hook, error code: " + e.ErrorCode,
+                    UiLanguage.Format("Error installing Mouse/keyboard hook, error code: {0}", e.ErrorCode),
                     Application.ProductName,
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);

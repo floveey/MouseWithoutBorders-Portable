@@ -125,10 +125,18 @@ namespace MouseWithoutBorders
             MachineEnabled = checkBoxEnabled.Checked;
         }
 
+        internal void RefreshLanguage()
+        {
+            // Status lines are generated from the current socket state, so they are
+            // rebuilt (and retranslated) rather than remembered as originals.
+            UpdateStatusPresentation();
+            UiLanguage.Apply(checkBoxEnabled);
+        }
+
         private void SetStatusPresentation(string firstLine, string secondLine, Color color)
         {
-            labelStatusClient.Text = firstLine;
-            labelStatusServer.Text = secondLine;
+            labelStatusClient.Text = Class.UiLanguage.Text(firstLine);
+            labelStatusServer.Text = Class.UiLanguage.Text(secondLine);
             labelStatusClient.ForeColor = color;
             labelStatusServer.ForeColor = color;
         }

@@ -4,6 +4,7 @@ using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -35,7 +36,7 @@ internal partial class FrmMatrix
         var version = new Label
         {
             Name = "aboutVersion", AutoSize = true,
-            Text = $"Portable   ·   Version {Application.ProductVersion}   ·   {RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}",
+            Text = UiLanguage.Format("Portable   ·   Version {0}   ·   {1}", Application.ProductVersion, RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()),
         };
         logo.Disposed += (_, _) => logo.Image?.Dispose();
         title.Disposed += (_, _) => headingFont.Dispose();
@@ -58,6 +59,13 @@ internal partial class FrmMatrix
         updates.Padding = new Padding(0, gap, 0, 0);
         content.Add(updates);
         content.Add(Explanation("Updates are downloaded and installed manually."));
+
+        var export = SettingsButton("Export diagnostics…", (_, _) => ExportDiagnostics());
+        export.Name = "aboutExportDiagnostics";
+        var exportRow = Actions(export);
+        exportRow.Padding = new Padding(0, gap, 0, 0);
+        content.Add(exportRow);
+        content.Add(Explanation("Save a zip with version, system, connection and network latency details plus recent logs for feedback. The security key and clipboard contents are never included."));
 
         var credit = Explanation("Created by Truong Do and developed by Microsoft and PowerToys contributors. "
             + "This unofficial portable edition is maintained by aeae1.");

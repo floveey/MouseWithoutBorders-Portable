@@ -190,6 +190,16 @@ namespace MouseWithoutBorders
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             security.SetOwner(user);
             security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+            if (user.IsWellKnown(WellKnownSidType.LocalSystemSid))
+            {
+                // Service mode: the server runs as SYSTEM while the clipboard
+                // helper runs as the interactive user, so grant that user too.
+                SecurityIdentifier interactive = InteractiveUserSid();
+                if (interactive != null && !Equals(interactive, user))
+                {
+                    security.AddAccessRule(new PipeAccessRule(interactive, PipeAccessRights.FullControl, AccessControlType.Allow));
+                }
+            }
             return NamedPipeServerStreamAcl.Create(
                 pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
@@ -198,8 +208,39 @@ namespace MouseWithoutBorders
         internal static void VerifyServerOwner(NamedPipeClientStream stream)
         {
             using var identity = WindowsIdentity.GetCurrent();
-            if (!Equals(stream.GetAccessControl().GetOwner(typeof(SecurityIdentifier)), identity.User))
+            var owner = (SecurityIdentifier)stream.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+            // In service mode the pipe server is the SYSTEM instance while this
+            // helper runs as the interactive user; session and executable checks
+            // in LocalSelection still apply.
+            if (!Equals(owner, identity.User) && !owner.IsWellKnown(WellKnownSidType.LocalSystemSid))
                 throw new UnauthorizedAccessException("The clipboard pipe belongs to a different Windows user.");
+        }
+
+        private static SecurityIdentifier InteractiveUserSid()
+        {
+            IntPtr token = IntPtr.Zero;
+            try
+            {
+                using var self = Process.GetCurrentProcess();
+                if (NativeMethods.WTSQueryUserToken((uint)self.SessionId, ref token) == 0 || token == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                using var identity = new WindowsIdentity(token);
+                return identity.User;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (token != IntPtr.Zero)
+                {
+                    _ = NativeMethods.CloseHandle(token);
+                }
+            }
         }
 
         public static T StartIpcServer(string pipeName, CancellationToken cancellationToken)

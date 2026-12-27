@@ -34,7 +34,26 @@ internal static class PortableApplication
 
     internal static string CurrentExecutablePath => Path.GetFullPath(Application.ExecutablePath);
 
-    internal static string CurrentSettingsPath => Path.Combine(AppContext.BaseDirectory, SettingsFileName);
+    /// <summary>
+    /// Set from <c>--prefs "&lt;path&gt;"</c> before anything reads settings. The service
+    /// launches its winlogon/default instances with the registered preferences path so
+    /// every instance shares one prefs file even if the executable was moved.
+    /// </summary>
+    internal static string SettingsPathOverride { get; private set; }
+
+    internal static void SetSettingsPathOverride(string path)
+    {
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            SettingsPathOverride = Path.GetFullPath(path);
+        }
+    }
+
+    internal static string CurrentSettingsPath =>
+        SettingsPathOverride ?? Path.Combine(AppContext.BaseDirectory, SettingsFileName);
+
+    /// <summary>True when the service launched this instance on a specific desktop.</summary>
+    internal static bool IsServiceLaunchedInstance { get; set; }
 
     internal static string DefaultInstallDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -59,6 +78,7 @@ internal static class PortableApplication
             {
                 var settings = PortableSettingsStore.Read(CurrentSettingsPath);
                 IsInstalledCopy = IsPortableInstallation(settings);
+                UiLanguage.SetLanguage(settings.Properties.Language);
                 return true;
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -67,8 +87,8 @@ internal static class PortableApplication
                 {
                     _ = PortableSettingsStore.Read(CurrentSettingsPath + ".bak");
                     if (MessageBox.Show(
-                        "Your preferences could not be loaded. Restore the last valid backup? The current file will be preserved.\r\n\r\n" + ex.Message,
-                        "Recover Mouse Without Borders preferences", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                        UiLanguage.Text("Your preferences could not be loaded. Restore the last valid backup? The current file will be preserved.") + "\r\n\r\n" + ex.Message,
+                        UiLanguage.Text("Recover Mouse Without Borders preferences"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
                     {
                         PortableSettingsStore.RestoreBackup(CurrentSettingsPath);
                         return PrepareFirstLaunch();
@@ -77,13 +97,20 @@ internal static class PortableApplication
                 catch (Exception recoveryError) when (recoveryError is IOException or InvalidDataException or UnauthorizedAccessException)
                 {
                     _ = MessageBox.Show(
-                        "Mouse Without Borders could not load your preferences or recover a backup. Your files have not been reset.\r\n\r\n" +
+                        UiLanguage.Text("Mouse Without Borders could not load your preferences or recover a backup. Your files have not been reset.") + "\r\n\r\n" +
                         CurrentSettingsPath + "\r\n\r\n" + recoveryError.Message,
-                        "Preferences could not be loaded", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        UiLanguage.Text("Preferences could not be loaded"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
 
                 return false;
             }
+        }
+
+        if (IsServiceLaunchedInstance)
+        {
+            // The service only launches instances for an existing preferences file.
+            // Never show setup UI on the sign-in/lock desktop.
+            return false;
         }
 
         while (true)
@@ -98,7 +125,7 @@ internal static class PortableApplication
             {
                 if (dialog.Choice == FirstLaunchChoice.Portable)
                 {
-                    SaveInitialSettings(CurrentSettingsPath, AppModePortable);
+                    SaveInitialSettings(CurrentSettingsPath, AppModePortable, dialog.SelectedLanguage);
                     IsInstalledCopy = false;
                     return true;
                 }
@@ -108,14 +135,15 @@ internal static class PortableApplication
                     dialog.StartWithWindows,
                     dialog.CreateDesktopShortcut,
                     preserveCurrentPreferences: false,
-                    restartCurrentProcess: false);
+                    restartCurrentProcess: false,
+                    language: dialog.SelectedLanguage);
             }
             catch (Exception ex)
             {
                 _ = MessageBox.Show(
                     dialog,
-                    "Mouse Without Borders could not finish setting itself up. You can choose another install folder or run it portably from the current folder.\r\n\r\n" + ex.Message,
-                    "Setup could not continue",
+                    UiLanguage.Text("Mouse Without Borders could not finish setting itself up. You can choose another install folder or run it portably from the current folder.") + "\r\n\r\n" + ex.Message,
+                    UiLanguage.Text("Setup could not continue"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }
@@ -191,8 +219,8 @@ internal static class PortableApplication
             {
                 _ = MessageBox.Show(
                     owner,
-                    "Mouse Without Borders could not install this portable copy. Your current EXE and preferences have not been removed. You can choose another folder and try again.\r\n\r\n" + ex.Message,
-                    "Installation could not continue",
+                    UiLanguage.Text("Mouse Without Borders could not install this portable copy. Your current EXE and preferences have not been removed. You can choose another folder and try again.") + "\r\n\r\n" + ex.Message,
+                    UiLanguage.Text("Installation could not continue"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }
@@ -279,7 +307,8 @@ internal static class PortableApplication
         bool startWithWindows,
         bool createDesktopShortcut,
         bool preserveCurrentPreferences,
-        bool restartCurrentProcess)
+        bool restartCurrentProcess,
+        string language = null)
     {
         var installDirectory = Path.GetFullPath(Environment.ExpandEnvironmentVariables(requestedDirectory));
         Directory.CreateDirectory(installDirectory);
@@ -341,7 +370,7 @@ internal static class PortableApplication
         }
         else
         {
-            SaveInitialSettings(installedSettingsPath, AppModeInstalled);
+            SaveInitialSettings(installedSettingsPath, AppModeInstalled, language);
         }
 
         CreateStartMenuShortcut(installedExecutablePath);
@@ -377,7 +406,7 @@ internal static class PortableApplication
         SaveSettingsDocument(installedSettingsPath, settings);
     }
 
-    internal static void SaveInitialSettings(string settingsPath, string appMode)
+    internal static void SaveInitialSettings(string settingsPath, string appMode, string language = null)
     {
         if (!File.Exists(settingsPath) && File.Exists(settingsPath + ".bak"))
             PortableSettingsStore.RestoreBackup(settingsPath);
@@ -389,6 +418,11 @@ internal static class PortableApplication
         settings.AppMode = appMode;
         settings.LiteInstall = false;
         settings.Properties ??= new MouseWithoutBordersProperties();
+        if (language != null)
+        {
+            settings.Properties.Language = UiLanguage.Normalize(language);
+        }
+
         if (isNewSettingsFile)
         {
             // The portable launcher creates the file before the imported MWB settings

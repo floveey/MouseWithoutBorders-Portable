@@ -54,7 +54,7 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
         Action<string> openFile = null)
     {
         this.openFile = openFile ?? TransferFileOpen.Open;
-        Text = "File Transfers — Mouse Without Borders";
+        Text = UiLanguage.Text("File Transfers — Mouse Without Borders");
         AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(782, 652); MinimumSize = new Size(625, 315); StartPosition = FormStartPosition.CenterScreen;
         StandaloneBranding.Apply(this);
@@ -154,9 +154,9 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
                 {
                     if (!ConfirmCancel(true) || deferredPresentation) return;
                     closingCancelled = true;
-                    Text = "Cancelling and cleaning up…";
+                    Text = UiLanguage.Text("Cancelling and cleaning up…");
                 }
-                catch (Exception error) { MessageBox.Show(this, error.Message, "Could not cancel transfers"); }
+                catch (Exception error) { MessageBox.Show(this, error.Message, UiLanguage.Text("Could not cancel transfers")); }
             }
             else if (!DurableTransfers.LocalCleanupFinished || !clipboard.Clean)
             { HidePendingCleanup(); }
@@ -169,6 +169,8 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
             timer.Start();
         };
         Shown += (_, _) => StartPosition = FormStartPosition.Manual;
+        UiLanguage.Apply(this);
+        UiLanguage.Changed += OnLanguageChanged;
         RefreshRows();
     }
 
@@ -344,7 +346,7 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
             window.Show();
         }
         if (window.closingCancelled && window.Unfinished)
-        { window.closingCancelled = false; window.Text = "File Transfers — Mouse Without Borders"; }
+        { window.closingCancelled = false; window.Text = UiLanguage.Text("File Transfers — Mouse Without Borders"); }
         window.countdown.ResetTimer();
         window.titleClock.Reset();
         window.RefreshRows(true);
@@ -364,7 +366,7 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
             if (DurableTransfers.RecoveryError.Length != 0) return;
             var owner = InstanceForDialog;
             owner?.PrepareForModal();
-            MessageBox.Show(owner, error.Message, "Transfer unavailable");
+            MessageBox.Show(owner, error.Message, UiLanguage.Text("Transfer unavailable"));
         }
     }
     private void Foreground()
@@ -411,14 +413,14 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
         historyButtons.Visible = !closingCancelled && (canClear || canUndo);
         list.Visible = hasItems;
         if (closingCancelled && preparing.Length == 0 && !DurableTransfers.LocalCleanupFinished)
-            preparing = "Cleanup is pending. You can close this window and check again in File Transfers.";
-        if (!hasItems && !queueActive && preparing.Length == 0 && !HasTransferWarning) preparing = "No transfers to show.";
+            preparing = UiLanguage.Text("Cleanup is pending. You can close this window and check again in File Transfers.");
+        if (!hasItems && !queueActive && preparing.Length == 0 && !HasTransferWarning) preparing = UiLanguage.Text("No transfers to show.");
         if (preparation.Text != preparing) preparation.Text = preparing;
         preparation.Visible = preparing.Length != 0;
         if (Visible && live.Length > 0) DurableTransfers.RefreshQueuePeers();
         if (!closingCancelled && (live.Length == 0 || !titleClock.IsRunning || titleClock.ElapsedMilliseconds >= 1000))
         {
-            string text = clipboard.Unfinished || (live.Length == 0 && clipboard.HasItems) ? "File Transfers" :
+            string text = clipboard.Unfinished || (live.Length == 0 && clipboard.HasItems) ? UiLanguage.Text("File Transfers") :
                 TitleSummary(live.Length == 0 ? history.Jobs : live, DurableTransfers.Preparing);
             if (Text != text) Text = text;
             titleClock.Restart();
@@ -613,10 +615,19 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
     private static int ButtonHeight(Control control) => Math.Max(Units(control, 26), control.Font.Height + Units(control, 10));
     private static int ButtonWidth(Button button, string longestText) => TextRenderer.MeasureText(longestText, button.Font).Width + Units(button, 22);
 
+    private void OnLanguageChanged(object sender, EventArgs e)
+    {
+        if (IsDisposed) return;
+        UiLanguage.Apply(this);
+        titleClock.Reset();
+        RefreshRows(true);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            UiLanguage.Changed -= OnLanguageChanged;
             if (current == this) current = null;
             timer.Dispose();
             icons.Dispose();
@@ -631,34 +642,36 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
         decimal done = files.Sum(j => (decimal)Math.Clamp(j.Bytes, 0, j.Length));
         string text = $"{SizeText(done)} / {SizeText(total)}";
         if (jobs.Length == 0) return text;
-        if (jobs.All(j => j.State == "Completed")) return text + " · Completed";
+        if (jobs.All(j => j.State == "Completed")) return text + UiLanguage.Text(" · Completed");
         double speed = files.Where(j => j.Running && j.State == "Transferring" && double.IsFinite(j.Speed) && j.Speed > 0).Sum(j => j.Speed);
         text += $" · {SizeText((decimal)Math.Min(speed, (double)decimal.MaxValue / 2))}/s";
         if (jobs.Any(j => j.State is "Paused" or "Error" or "Skipped" or "Cancelled" || j.PendingAction != null))
-            return text + " · ETA unavailable";
-        if (total == done) return text + " · Finishing / verifying";
-        if (speed <= 0) return text + " · Estimating time…";
+            return text + UiLanguage.Text(" · ETA unavailable");
+        if (total == done) return text + UiLanguage.Text(" · Finishing / verifying");
+        if (speed <= 0) return text + UiLanguage.Text(" · Estimating time…");
         double seconds = (double)(total - done) / speed;
-        return text + (seconds >= 3600 ? $" · ETA ~{Math.Ceiling(seconds / 3600):0} hr" : seconds >= 60
-            ? $" · ETA ~{Math.Ceiling(seconds / 60):0} min" : $" · ETA ~{Math.Max(1, Math.Ceiling(seconds)):0} sec");
+        return text + (seconds >= 3600 ? UiLanguage.Format(" · ETA ~{0} hr", Math.Ceiling(seconds / 3600).ToString("0")) : seconds >= 60
+            ? UiLanguage.Format(" · ETA ~{0} min", Math.Ceiling(seconds / 60).ToString("0"))
+            : UiLanguage.Format(" · ETA ~{0} sec", Math.Max(1, Math.Ceiling(seconds)).ToString("0")));
     }
 
     internal static string TitleSummary(TransferJob[] jobs, bool preparing = false)
     {
-        const string name = "File Transfers";
-        if (preparing) return name + " — Preparing…";
+        string name = UiLanguage.Text("File Transfers");
+        if (preparing) return name + UiLanguage.Text(" — Preparing…");
         if (jobs.Length == 0) return name;
         int issues = jobs.Count(j => j.State is "Error" or "Skipped");
-        if (issues > 0) return name + $" — {issues} {(issues == 1 ? "item needs" : "items need")} attention";
-        if (jobs.All(j => j.State == "Completed")) return name + " — Completed";
-        if (jobs.All(j => j.Terminal)) return name + " — " + (jobs.All(j => j.State == "Cancelled") ? "Cancelled" : "Finished · some cancelled");
-        if (jobs.Where(j => !j.Terminal).All(j => j.State == "Paused")) return name + " — Paused";
+        if (issues > 0) return name + UiLanguage.Format(" — {0} items need attention", issues);
+        if (jobs.All(j => j.State == "Completed")) return name + UiLanguage.Text(" — Completed");
+        if (jobs.All(j => j.Terminal)) return name + " — " + UiLanguage.Text(jobs.All(j => j.State == "Cancelled") ? "Cancelled" : "Finished · some cancelled");
+        if (jobs.Where(j => !j.Terminal).All(j => j.State == "Paused")) return name + UiLanguage.Text(" — Paused");
         int paused = jobs.Count(j => j.State == "Paused");
         if (paused != 0)
         {
             int active = jobs.Count(j => !j.Terminal && j.State != "Paused" && j.Running);
             int queued = jobs.Count(j => !j.Terminal) - active - paused;
-            return name + $"  ·  {active} active  ·  {paused} paused" + (queued == 0 ? "" : $"  ·  {queued} queued");
+            return name + UiLanguage.Format("  ·  {0} active  ·  {1} paused", active, paused) +
+                (queued == 0 ? "" : UiLanguage.Format("  ·  {0} queued", queued));
         }
         decimal total = jobs.Sum(j => (decimal)j.Length), done = jobs.Sum(j => (decimal)Math.Clamp(j.Bytes, 0, j.Length));
         int percent = total == 0 ? 0 : Math.Clamp((int)(done * 100 / total), 0, 99);

@@ -67,13 +67,13 @@ internal static partial class DurableTransfers
 
     internal static string QueueHelp(TransferJob job, bool group)
     {
-        string scope = job.Sending ? "Queue to " + job.Peer : "Queue from " + job.Peer;
-        string help = group ? "Move remaining files. Files currently copying will finish." : "Move this file in the queue. Paused files stay paused.";
+        string scope = job.Sending ? UiLanguage.Format("Queue to {0}", job.Peer) : UiLanguage.Format("Queue from {0}", job.Peer);
+        string help = UiLanguage.Text(group ? "Move remaining files. Files currently copying will finish." : "Move this file in the queue. Paused files stay paused.");
         lock (Sync)
         {
             if (!job.Sending && queuePeers.TryGetValue(job.Peer, out var peer) && peer.Error.Length > 0) help = peer.Error;
-            else if (!job.Sending && (!queuePeers.TryGetValue(job.Peer, out peer) || !peer.Confirmed)) help = "Waiting for the sender's queue. Use RC13 or newer on both PCs.";
-            else if (!group && job.Running) help = "Pause this file before moving it. Other files already copying will finish.";
+            else if (!job.Sending && (!queuePeers.TryGetValue(job.Peer, out peer) || !peer.Confirmed)) help = UiLanguage.Text("Waiting for the sender's queue. Use RC13 or newer on both PCs.");
+            else if (!group && job.Running) help = UiLanguage.Text("Pause this file before moving it. Other files already copying will finish.");
         }
         return scope + ". " + help;
     }

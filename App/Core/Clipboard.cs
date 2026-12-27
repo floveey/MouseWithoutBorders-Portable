@@ -335,7 +335,7 @@ internal static partial class Clipboard
                 return;
             }
 
-            Common.ShowToolTip("Connecting to " + remoteMachine, 2000, ToolTipIcon.Info, Setting.Values.ShowClipNetStatus);
+            Common.ShowToolTip(UiLanguage.Format("Connecting to {0}", remoteMachine), 2000, ToolTipIcon.Info, Setting.Values.ShowClipNetStatus);
 
             clipboardTcpClient = ConnectToRemoteClipboardSocket(remoteMachine);
         }
@@ -497,7 +497,7 @@ internal static partial class Clipboard
             Common.ShowToolTip(
                 string.Format(
                     CultureInfo.CurrentCulture,
-                    "Receiving {0} from {1}...",
+                    UiLanguage.Text("Receiving {0} from {1}..."),
                     Path.GetFileName(fileName),
                     remoteMachine),
                 5000,
@@ -623,7 +623,7 @@ internal static partial class Clipboard
             Common.ShowToolTip(
                 string.Format(
                     CultureInfo.CurrentCulture,
-                    "Receiving {0} from {1}...",
+                    UiLanguage.Text("Receiving {0} from {1}..."),
                     Path.GetFileName(fileName),
                     remoteMachine),
                 5000,
@@ -730,7 +730,7 @@ internal static partial class Clipboard
                     {
                         toolTipText = string.Format(
                             CultureInfo.CurrentCulture,
-                            "{0} {1} received from {2}!",
+                            UiLanguage.Text("{0} {1} received from {2}!"),
                             sizeText,
                             Path.GetFileName(fileName),
                             remoteMachine);
@@ -744,7 +744,7 @@ internal static partial class Clipboard
                         Common.OpenImage(tempFile);
                         toolTipText = string.Format(
                             CultureInfo.CurrentCulture,
-                            "{0} {1} from {2} is in Mspaint.",
+                            UiLanguage.Text("{0} {1} from {2} is in Mspaint."),
                             sizeText,
                             Path.GetFileName(tempFile),
                             remoteMachine);
@@ -944,7 +944,7 @@ internal static partial class Clipboard
                 -1, Common.ICON_BIG_CLIPBOARD, -1,
             });
             Common.MainForm.UpdateNotifyIcon();
-            Common.ShowToolTip(e.Message + "\r\n\r\nMake sure you run the same version in all machines.", 1000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
+            Common.ShowToolTip(e.Message + UiLanguage.Text("\r\n\r\nMake sure you run the same version in all machines."), 1000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
         }
 
         return handShaken;
@@ -1013,7 +1013,7 @@ internal static partial class Clipboard
             Common.ShowToolTip(
                 string.Format(
                     CultureInfo.CurrentCulture,
-                    "Decompressing {0} clipboard data ...",
+                    UiLanguage.Text("Decompressing {0} clipboard data ..."),
                     (data.Length / 1024).ToString(CultureInfo.CurrentCulture) + "KB"),
                 5000,
                 ToolTipIcon.Info,

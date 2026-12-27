@@ -163,7 +163,7 @@ namespace MouseWithoutBorders
                 {
                     string message = machineName.Equals(Common.MachineName, StringComparison.OrdinalIgnoreCase)
                         ? "This computer can appear only once in the layout."
-                        : $"The computer name '{machineName}' appears more than once.";
+                        : UiLanguage.Format("The computer name '{0}' appears more than once.", machineName);
                     ShowMachineNameError(machine, message);
                     return false;
                 }
@@ -195,8 +195,8 @@ namespace MouseWithoutBorders
             buttonOK.Enabled = true;
             _ = MessageBox.Show(
                 this,
-                message,
-                "Check computer names",
+                UiLanguage.Text(message),
+                UiLanguage.Text("Check computer names"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
             machine.FocusNameEditor();
@@ -290,10 +290,8 @@ namespace MouseWithoutBorders
                 {
                     //@"http://bing.com/search?q=Allow+a+program+through+Windows+Firewall"
 
-                    MessageBox.Show(Application.ProductName + " was unable to add itself to the Firewall exception list.\r\n" +
-                        "The following application needs to be added to the Firewall exception list:\r\n\r\n" +
-                        Application.ExecutablePath +
-                        "\r\n\r\nYou can go to bing.com and do a search on" + "\r\n'Allow a program through Windows Firewall' to know how.",
+                    MessageBox.Show(UiLanguage.Format("{0} was unable to add itself to the Firewall exception list.\r\nThe following application needs to be added to the Firewall exception list:\r\n\r\n{1}\r\n\r\nYou can go to bing.com and do a search on\r\n'Allow a program through Windows Firewall' to know how.",
+                        Application.ProductName, Application.ExecutablePath),
                         Application.ProductName,
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
@@ -563,8 +561,8 @@ namespace MouseWithoutBorders
                     showInvalidKeyMessage = true;
 
                     Common.ShowToolTip(
-                        "Security Keys not matched.\r\nVerify that you entered the same key in all machines.\r\nAnd make sure you run the same version of "
-                        + Application.ProductName + " in all machines.\r\n" + keyNotMatchedMachines + "\r\nThis version: " + FrmAbout.AssemblyVersion,
+                        UiLanguage.Format("Security Keys not matched.\r\nVerify that you entered the same key in all machines.\r\nAnd make sure you run the same version of {0} in all machines.\r\n{1}\r\nThis version: {2}",
+                            Application.ProductName, keyNotMatchedMachines, FrmAbout.AssemblyVersion),
                         20000,
                         ToolTipIcon.Warning,
                         Setting.Values.ShowClipNetStatus);
@@ -580,7 +578,7 @@ namespace MouseWithoutBorders
 
         private void ShowKeyErrorMsg(string msg)
         {
-            MessageBox.Show(this, msg, "Check the security key", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, UiLanguage.Text(msg), UiLanguage.Text("Check the security key"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             _ = textBoxEnc.Focus();
             textBoxEnc.SelectAll();
         }
@@ -602,8 +600,8 @@ namespace MouseWithoutBorders
                 catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException)
                 {
                     _ = MessageBox.Show(this,
-                        "The new key could not be saved. The previous key remains active.\r\n\r\n" + ex.Message,
-                        "Preferences could not be saved", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        UiLanguage.Text("The new key could not be saved. The previous key remains active.\r\n\r\n") + ex.Message,
+                        UiLanguage.Text("Preferences could not be saved"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return false;
                 }
                 Encryption.MyKey = newKey;
@@ -1186,8 +1184,7 @@ namespace MouseWithoutBorders
         private void ButtonNewKey_Click(object sender, EventArgs e)
         {
             if (!ValidateMachineNames() || !SaveIpMappings()) return;
-            string message = "Do you really want to generate a new key?\r\n" +
-                "(You would need to enter this key in all other machines to re-establish the connections)";
+            string message = UiLanguage.Text("Do you really want to generate a new key?\r\n(You would need to enter this key in all other machines to re-establish the connections)");
 
             if (MessageBox.Show(this, message, Application.ProductName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
             {
@@ -1240,7 +1237,11 @@ namespace MouseWithoutBorders
 #else
             string miniLog = DiagnosticLog.Create(new[] { groupBoxOtherOptions.Controls, groupBoxShortcuts.Controls });
 #endif
+            #if PORTABLE_SINGLE_FILE
+            MiniLogForm.ShowOrActivate(this, miniLog, ExportDiagnostics);
+#else
             MiniLogForm.ShowOrActivate(this, miniLog);
+#endif
         }
 
         private void ComboBoxScreenCapture_TextChanged(object sender, EventArgs e)

@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -147,8 +148,8 @@ internal static class TransferPrompts
 {
     internal static bool Cancel(Control owner, Func<bool> confirm, bool closing) =>
         confirm?.Invoke() ?? MessageBox.Show(owner,
-            (closing ? "Cancel all unfinished transfers in this window and close it?" : "Cancel all unfinished transfers in this window?") +
-            "\n\nCompleted files will be kept. Temporary files on an offline PC can be cleaned up when it reconnects.",
+            UiLanguage.Text(closing ? "Cancel all unfinished transfers in this window and close it?" : "Cancel all unfinished transfers in this window?") +
+            UiLanguage.Text("\n\nCompleted files will be kept. Temporary files on an offline PC can be cleaned up when it reconnects."),
             "Mouse Without Borders", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2) == DialogResult.Yes;
 

@@ -49,31 +49,51 @@ namespace MouseWithoutBorders.Class
         public static bool ShowServiceModeErrorTooltip;
 
         [STAThread]
-        private static void Main()
+        private static int Main()
         {
 #if PORTABLE_SINGLE_FILE
             string[] startupArgs = Environment.GetCommandLineArgs();
             if (PortableApplication.IsClipboardHelperInvocation(startupArgs))
             {
                 global::MouseWithoutBorders.HelperHost.Program.Run();
-                return;
+                return 0;
             }
+
+            // Optional service mode: the same executable is the service host and its
+            // elevated maintenance commands. These run before any UI or first-launch
+            // setup so the service can always be removed.
+            if (ServiceMode.IsServiceInvocation(startupArgs) || ServiceMode.IsMaintenanceInvocation(startupArgs))
+            {
+                return ServiceHost.Run(startupArgs);
+            }
+
+            if (ServiceMode.TryGetArgumentValue(startupArgs, ServiceMode.PrefsArgument, out string prefsOverride))
+            {
+                PortableApplication.SetSettingsPathOverride(prefsOverride);
+            }
+
+            string desktopArgument = startupArgs.Length > 1 && startupArgs[1] != null
+                && !startupArgs[1].Trim().StartsWith("--", StringComparison.Ordinal)
+                ? startupArgs[1].Trim()
+                : string.Empty;
+            PortableApplication.IsServiceLaunchedInstance = desktopArgument.Length > 0;
 
             Application.EnableVisualStyles();
             _ = Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.SetCompatibleTextRenderingDefault(false);
 
-            if (PortableInstallLifecycle.RunLaunchHelper(startupArgs)) return;
+            if (PortableInstallLifecycle.RunLaunchHelper(startupArgs)) return 0;
 
             if (!PortableApplication.PrepareFirstLaunch())
             {
-                return;
+                return 0;
             }
 
             // Do not touch Setting.Values until the first-launch choice has created
             // (or located) the adjacent preferences file. Initializing it earlier
             // creates default preferences and leaves the first process hidden.
             StandaloneBootstrap.InitializeAfterFirstLaunch();
+            UiLanguage.SetLanguage(Setting.Values.Language);
 #endif
 
             ManagedCommon.Logger.InitializeLogger("\\MouseWithoutBorders\\Logs");
@@ -84,7 +104,7 @@ namespace MouseWithoutBorders.Class
             if (PowerToys.GPOWrapper.GPOWrapper.GetConfiguredMouseWithoutBordersEnabledValue() == PowerToys.GPOWrapper.GpoRuleConfigured.Disabled)
             {
                 Logger.Log("Tried to start with a GPO policy setting the utility to always be disabled. Please contact your systems administrator.");
-                return;
+                return 0;
             }
 
             Thread.CurrentThread.Name = Application.ProductName + " main thread";
@@ -100,8 +120,11 @@ namespace MouseWithoutBorders.Class
             {
                 string[] args = Environment.GetCommandLineArgs();
 
+                // The first argument is a desktop name only when the service launched
+                // this instance; options such as --prefs are not desktop names.
                 string firstArg = string.Empty;
-                if (args.Length > 1 && args[1] != null)
+                if (args.Length > 1 && args[1] != null
+                    && !args[1].Trim().StartsWith("--", StringComparison.Ordinal))
                 {
                     firstArg = args[1].Trim();
                 }
@@ -111,8 +134,48 @@ namespace MouseWithoutBorders.Class
 
                 Logger.Log(Environment.CommandLine);
 
-                // Portable is a desktop-only process. No service, even with legacy arguments.
-                if (runningAsSystem) return;
+#if PORTABLE_SINGLE_FILE
+                if (runningAsSystem && firstArg.Length == 0)
+                {
+                    // A SYSTEM copy without a desktop argument has no desktop to serve;
+                    // the service monitor launches the winlogon/default instances.
+                    Logger.Log("Started as SYSTEM without a desktop argument, exiting.");
+                    return 0;
+                }
+
+                if (!runningAsSystem && firstArg.Length == 0 && Setting.Values.UseService)
+                {
+                    // Service mode: hand over to the service, which launches the
+                    // winlogon/default instances as SYSTEM with the same prefs file.
+                    // If that fails, keep running as a normal desktop copy instead of
+                    // silently turning the user's setting off.
+                    var serviceState = ServiceMode.Query(out _, out _);
+                    if (serviceState == ServiceInstallState.InstalledForThisPath
+                        && ServiceMode.TryStartService())
+                    {
+                        for (int waited = 0; waited < 60; waited++)
+                        {
+                            if (MachineStuff.CheckSecondInstance(false))
+                            {
+                                Logger.Log("Service instance is running, exiting the interactive copy.");
+                                return 0;
+                            }
+
+                            System.Threading.Thread.Sleep(500);
+                        }
+
+                        Logger.Log("The service started but no desktop instance appeared; continuing as a normal copy.");
+                    }
+                    else
+                    {
+                        Logger.Log($"Service mode is on but the service is not usable (state={serviceState}); continuing as a normal copy.");
+                    }
+
+                    ShowServiceModeErrorTooltip = true;
+                }
+#else
+                if (runningAsSystem) return 0;
+#endif
 
                 ShutdownWithPowerToys.WaitForPowerToysRunner(etwTrace);
 
@@ -121,7 +184,7 @@ namespace MouseWithoutBorders.Class
                     if (MachineStuff.CheckSecondInstance(Common.RunWithNoAdminRight))
                     {
                         Logger.Log("*** Second instance, exiting...");
-                        return;
+                        return 0;
                     }
 
                     string myDesktop = WinAPI.GetMyDesktop();
@@ -151,7 +214,7 @@ namespace MouseWithoutBorders.Class
                     if (MachineStuff.CheckSecondInstance(true))
                     {
                         Logger.Log("*** Second instance, exiting...");
-                        return;
+                        return 0;
                     }
                 }
 
@@ -232,6 +295,8 @@ namespace MouseWithoutBorders.Class
             {
                 Logger.Log(e);
             }
+
+            return 0;
         }
 
         private interface ISettingsSyncHelper

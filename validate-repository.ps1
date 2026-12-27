@@ -7,7 +7,14 @@ Set-StrictMode -Version Latest
 $requiredPaths = @(
     'App\MouseWithoutBorders.csproj',
     'MouseWithoutBorders.UnitTests\MouseWithoutBorders.UnitTests.csproj',
+    'App\Class\UiLanguage.cs',
+    'App\Portable\ServiceHost.cs',
+    'App\Portable\ServiceMode.cs',
+    'App\Properties\UiTranslations.json',
     'docs\DEVELOPMENT.md',
+    'docs\SERVICE_MODE.md',
+    'docs\ROADMAP.md',
+    'App\Core\DiagnosticExport.cs',
     'docs\UPSTREAM_SYNC.md',
     'LICENSE'
 )

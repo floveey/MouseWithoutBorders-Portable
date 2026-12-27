@@ -3,9 +3,11 @@
 // See the LICENSE file in the project root for more information.
 
 using System;
+using System.IO;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 
 namespace MouseWithoutBorders;
 
@@ -17,18 +19,20 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
 {
     private static MiniLogForm activeForm;
     private readonly TextBox logTextBox;
+    private Action exportDiagnostics;
 
-    internal static void ShowOrActivate(IWin32Window owner, string miniLog)
+    internal static void ShowOrActivate(IWin32Window owner, string miniLog, Action exportDiagnostics = null)
     {
         if (activeForm is null || activeForm.IsDisposed)
         {
-            activeForm = new MiniLogForm(miniLog);
+            activeForm = new MiniLogForm(miniLog, exportDiagnostics);
             activeForm.FormClosed += ActiveForm_FormClosed;
             activeForm.Show(owner);
             return;
         }
 
         activeForm.logTextBox.Text = miniLog ?? string.Empty;
+        activeForm.exportDiagnostics = exportDiagnostics;
         if (activeForm.WindowState == FormWindowState.Minimized)
         {
             activeForm.WindowState = FormWindowState.Normal;
@@ -38,8 +42,9 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
         activeForm.Activate();
     }
 
-    internal MiniLogForm(string miniLog)
+    internal MiniLogForm(string miniLog, Action exportDiagnostics = null)
     {
+        this.exportDiagnostics = exportDiagnostics;
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(700, 561);
@@ -51,7 +56,7 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
         Padding = new Padding(12);
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        Text = "Mouse Without Borders — Diagnostic Log";
+        Text = UiLanguage.Text("Mouse Without Borders — Diagnostic Log");
 
         StandaloneBranding.Apply(this);
 
@@ -60,7 +65,7 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
             AutoSize = true,
             Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
             Location = new Point(12, 12),
-            Text = "Diagnostic Log",
+            Text = UiLanguage.Text("Diagnostic Log"),
         };
 
         var descriptionLabel = new Label
@@ -68,7 +73,7 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
             AutoSize = false,
             Location = new Point(12, 38),
             Size = new Size(676, 38),
-            Text = "Review before sharing: this report can include computer names, IP addresses, and local paths. The security key is redacted.",
+            Text = UiLanguage.Text("Review before sharing: this report can include computer names, IP addresses, and local paths. The security key is redacted."),
         };
 
         logTextBox = new TextBox
@@ -90,15 +95,26 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
             Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
             Location = new Point(608, 526),
             Size = new Size(80, 27),
-            Text = "Copy &all",
+            Text = UiLanguage.Text("Copy &all"),
             UseVisualStyleBackColor = true,
         };
         copyButton.Click += CopyButton_Click;
+
+        var exportButton = new Button
+        {
+            Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
+            Location = new Point(448, 526),
+            Size = new Size(150, 27),
+            Text = UiLanguage.Text("Export diagnostics…"),
+            UseVisualStyleBackColor = true,
+        };
+        exportButton.Click += (_, _) => exportDiagnostics?.Invoke();
 
         Controls.Add(titleLabel);
         Controls.Add(descriptionLabel);
         Controls.Add(logTextBox);
         Controls.Add(copyButton);
+        Controls.Add(exportButton);
     }
 
     private void CopyButton_Click(object sender, EventArgs e)
@@ -111,8 +127,8 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
         {
             _ = MessageBox.Show(
                 this,
-                "The mini log could not be copied to the clipboard.\r\n\r\n" + ex.Message,
-                "Copy failed",
+                UiLanguage.Text("The mini log could not be copied to the clipboard.\r\n\r\n") + ex.Message,
+                UiLanguage.Text("Copy failed"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
         }

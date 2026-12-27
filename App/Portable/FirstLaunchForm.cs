@@ -8,6 +8,8 @@ using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 
+using MouseWithoutBorders.Class;
+
 namespace MouseWithoutBorders.Core;
 
 internal enum FirstLaunchChoice
@@ -23,7 +25,11 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
     private readonly CheckBox startWithWindowsCheckBox;
     private readonly CheckBox createDesktopShortcutCheckBox;
     private readonly Label preferencesPathLabel;
+    private readonly ComboBox languageSelector;
+    private readonly Label computerNameLabel;
     private readonly bool installingExistingPreferences;
+
+    internal string SelectedLanguage => languageSelector.SelectedIndex == 1 ? UiLanguage.English : UiLanguage.Chinese;
 
     internal FirstLaunchForm(string defaultInstallDirectory, bool installingExistingPreferences = false)
     {
@@ -49,6 +55,29 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             // The dialog still works if Windows cannot read the executable icon.
         }
 
+        var languageLabel = new Label
+        {
+            AutoSize = true,
+            Font = SystemFonts.MessageBoxFont,
+            Location = new Point(408, 26),
+            Text = "语言 / Language",
+        };
+
+        languageSelector = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Font = SystemFonts.MessageBoxFont,
+            Location = new Point(512, 22),
+            Size = new Size(100, 25),
+        };
+        languageSelector.Items.AddRange(new object[] { "简体中文", "English" });
+        languageSelector.SelectedIndex = UiLanguage.Language == UiLanguage.English ? 1 : 0;
+        languageSelector.SelectedIndexChanged += (_, _) =>
+        {
+            UiLanguage.SetLanguage(SelectedLanguage);
+            RefreshLanguage();
+        };
+
         var titleLabel = new Label
         {
             AutoSize = true,
@@ -69,13 +98,14 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
                 : "Install a personal copy for everyday use, or run this EXE portably from its current folder. Either way, all settings stay beside the EXE.",
         };
 
-        var computerNameLabel = new Label
+        computerNameLabel = new Label
         {
+            Tag = "UserData",
             AutoSize = false,
             Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
             Location = new Point(30, 108),
             Size = new Size(578, 22),
-            Text = "This computer: " + Environment.MachineName,
+            Text = UiLanguage.Format("This computer: {0}", Environment.MachineName),
         };
 
         var installOptionsGroup = new GroupBox
@@ -142,6 +172,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
         preferencesPathLabel = new Label
         {
+            Tag = "UserData",
             AutoSize = false,
             Font = SystemFonts.MessageBoxFont,
             ForeColor = Color.FromArgb(45, 45, 45),
@@ -168,7 +199,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Font = SystemFonts.MessageBoxFont,
             Location = new Point(33, 475),
             MaximumSize = new Size(575, 0),
-            Text = "No service is installed. Protected UAC and Windows sign-in screens are not controlled in this portable edition.",
+            Text = "No service is installed by default. An optional system service for the sign-in, lock and UAC screens can be enabled later in Settings > Installation.",
         };
 
         var installButton = new Button
@@ -205,6 +236,8 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         };
         cancelButton.Click += (_, _) => Choice = FirstLaunchChoice.Cancel;
 
+        Controls.Add(languageLabel);
+        Controls.Add(languageSelector);
         Controls.Add(titleLabel);
         Controls.Add(descriptionLabel);
         Controls.Add(computerNameLabel);
@@ -228,6 +261,14 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         UpdatePreferencesPathText();
         installDirectoryTextBox.TextChanged += (_, _) => RefreshInstallChoices();
         RefreshInstallChoices();
+        RefreshLanguage();
+    }
+
+    private void RefreshLanguage()
+    {
+        computerNameLabel.Text = UiLanguage.Format("This computer: {0}", Environment.MachineName);
+        UpdatePreferencesPathText();
+        UiLanguage.Apply(this);
     }
 
     private void RefreshInstallChoices()
@@ -255,16 +296,16 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
     private void UpdatePreferencesPathText()
     {
-        preferencesPathLabel.Text = installingExistingPreferences
+        preferencesPathLabel.Text = UiLanguage.Text(installingExistingPreferences
             ? "Current copy: beside this portable EXE.\r\nAfter installation: moved into the install folder shown above."
-            : "Install for me: saved in the install folder shown above.\r\nRun portable here: saved beside this EXE in its current folder.";
+            : "Install for me: saved in the install folder shown above.\r\nRun portable here: saved beside this EXE in its current folder.");
     }
 
     private void BrowseButton_Click(object sender, EventArgs e)
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "Choose a writable folder for Mouse Without Borders",
+            Description = UiLanguage.Text("Choose a writable folder for Mouse Without Borders"),
             ShowNewFolderButton = true,
             UseDescriptionForTitle = true,
         };
@@ -294,7 +335,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             _ = MessageBox.Show(
                 this,
-                "Choose an install folder first.",
+                UiLanguage.Text("Choose an install folder first."),
                 "Mouse Without Borders",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);

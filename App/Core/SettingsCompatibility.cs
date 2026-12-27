@@ -352,6 +352,10 @@ namespace Microsoft.PowerToys.Settings.UI.Library
         }
 
         // Portable transfer preferences. Missing fields in older documents retain these defaults.
+        // UI language: "zh-CN" (default) or "en-US". Older documents without the
+        // field keep the Simplified Chinese default; see UiLanguage.Normalize.
+        [CmdConfigureIgnore]
+        public string Language { get; set; } = "zh-CN";
         public string DefaultReceivingFolder { get; set; } = string.Empty;
         public bool LiteUdp { get; set; } = true;
         public bool EmergencyReturnEnabled { get; set; }
@@ -432,7 +436,8 @@ namespace Microsoft.PowerToys.Settings.UI.Library
         {
 #if STANDALONE
             _ = moduleName;
-            return Path.Combine(AppContext.BaseDirectory, MouseWithoutBorders.Core.PortableApplication.SettingsFileName);
+            // CurrentSettingsPath already honors a --prefs override from service mode.
+            return MouseWithoutBorders.Core.PortableApplication.CurrentSettingsPath;
 #else
             var root = Utilities.Helper.UserLocalAppDataPath;
             if (string.IsNullOrWhiteSpace(root))

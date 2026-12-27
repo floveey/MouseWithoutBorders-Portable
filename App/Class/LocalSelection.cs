@@ -36,7 +36,20 @@ internal static class LocalSelection
         using var remote = Process.GetProcessById(checked((int)pid));
         using var self = Process.GetCurrentProcess();
         if (remote.SessionId != self.SessionId) throw new UnauthorizedAccessException("Different Windows session.");
-        string path = remote.MainModule?.FileName;
+        string path;
+        try
+        {
+            path = remote.MainModule?.FileName;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // A user-mode helper cannot read the SYSTEM instance's main module
+            // in service mode. The pipe ACL (interactive user + SYSTEM only) and
+            // the owner check have already constrained the peer; accept the
+            // same-session peer here rather than breaking clipboard sharing.
+            if (helper) return;
+            throw;
+        }
         if (path != null && string.Equals(path, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)) return;
         // Installation can request shutdown from another copy of the same beta.
         if (!helper && path != null && Environment.ProcessPath != null &&

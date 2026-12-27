@@ -5,6 +5,7 @@
 using System;
 using System.Diagnostics;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 
 namespace MouseWithoutBorders.Core;
 
@@ -27,7 +28,7 @@ internal static class StandaloneProduct
             Debug.WriteLine(ex);
             _ = MessageBox.Show(
                 owner,
-                "Windows could not open the project page. You can copy this address into your browser:\r\n\r\n" + ProjectUrl,
+                UiLanguage.Text("Windows could not open the project page. You can copy this address into your browser:\r\n\r\n") + ProjectUrl,
                 Application.ProductName,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);

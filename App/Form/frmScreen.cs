@@ -204,7 +204,7 @@ namespace MouseWithoutBorders
             catch (Exception e)
             {
                 Logger.Log(e);
-                TransferDialogs.Alert("MWB could not finish cleanup. " + e.Message, Application.ProductName);
+                TransferDialogs.Alert(UiLanguage.Text("MWB could not finish cleanup. ") + e.Message, Application.ProductName);
             }
 
             Common.MMSleep(1);
@@ -577,7 +577,7 @@ namespace MouseWithoutBorders
                             }
                             else if (myKeyDaysToExpire <= 15)
                             {
-                                Common.ShowToolTip($"The security key will expire in {myKeyDaysToExpire} days! Please regenerate a new key.", 10000);
+                                Common.ShowToolTip(UiLanguage.Format("The security key will expire in {0} days! Please regenerate a new key.", myKeyDaysToExpire), 10000);
                             }
                         }
                     }
@@ -978,7 +978,7 @@ namespace MouseWithoutBorders
             if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
             {
                 try { DurableTransfers.Initialize(); }
-                catch (Exception error) { Logger.Log(error); TransferDialogs.Alert("Transfer recovery could not be loaded: " + error.Message, Application.ProductName); }
+                catch (Exception error) { Logger.Log(error); TransferDialogs.Alert(UiLanguage.Text("Transfer recovery could not be loaded: ") + error.Message, Application.ProductName); }
             }
             if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
             {
@@ -987,7 +987,7 @@ namespace MouseWithoutBorders
 
             if (Program.ShowServiceModeErrorTooltip)
             {
-                Common.ShowToolTip("Couldn't start the service. Will continue as not a service. Service mode must be enabled in the Settings again.", 10000);
+                Common.ShowToolTip("Couldn't start the service, so this copy is running without service mode. Check Settings > Installation.", 10000, forceShow: true);
             }
         }
 
@@ -1251,7 +1251,7 @@ namespace MouseWithoutBorders
                     File.WriteAllText(logFile, log);
                     if (Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop)
                     {
-                        _ = MessageBox.Show("Dump file created: " + logFile, Application.ProductName);
+                        _ = MessageBox.Show(UiLanguage.Format("Dump file created: {0}", logFile), Application.ProductName);
                     }
                     else
                     {

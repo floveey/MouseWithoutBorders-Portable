@@ -6,6 +6,7 @@
 using System;
 using System.Windows.Forms;
 
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -31,8 +32,9 @@ internal partial class FrmScreen
         MainMenu.Opening += (_, _) =>
         {
             int paused = DurableTransfers.PausedCount;
-            transfers.Text = TransferCenter.HasTransferWarning ? "File Transfers (needs attention)" :
-                paused > 0 ? $"File Transfers ({paused} paused)" : "File Transfers";
+            transfers.Text = TransferCenter.HasTransferWarning ? UiLanguage.Text("File Transfers (needs attention)") :
+                paused > 0 ? UiLanguage.Format("File Transfers ({0} paused)", paused) : UiLanguage.Text("File Transfers");
+            UiLanguage.ForgetOriginal(transfers);
         };
         var received = new ToolStripMenuItem("Open last received folder") { Visible = false };
         received.Click += (_, _) => TransferExplorer.Open(new TransferLocation(TransferExplorer.LastFolder), this);
@@ -43,9 +45,17 @@ internal partial class FrmScreen
         MainMenu.Items.Add(menuAbout);
         MainMenu.Items.Add(new ToolStripSeparator());
         MainMenu.Items.Add(menuExit);
+        RefreshPortableMenu();
+        UiLanguage.Changed += (_, _) => RefreshPortableMenu();
     }
 
-    private void RefreshPortableMenu() { }
+    private void RefreshPortableMenu()
+    {
+        if (!IsDisposed)
+        {
+            UiLanguage.Apply(MainMenu.Items);
+        }
+    }
 }
 
 #endif

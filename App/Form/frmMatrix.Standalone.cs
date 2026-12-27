@@ -21,6 +21,8 @@ internal partial class FrmMatrix
 
     private CheckBox checkBoxEnableKeyboardShortcuts;
     private CheckBox checkBoxMouseEdgeSwitching;
+    private ComboBox languageSelector;
+    private bool refreshingLanguage;
     private bool portableMachineTilesConfigured;
     private bool layingOutMatrix;
 
@@ -32,7 +34,8 @@ internal partial class FrmMatrix
 
         toolTip.SetToolTip(
             textBoxEnc,
-            $"Use the same key on every machine. You can type your own key ({Core.Encryption.MinimumKeyLength}+ characters) or click New Key for an easy-to-type {Core.Encryption.GeneratedKeyLength}-character key. Short custom keys are less secure.");
+            UiLanguage.Format("Use the same key on every machine. You can type your own key ({0}+ characters) or click New Key for an easy-to-type {1}-character key. Short custom keys are less secure.",
+                Core.Encryption.MinimumKeyLength, Core.Encryption.GeneratedKeyLength));
 
         ConfigurePortableOtherOptions();
         ConfigurePortableShortcutControls();
@@ -40,9 +43,150 @@ internal partial class FrmMatrix
         AddNetworkTab();
         AddPortableSettingsTab();
         AddAboutTab();
+        InitializeLanguageSelector();
         AddFileTransfersButton();
         InitAll();
         ConfigurePortableMachineTiles();
+        // Apply only after every English caption rewrite above, so the remembered
+        // originals are the final English texts.
+        RefreshLanguage();
+        UiLanguage.Changed += UiLanguage_Changed;
+        Disposed += (_, _) => UiLanguage.Changed -= UiLanguage_Changed;
+    }
+
+    private void UiLanguage_Changed(object sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            RefreshLanguage();
+        }
+    }
+
+    private void InitializeLanguageSelector()
+    {
+        var panel = new FlowLayoutPanel
+        {
+            Name = "languagePanel",
+            Dock = DockStyle.Top,
+            Height = 34,
+            Padding = new Padding(8, 5, 8, 3),
+            WrapContents = false,
+        };
+        var label = new Label
+        {
+            Text = "语言 / Language",
+            AutoSize = true,
+            Margin = new Padding(0, 4, 8, 0),
+        };
+        languageSelector = new ComboBox
+        {
+            Name = "languageSelector",
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Width = 140,
+        };
+        languageSelector.Items.AddRange(new object[] { "简体中文", "English" });
+        languageSelector.SelectedIndex = UiLanguage.Language == UiLanguage.English ? 1 : 0;
+        languageSelector.SelectedIndexChanged += (_, _) =>
+        {
+            if (refreshingLanguage)
+            {
+                return;
+            }
+
+            string language = languageSelector.SelectedIndex == 1 ? UiLanguage.English : UiLanguage.Chinese;
+            try
+            {
+                Setting.Values.SetLanguage(language);
+            }
+            catch (Exception error)
+            {
+                refreshingLanguage = true;
+                try { languageSelector.SelectedIndex = UiLanguage.Language == UiLanguage.English ? 1 : 0; }
+                finally { refreshingLanguage = false; }
+                SettingsError(error);
+                return;
+            }
+
+            // Raises Changed, which refreshes this window, the tray menu and any
+            // open transfer window without rebuilding them.
+            UiLanguage.SetLanguage(language);
+        };
+        panel.Controls.Add(label);
+        panel.Controls.Add(languageSelector);
+        Controls.Add(panel);
+        panel.SendToBack();
+        Height += panel.Height;
+    }
+
+    internal void RefreshLanguage()
+    {
+        if (IsDisposed || refreshingLanguage)
+        {
+            return;
+        }
+
+        refreshingLanguage = true;
+        SuspendLayout();
+        try
+        {
+            // Dynamic captions are regenerated in English first, then translated.
+            toolTip.SetToolTip(
+                textBoxEnc,
+                UiLanguage.Format("Use the same key on every machine. You can type your own key ({0}+ characters) or click New Key for an easy-to-type {1}-character key. Short custom keys are less secure.",
+                    Core.Encryption.MinimumKeyLength, Core.Encryption.GeneratedKeyLength));
+            UiLanguage.ForgetOriginal(textBoxEnc);
+            UpdatePortableTransferFileText();
+            UiLanguage.ForgetOriginal(checkBoxTransferFile);
+            UpdatePortableShortcutControlState();
+            if (checkBoxEnableKeyboardShortcuts != null)
+            {
+                UiLanguage.ForgetOriginal(checkBoxEnableKeyboardShortcuts);
+            }
+
+            UiLanguage.Apply(this, toolTip);
+            RebuildLanguageComboItems();
+            RefreshServiceSection();
+            if (languageSelector != null)
+            {
+                languageSelector.SelectedIndex = UiLanguage.Language == UiLanguage.English ? 1 : 0;
+            }
+        }
+        finally
+        {
+            ResumeLayout(true);
+            refreshingLanguage = false;
+        }
+    }
+
+    private void RebuildLanguageComboItems()
+    {
+        // ComboBox items are not covered by UiLanguage.Apply; rebuild them from the
+        // persisted values so selection survives the switch.
+        EasyMouseOption easyMouseOption = (EasyMouseOption)Setting.Values.EasyMouse;
+        comboBoxEasyMouseOption.Items.Clear();
+        comboBoxEasyMouseOption.Items.AddRange(new object[]
+        {
+            UiLanguage.Text("Always"), UiLanguage.Text("Hold Ctrl"), UiLanguage.Text("Hold Shift"),
+        });
+        comboBoxEasyMouseOption.Text = UiLanguage.Text(PortableEasyMouseActivationText(easyMouseOption));
+
+        foreach (var (comboBox, hotkey) in new[]
+        {
+            (comboBoxLockMachine, Setting.Values.HotKeyLockMachine),
+            (comboBoxReconnect, Setting.Values.HotKeyReconnect),
+            (comboBoxSwitchToAllPC, Setting.Values.HotKeySwitch2AllPC),
+            (comboBoxEasyMouse, Setting.Values.HotKeyToggleEasyMouse),
+        })
+        {
+            comboBox.Items.Remove("None");
+            comboBox.Items.Remove(UiLanguage.Text("None"));
+            if (!comboBox.Items.Contains(UiLanguage.Text("None")))
+            {
+                comboBox.Items.Add(UiLanguage.Text("None"));
+            }
+
+            comboBox.Text = UiLanguage.Text(PortableHotkeyText(hotkey));
+        }
     }
 
     private void AddFileTransfersButton()
@@ -293,8 +437,8 @@ internal partial class FrmMatrix
     {
         return selection switch
         {
-            "Hold Ctrl" => EasyMouseOption.Ctrl,
-            "Hold Shift" => EasyMouseOption.Shift,
+            "Hold Ctrl" or "按住 Ctrl" => EasyMouseOption.Ctrl,
+            "Hold Shift" or "按住 Shift" => EasyMouseOption.Shift,
             _ => EasyMouseOption.Enable,
         };
     }
@@ -391,7 +535,7 @@ internal partial class FrmMatrix
     private void UpdatePortableShortcutControlState()
     {
         bool enabled = checkBoxEnableKeyboardShortcuts.Checked;
-        checkBoxEnableKeyboardShortcuts.Text = "Enable keyboard shortcuts";
+        checkBoxEnableKeyboardShortcuts.Text = UiLanguage.Text("Enable keyboard shortcuts");
 
         foreach (Control control in new Control[]
         {

@@ -260,8 +260,8 @@ internal static class Receiver
                 string newMachine = MachineStuff.AddToMachinePool(package);
                 if (Setting.Values.MachineMatrixString == null)
                 {
-                    string tip = newMachine + " saying Hello!";
-                    tip += "\r\n Right Click to setup your machine Matrix";
+                    string tip = UiLanguage.Format("{0} saying Hello!", newMachine);
+                    tip += UiLanguage.Text("\r\n Right Click to setup your machine Matrix");
                     Common.ShowToolTip(tip);
                 }
 

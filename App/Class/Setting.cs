@@ -103,6 +103,14 @@ namespace MouseWithoutBorders.Class
                 _lastDocument = document;
                 if (previous != null)
                 {
+                    if (!string.Equals(UiLanguage.Normalize(previous.Language),
+                        UiLanguage.Normalize(_properties.Language), StringComparison.Ordinal))
+                    {
+                        // External edit of the prefs file: follow it in the UI.
+                        string language = _properties.Language;
+                        Common.DoSomethingInUIThread(() => UiLanguage.SetLanguage(language));
+                    }
+
                     sendMatrix = previous.WrapMouse != _properties.WrapMouse
                         || !Enumerable.SequenceEqual(previous.MachineMatrixString, _properties.MachineMatrixString);
                     hideCursor = previous.DrawMouseCursor && !_properties.DrawMouseCursor;
@@ -987,6 +995,28 @@ namespace MouseWithoutBorders.Class
                 try { SaveSettingsSynchronously(); }
                 catch { _properties.EmergencyReturnEnabled = previous; throw; }
                 PublishInputFlags();
+            }
+        }
+
+        internal string Language
+        {
+            get
+            {
+                lock (_loadingSettingsLock)
+                {
+                    return UiLanguage.Normalize(_properties.Language);
+                }
+            }
+        }
+
+        internal void SetLanguage(string language)
+        {
+            lock (_loadingSettingsLock)
+            {
+                string previous = _properties.Language;
+                _properties.Language = UiLanguage.Normalize(language);
+                try { SaveSettingsSynchronously(); }
+                catch { _properties.Language = previous; throw; }
             }
         }
 

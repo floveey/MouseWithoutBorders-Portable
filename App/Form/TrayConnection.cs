@@ -42,8 +42,8 @@ internal sealed class TrayConnection
         var online = live.Select(Clean).Where(Other).ToHashSet(names);
         var peers = layout.Select(Clean).Where(Other).Union(online, names).OrderByDescending(online.Contains).ToArray();
         const string title = "Mouse Without Borders";
-        if (peers.Length == 0) return title + "\nNo other PCs configured";
-        var summary = $"{title}\n{online.Count} of {peers.Length} {(peers.Length == 1 ? "PC" : "PCs")} connected";
+        if (peers.Length == 0) return title + "\n" + UiLanguage.Text("No other PCs configured");
+        var summary = title + "\n" + UiLanguage.Format("{0} of {1} PCs connected", online.Count, peers.Length);
         foreach (string peer in peers)
         {
             // Bound each name so a long first entry cannot crowd out the others.

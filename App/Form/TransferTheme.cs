@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using MouseWithoutBorders.Class;
 
 namespace MouseWithoutBorders;
 
@@ -58,7 +59,7 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
 {
     internal ClearTransfersDialog()
     {
-        Text = "File Transfers";
+        Text = UiLanguage.Text("File Transfers");
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -75,12 +76,12 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         };
         layout.Controls.Add(new Label
         {
-            Text = "Clear finished transfers?", Anchor = AnchorStyles.None, AutoSize = true,
+            Text = UiLanguage.Text("Clear finished transfers?"), Anchor = AnchorStyles.None, AutoSize = true,
             Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 4, 0, 10)
         });
         layout.Controls.Add(new Label
         {
-            Text = "This removes finished transfers from the list.\nYour files and active transfers stay in place.",
+            Text = UiLanguage.Text("This removes finished transfers from the list.\nYour files and active transfers stay in place."),
             ForeColor = palette.Secondary, TextAlign = ContentAlignment.MiddleCenter, AutoSize = true,
             Anchor = AnchorStyles.None, Margin = new Padding(0, 0, 0, 18)
         });
@@ -91,7 +92,7 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         };
         Button Add(string text, DialogResult result)
         {
-            var button = new Button { Text = text, AutoSize = true, DialogResult = result, Padding = new Padding(12, 4, 12, 4), Margin = new Padding(5, 0, 5, 0) };
+            var button = new Button { Text = UiLanguage.Text(text), AutoSize = true, DialogResult = result, Padding = new Padding(12, 4, 12, 4), Margin = new Padding(5, 0, 5, 0) };
             palette.Style(button);
             buttons.Controls.Add(button);
             return button;
@@ -125,12 +126,12 @@ internal sealed class TransferRoute : Control
 
     internal void Display(string peer, bool sending, string counts, TransferTheme palette)
     {
-        var next = (sending ? "Outgoing" : "Incoming") + "  ·  " + counts + "  →";
-        string a = sending ? "This PC" : peer, b = sending ? peer : "This PC";
+        var next = UiLanguage.Text(sending ? "Outgoing" : "Incoming") + "  ·  " + counts + "  →";
+        string a = sending ? UiLanguage.Text("This PC") : peer, b = sending ? peer : UiLanguage.Text("This PC");
         if (caption == next && from == a && to == b && theme == palette) return;
         from = a; to = b; caption = next; theme = palette;
         accent = sending ? palette.Blue : palette.Green;
-        AccessibleName = from + " to " + to + ", " + caption;
+        AccessibleName = UiLanguage.Format("{0} to {1}, {2}", from, to, caption);
         Invalidate();
     }
 

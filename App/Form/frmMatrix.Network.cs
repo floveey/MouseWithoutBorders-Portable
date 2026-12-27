@@ -13,7 +13,7 @@ internal partial class FrmMatrix
 {
     internal sealed record PeerChoice(ID Peer, string Name)
     {
-        public override string ToString() => Peer == ID.NONE ? Name + " (offline)" : Name;
+        public override string ToString() => Peer == ID.NONE ? UiLanguage.Format("{0} (offline)", Name) : Name;
     }
 
     internal static PeerChoice[] NetworkPeers(LiteLink[] links, string[] layout, string local) =>
@@ -164,7 +164,7 @@ internal partial class FrmMatrix
         {
             readings = values;
             if (!values.Any(x => x.HasSamples && x.Name == Highlight)) Highlight = null;
-            rate.Text = $"Files  {traffic:N2} MiB/s";
+            rate.Text = UiLanguage.Format("Files  {0} MiB/s", traffic.ToString("N2"));
             for (int i = 0; i < rows.Length; ++i) rows[i].Bind(values.ElementAtOrDefault(i));
             UpdateEmphasis();
             if (!events.SequenceEqual(activity) || range.Text.Length == 0)
@@ -179,13 +179,13 @@ internal partial class FrmMatrix
             offset = Math.Clamp(first, 0, Math.Max(0, (events.Length - 1) / PageSize * PageSize));
             newer.Enabled = offset > 0;
             older.Enabled = offset + PageSize < events.Length;
-            range.Text = events.Length == 0 ? "0" : $"{offset + 1}–{Math.Min(events.Length, offset + PageSize)} of {events.Length}";
+            range.Text = events.Length == 0 ? "0" : UiLanguage.Format("{0}–{1} of {2}", offset + 1, Math.Min(events.Length, offset + PageSize), events.Length);
             for (int i = 0; i < PageSize; ++i)
             {
                 var entry = events.ElementAtOrDefault(offset + i);
                 history[i, 0].Text = entry?.Time.ToString("HH:mm:ss") ?? "";
-                history[i, 1].Text = entry?.Name ?? (i == 0 ? "No connections yet" : "");
-                history[i, 2].Text = entry?.Message ?? "";
+                history[i, 1].Text = entry?.Name ?? (i == 0 ? UiLanguage.Text("No connections yet") : "");
+                history[i, 2].Text = entry == null ? "" : UiLanguage.Text(entry.Message);
             }
         }
 

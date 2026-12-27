@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using MouseWithoutBorders.Class;
 
 namespace MouseWithoutBorders.Core;
 
@@ -55,7 +56,9 @@ internal static partial class DurableTransfers
     internal static bool Preparing => Preparations.Any(p => !p.Finished && !p.Cancelled);
     internal static bool PreparationCleanupFinished => Preparations.All(p => !p.Sending || p.Finished);
     internal static string PreparationText => string.Join("\n", Preparations.Where(p => !p.Hidden && (!p.Finished || p.Error != ""))
-        .Take(3).Select(p => p.Error != "" ? p.Error : (p.Cancelled ? "Cancelling preparation…" : "Preparing transfer " + (p.Sending ? "to " : "from ") + p.Peer + "…" + (p.Destination == null ? "" : "\nReceiving folder   " + p.Destination))));
+        .Take(3).Select(p => p.Error != "" ? UiLanguage.Text(p.Error) : (p.Cancelled ? UiLanguage.Text("Cancelling preparation…")
+            : UiLanguage.Format(p.Sending ? "Preparing transfer to {0}…" : "Preparing transfer from {0}…", p.Peer)
+              + (p.Destination == null ? "" : UiLanguage.Format("\nReceiving folder   {0}", p.Destination)))));
 
     internal static Preparation BeginPreparation(int offer, string peer, bool sending)
     {

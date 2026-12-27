@@ -933,7 +933,7 @@ namespace MouseWithoutBorders.Class
                 {
                     Logger.LogDebug("Using both user-defined Name-to-IP mappings and DNS result for " + machineName);
 
-                    Common.ShowToolTip("Using both user-defined Name-to-IP mappings and DNS result for " + machineName, 3000, ToolTipIcon.Info, false);
+                    Common.ShowToolTip(UiLanguage.Format("Using both user-defined Name-to-IP mappings and DNS result for {0}", machineName), 3000, ToolTipIcon.Info, false);
 
                     FilterSubnets(validatedAddresses, machineName);
                     useName2IP = validatedAddresses.Count > 0;
@@ -1048,7 +1048,7 @@ namespace MouseWithoutBorders.Class
 
                     if (!useName2IP && Hub.ReportFailure(machineName, "Cannot resolve address"))
                     {
-                        Common.ShowToolTip($"Cannot resolve IP Address of the remote machine: {machineName}.\r\nPlease fix your DNS or use the Mapping option in the Settings form.", 10000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
+                        Common.ShowToolTip(UiLanguage.Format("Cannot resolve IP Address of the remote machine: {0}.\r\nPlease fix your DNS or use the Mapping option in the Settings form.", machineName), 10000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
                     }
                 }
             }
@@ -1162,7 +1162,7 @@ namespace MouseWithoutBorders.Class
                             {
                                 Logger.Log($"tcpClient.Connect: Unable to connect after a timeout: {machineName}:{ip} : {e.Message}");
 
-                                string message = $"Connection timed out: {machineName}:{ip}";
+                                string message = UiLanguage.Format("Connection timed out: {0}:{1}", machineName, ip);
 
                                 if (Hub.ReportFailure(machineName, "Connection timed out"))
                                     Common.ShowToolTip(message, 5000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
@@ -1198,7 +1198,7 @@ namespace MouseWithoutBorders.Class
                     if (localIP != null && (localIP.StartsWith("169.254", StringComparison.InvariantCulture) || localIP.ToString().StartsWith("0.0", StringComparison.InvariantCulture)))
                     {
                         if (Hub.ReportFailure(machineName, "Limited network connectivity"))
-                            Common.ShowToolTip($"Error: The machine has limited connectivity on [{localIP}].", 5000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
+                            Common.ShowToolTip(UiLanguage.Format("Error: The machine has limited connectivity on [{0}].", localIP), 5000, ToolTipIcon.Warning, Setting.Values.ShowClipNetStatus);
                     }
                     else
                     {
@@ -1327,7 +1327,7 @@ namespace MouseWithoutBorders.Class
 
                         if (receivedCount > 0 && Hub.ReportFailure(remoteMachine, "Invalid data. Check the security key."))
                         {
-                            Common.ShowToolTip($"Invalid package from {remoteMachine}. Ensure the security keys are the same in both machines.", 5000, ToolTipIcon.Warning, false);
+                            Common.ShowToolTip(UiLanguage.Format("Invalid package from {0}. Ensure the security keys are the same in both machines.", remoteMachine), 5000, ToolTipIcon.Warning, false);
                         }
 
                         if (errCount > 5)
@@ -1436,7 +1436,7 @@ namespace MouseWithoutBorders.Class
 
                                     if (Math.Abs(Common.GetTick() - Common.LastReconnectByHotKeyTime) < 5000)
                                     {
-                                        Common.ShowToolTip("Connected to " + remoteMachine, 1000, ToolTipIcon.Info, Setting.Values.ShowClipNetStatus);
+                                        Common.ShowToolTip(UiLanguage.Format("Connected to {0}", remoteMachine), 1000, ToolTipIcon.Info, Setting.Values.ShowClipNetStatus);
                                     }
 
                                     Common.SendHeartBeat(initial: true);
@@ -1461,7 +1461,7 @@ namespace MouseWithoutBorders.Class
 
                                         if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
                                         {
-                                            Common.ShowToolTip("Connected to new machine " + remoteMachine, 1000, ToolTipIcon.Info, Setting.Values.ShowClipNetStatus);
+                                            Common.ShowToolTip(UiLanguage.Format("Connected to new machine {0}", remoteMachine), 1000, ToolTipIcon.Info, Setting.Values.ShowClipNetStatus);
                                         }
                                     }
 
@@ -1485,7 +1485,7 @@ namespace MouseWithoutBorders.Class
                                         {
                                             Common.DoSomethingInUIThread(() =>
                                             {
-                                                TransferDialogs.Alert($"Too many connection attempts from [{remoteEP}]!\r\nRestart the app to retry.", Application.ProductName);
+                                                TransferDialogs.Alert(UiLanguage.Format("Too many connection attempts from [{0}]!\r\nRestart the app to retry.", remoteEP), Application.ProductName);
                                                 Common.MainForm.Quit(true, false);
                                             });
                                         }

@@ -44,7 +44,7 @@ namespace MouseWithoutBorders
 
         private void ShowStatus(string status)
         {
-            labelStatus.Text = status;
+            labelStatus.Text = UiLanguage.Text(status);
             Logger.Log(status);
         }
 
@@ -83,7 +83,7 @@ namespace MouseWithoutBorders
 
                 if ((connectedClientSocket = Common.GetConnectedClientSocket()) != null)
                 {
-                    ShowStatus($"Connected from local IP Address: {connectedClientSocket.Address}.");
+                    ShowStatus(UiLanguage.Format("Connected from local IP Address: {0}.", connectedClientSocket.Address));
                     InitAndCleanup.UpdateMachineTimeAndID();
 
                     Common.MMSleep(1);
@@ -119,7 +119,7 @@ namespace MouseWithoutBorders
             }
 
             ExamplePicture.Image = _frames[_animationFrame];
-            MessageLabel.Text = _messages[_animationFrame];
+            MessageLabel.Text = UiLanguage.Text(_messages[_animationFrame]);
             _animationTimer.Interval = _timing[_animationFrame];
             _animationFrame = (_animationFrame + 1) % _frames.Length;
 
@@ -136,15 +136,15 @@ namespace MouseWithoutBorders
                 if (invalidKey)
                 {
                     Common.ShowToolTip(
-                        "Security Codes not matched.\r\nVerify that you entered the same code in all machines.\r\nAnd make sure you run the same version of "
-                        + Application.ProductName + " in all machines.\r\nThis version: " + FrmAbout.AssemblyVersion,
+                        UiLanguage.Format("Security Codes not matched.\r\nVerify that you entered the same code in all machines.\r\nAnd make sure you run the same version of {0} in all machines.\r\nThis version: {1}",
+                            Application.ProductName, FrmAbout.AssemblyVersion),
                         20000);
                 }
                 else
                 {
-                    string helpText = "Connection error!";
-                    helpText += "\r\nPlease check if your machines are connected to the same network, note that " + Application.ProductName + " works better with wired connection.";
-                    helpText += "\r\nAnd double check if " + Application.ProductName + " is allowed through firewall in all machines.";
+                    string helpText = UiLanguage.Text("Connection error!");
+                    helpText += UiLanguage.Format("\r\nPlease check if your machines are connected to the same network, note that {0} works better with wired connection.", Application.ProductName);
+                    helpText += UiLanguage.Format("\r\nAnd double check if {0} is allowed through firewall in all machines.", Application.ProductName);
                     Common.ShowToolTip(helpText, 30000);
                 }
             }

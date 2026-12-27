@@ -16,6 +16,8 @@ using System.Security.Cryptography;
 //     2009-... modified by Truong Do (TruongDo).
 //     2023- Included in PowerToys.
 // </history>
+using MouseWithoutBorders.Class;
+
 namespace MouseWithoutBorders.Core;
 
 internal static class Encryption
@@ -234,7 +236,7 @@ internal static class Encryption
     internal static bool IsKeyValid(string key, out string error)
     {
         error = string.IsNullOrWhiteSpace(key) || key.Length < MinimumKeyLength
-            ? $"Key must contain at least {MinimumKeyLength} characters (spaces are discarded by the classic UI). You may choose the key yourself; use the same key on every machine. Short keys are easier to guess."
+            ? UiLanguage.Format("Key must contain at least {0} characters (spaces are discarded by the classic UI). You may choose the key yourself; use the same key on every machine. Short keys are easier to guess.", MinimumKeyLength)
             : null;
 
         return error == null;

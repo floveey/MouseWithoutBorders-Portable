@@ -96,7 +96,7 @@ namespace MouseWithoutBorders.Core
             {
                 Setting.Values.EasyMouse = (int)(easyMouseOption == EasyMouseOption.Disable ? EasyMouseOption.Enable : EasyMouseOption.Disable);
 
-                Common.ShowToolTip($"Easy Mouse has been toggled to [{(EasyMouseOption)Setting.Values.EasyMouse}].", 3000);
+                Common.ShowToolTip(UiLanguage.Format("Easy Mouse has been toggled to [{0}].", UiLanguage.Text(((EasyMouseOption)Setting.Values.EasyMouse).ToString())), 3000);
 
                 Logger.Log($"Easy Mouse toggled to {(EasyMouseOption)Setting.Values.EasyMouse} via command event.");
             }

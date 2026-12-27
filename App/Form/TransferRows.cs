@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -42,8 +43,11 @@ internal sealed partial class TransferCenter
             Controls.AddRange(new Control[] { IconBox, Progress, Pause, Up, Down, Cancel, openFile, clearItem });
             Up.Click += (_, _) => MoveInQueue(true);
             Down.Click += (_, _) => MoveInQueue(false);
-            Tips.SetToolTip(Cancel, group ? "Cancel the unfinished items in this folder" : "Cancel this transfer");
-            Tips.SetToolTip(clearItem, group ? "Remove this folder from the list. Keep all files." : "Remove this entry from the list. Keep the file.");
+            Tips.SetToolTip(Cancel, UiLanguage.Text(group ? "Cancel the unfinished items in this folder" : "Cancel this transfer"));
+            Tips.SetToolTip(clearItem, UiLanguage.Text(group ? "Remove this folder from the list. Keep all files." : "Remove this entry from the list. Keep the file."));
+            Cancel.AccessibleName = UiLanguage.Text("Cancel");
+            openFile.Text = UiLanguage.Text("Open");
+            clearItem.Text = UiLanguage.Text("Clear");
             clearItem.Click += (_, _) =>
             {
                 if (showClear && FindForm() is TransferCenter center) center.ClearItem(Item);
@@ -63,18 +67,25 @@ internal sealed partial class TransferCenter
         private void MoveInQueue(bool before)
         {
             try { DurableTransfers.MoveQueue(Item, before ? adjacent.Up : adjacent.Down, group, before); }
-            catch (Exception e) { MessageBox.Show(this, e.Message, "Queue changed"); }
+            catch (Exception e) { MessageBox.Show(this, e.Message, UiLanguage.Text("Queue changed")); }
         }
 
         private bool showPause, showCancel, showUp, showDown, showOpen, showClear;
+        // English action identity ("Pause"/"Resume"/"Retry"); display text is translated.
+        protected string PauseAction { get; private set; }
         protected void Commands((string Up, string Down) neighbors, string action, bool canCancel, bool live,
             bool canClear, string file = null)
         {
             adjacent = neighbors;
-            if (action != null && Pause.Text != action)
+            PauseAction = action;
+            if (action != null)
             {
-                Pause.Text = action;
-                Tips.SetToolTip(Pause, action);
+                // "Pause" is painted as a glyph by CommandButton, so its Text stays the
+                // English identity; Resume/Retry are text buttons and get translated.
+                string display = action == "Pause" ? "Pause" : UiLanguage.Text(action);
+                if (Pause.Text != display) Pause.Text = display;
+                Pause.AccessibleName = UiLanguage.Text(action);
+                Tips.SetToolTip(Pause, UiLanguage.Text(action));
             }
             Pause.Visible = showPause = !Folded && action != null;
             Cancel.Visible = showCancel = !Folded && canCancel;
@@ -85,8 +96,8 @@ internal sealed partial class TransferCenter
                 if (localPath != null)
                 {
                     var verb = TransferFileOpen.SelectOnly(localPath) ? "Show in Explorer" : Item.Sending ? "Open original" : "Open saved file";
-                    Tips.SetToolTip(openFile, verb + Environment.NewLine + localPath);
-                    openFile.AccessibleName = verb + " " + Path.GetFileName(localPath);
+                    Tips.SetToolTip(openFile, UiLanguage.Text(verb) + Environment.NewLine + localPath);
+                    openFile.AccessibleName = UiLanguage.Text(verb) + " " + Path.GetFileName(localPath);
                 }
             }
             openFile.Visible = showOpen = !Folded && localPath != null;
@@ -98,8 +109,8 @@ internal sealed partial class TransferCenter
             string help = DurableTransfers.QueueHelp(Item, group);
             if (help == lastHelp) return;
             lastHelp = help;
-            Tips.SetToolTip(Up, "Move up. " + help);
-            Tips.SetToolTip(Down, "Move down. " + help);
+            Tips.SetToolTip(Up, UiLanguage.Text("Move up. ") + help);
+            Tips.SetToolTip(Down, UiLanguage.Text("Move down. ") + help);
         }
 
         internal void Header(string routeCounts, TransferJob job, TransferLocation target, Action toggle, string summary, TransferTheme palette)
@@ -111,7 +122,7 @@ internal sealed partial class TransferCenter
                 BackColor = palette.Canvas;
                 ForeColor = palette.Text;
                 foreach (var button in Controls.OfType<Button>())
-                    palette.Style(button, button == Pause || button.Text is "Previous 100" or "Next 100");
+                    palette.Style(button, button == Pause || button.Text == UiLanguage.Text("Previous 100") || button.Text == UiLanguage.Text("Next 100"));
                 openFile.ForeColor = palette.Blue;
                 clearItem.ForeColor = palette.Secondary;
             }
@@ -255,7 +266,7 @@ internal sealed partial class TransferCenter
             IconBox.Click += (_, _) => title.PerformClick();
             previous.Click += (_, _) => { page = Math.Max(0, page - 1); changed(); };
             next.Click += (_, _) => { page++; changed(); };
-            Pause.Click += (_, _) => TransferAction(() => DurableTransfers.ChangeMany(Members(), Pause.Text == "Resume" ? "resume" : "pause"));
+            Pause.Click += (_, _) => TransferAction(() => DurableTransfers.ChangeMany(Members(), PauseAction == "Resume" ? "resume" : "pause"));
             Cancel.Click += (_, _) => TransferAction(() => DurableTransfers.ChangeMany(Members(), "cancel"));
         }
 
@@ -302,10 +313,10 @@ internal sealed partial class TransferCenter
             int issues = jobs.Count(j => j.State is "Error" or "Skipped");
             var files = jobs.Where(j => !j.IsDirectory).ToArray();
             string summary = files.Length > 0
-                ? $"{files.Count(j => j.State == "Completed")} of {files.Length} {(files.Length == 1 ? "file" : "files")}"
-                : $"{complete} of {jobs.Length} folders";
-            if (cancelled > 0) summary += $" · {cancelled} cancelled";
-            if (issues > 0) summary += $" · {issues} need attention";
+                ? UiLanguage.Format("{0} of {1} files", files.Count(j => j.State == "Completed"), files.Length)
+                : UiLanguage.Format("{0} of {1} folders", complete, jobs.Length);
+            if (cancelled > 0) summary += UiLanguage.Format(" · {0} cancelled", cancelled);
+            if (issues > 0) summary += UiLanguage.Format(" · {0} need attention", issues);
             string name = group?.Name ?? Item.Name;
             string savedName = Item.Sending || group?.Folder == null ? name : Path.GetFileName(group.Folder);
             UpdateLabel(title, savedName + "  ·  " + summary);
@@ -313,13 +324,13 @@ internal sealed partial class TransferCenter
             expand.Text = Expanded ? "▼" : "▶";
             title.Visible = expand.Visible = totals.Visible = !Folded;
             string metrics = ProgressSummary(jobs);
-            if (name != savedName) metrics += " · Saved as " + savedName + " because " + name + " already exists.";
-            if (jobs.Any(j => j.PendingAction == "cancel")) metrics = "Confirming cancellation with other PC…";
-            if (group?.CleanupPending == true) metrics = string.IsNullOrEmpty(group.CleanupError) ? "Cleaning up…" : group.CleanupError;
+            if (name != savedName) metrics += UiLanguage.Format(" · Saved as {0} because {1} already exists.", savedName, name);
+            if (jobs.Any(j => j.PendingAction == "cancel")) metrics = UiLanguage.Text("Confirming cancellation with other PC…");
+            if (group?.CleanupPending == true) metrics = string.IsNullOrEmpty(group.CleanupError) ? UiLanguage.Text("Cleaning up…") : group.CleanupError;
             var failure = jobs.FirstOrDefault(j => j.State is "Error" or "Skipped" && !string.IsNullOrEmpty(j.Error));
-            if (failure != null) metrics = failure.Name + " · " + failure.Error;
+            if (failure != null) metrics = failure.Name + " · " + UiLanguage.Text(failure.Error);
             string queueError = Item.Sending ? "" : DurableTransfers.QueueError(Item.Peer);
-            if (queueError.StartsWith("Queue move", StringComparison.Ordinal)) metrics += " · " + queueError;
+            if (queueError.StartsWith("Queue move", StringComparison.Ordinal)) metrics += " · " + UiLanguage.Text(queueError);
             UpdateLabel(totals, metrics);
             totals.ForeColor = issues > 0 ? Palette.Error : complete == jobs.Length ? Palette.Green : Palette.Secondary;
             decimal total = jobs.Sum(j => (decimal)j.Length), done = jobs.Sum(j => (decimal)j.Bytes);
@@ -332,6 +343,8 @@ internal sealed partial class TransferCenter
             Progress.PaintValue(Math.Clamp(value, 0, complete == jobs.Length ? 1000 : 999), issues > 0 ? Palette.Error : action == "Resume" ? Palette.Amber : Palette.Fill, Palette);
             Progress.Visible = !Folded && !finished;
             Items.Visible = !Folded && Expanded;
+            previous.Text = UiLanguage.Text("Previous 100");
+            next.Text = UiLanguage.Text("Next 100");
             paging = !Folded && Expanded && jobs.Length > 100;
             previous.Visible = next.Visible = paging;
             previous.Enabled = page > 0;
@@ -414,33 +427,36 @@ internal sealed partial class TransferCenter
                 settled && job.GroupId == null, path);
             string state = job.State switch
             {
-                "Preparing" => "Checking source",
-                "Transferring" => job.Sending ? "↑  Sending" : "↓  Receiving",
-                "Waiting" => "Queued",
-                _ => job.State
+                "Preparing" => UiLanguage.Text("Checking source"),
+                "Transferring" => job.Sending ? "↑  " + UiLanguage.Text("Sending") : "↓  " + UiLanguage.Text("Receiving"),
+                "Waiting" => UiLanguage.Text("Queued"),
+                _ => UiLanguage.Text(job.State)
             };
             int value = job.Length == 0 ? (success ? 1000 : 0)
                 : Math.Clamp((int)(job.Bytes / (double)job.Length * 1000), 0, success ? 1000 : 999);
             bool paused = job.State == "Paused";
             compact = done && !problem && state.Length < 28 && !job.CleanupPending && job.PendingAction == null;
-            string size = job.IsDirectory ? "Folder" : SizeText(job.Length);
+            string size = job.IsDirectory ? UiLanguage.Text("Folder") : SizeText(job.Length);
             string text = compact ? size + "    " + (success ? "✓  " : "") + state :
-                done || job.IsDirectory ? state : $"{state}   ·   {value / 10}%   ·   {SizeText(job.Bytes)} of {size}";
+                done || job.IsDirectory ? state : UiLanguage.Format("{0}   ·   {1}%   ·   {2} of {3}", state, value / 10, SizeText(job.Bytes), size);
             if (!done && job.Speed > 0 && double.IsFinite(job.Speed) && job.State is "Transferring" or "Sending" or "Receiving")
             {
                 text += $"   ·   {SizeText((long)job.Speed)}/s";
                 double seconds = Math.Max(0, job.Length - job.Bytes) / job.Speed;
-                if (seconds >= 1 && seconds < 86400) text += seconds >= 60 ? $"   ·   {Math.Ceiling(seconds / 60):0} min left" : $"   ·   {Math.Ceiling(seconds):0} s left";
+                if (seconds >= 1 && seconds < 86400) text += seconds >= 60
+                    ? UiLanguage.Format("   ·   {0} min left", Math.Ceiling(seconds / 60).ToString("0"))
+                    : UiLanguage.Format("   ·   {0} s left", Math.Ceiling(seconds).ToString("0"));
             }
-            if (job.PendingAction != null) text += job.PendingAction == "cancel" ? " · Confirming cancellation…" : " · Updating other PC…";
+            if (job.PendingAction != null) text += job.PendingAction == "cancel"
+                ? UiLanguage.Text(" · Confirming cancellation…") : UiLanguage.Text(" · Updating other PC…");
             UpdateLabel(status, text);
             status.ForeColor = problem ? Palette.Error : paused ? Palette.Amber : success ? Palette.Green : Palette.Secondary;
-            string more = job.CleanupPending ? (job.Detail.Length > 0 ? job.Detail : "Removing temporary data…") :
-                job.Error.Length > 0 ? job.Error : job.PendingAction != null ? job.Detail : "";
+            string more = job.CleanupPending ? (job.Detail.Length > 0 ? UiLanguage.Text(job.Detail) : UiLanguage.Text("Removing temporary data…")) :
+                job.Error.Length > 0 ? UiLanguage.Text(job.Error) : job.PendingAction != null ? UiLanguage.Text(job.Detail) : "";
             if (more.Length == 0 && !job.Sending && clip == null && !done)
             {
                 string queueError = DurableTransfers.QueueError(job.Peer);
-                if (queueError.StartsWith("Queue move", StringComparison.Ordinal)) more = queueError;
+                if (queueError.StartsWith("Queue move", StringComparison.Ordinal)) more = UiLanguage.Text(queueError);
             }
             UpdateLabel(detail, more);
             detail.ForeColor = Palette.Error;

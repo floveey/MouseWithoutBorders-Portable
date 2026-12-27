@@ -119,7 +119,7 @@ internal static class TransferExplorer
         catch (Exception error)
         {
             Logger.Log("Open transfer folder: " + error.Message);
-            string message = "Could not open this folder. Check that it is still available.\n\n" + location.Folder;
+            string message = UiLanguage.Text("Could not open this folder. Check that it is still available.\n\n") + location.Folder;
             if (automatic) TransferCenter.ReportFailure(message);
             else MessageBox.Show(owner, message, "Mouse Without Borders", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }

@@ -18,6 +18,10 @@ internal partial class FrmMatrix
     private Label receivingFolderPath;
     private CheckBox automaticTransferClose;
     private CheckBox installationStartup;
+    private Label serviceStatusLabel;
+    private Button serviceInstallButton;
+    private Button serviceUninstallButton;
+    private bool serviceBusy;
     private bool refreshingInstallation;
     private bool refreshingTransferPreference;
 
@@ -380,7 +384,7 @@ internal partial class FrmMatrix
     private void SettingsError(Exception error)
     {
         Logger.Log("Settings: " + error.Message);
-        MessageBox.Show(this, error.Message, "Could not change setting", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        MessageBox.Show(this, error.Message, UiLanguage.Text("Could not change setting"), MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private void AddPortableSettingsTab()
@@ -391,9 +395,13 @@ internal partial class FrmMatrix
             ? "Choose whether MWB starts when you sign in, or uninstall this copy."
             : "Run MWB from this folder, or install it for your Windows account and keep your current settings."));
         content.Add(new Label { Text = "Application location", AutoSize = true });
-        content.Add(Explanation(PortableApplication.CurrentExecutablePath));
+        var executablePathLabel = Explanation(PortableApplication.CurrentExecutablePath);
+        executablePathLabel.Tag = "UserData";
+        content.Add(executablePathLabel);
         content.Add(new Label { Text = "Preferences", AutoSize = true });
-        content.Add(Explanation(PortableApplication.CurrentSettingsPath));
+        var settingsPathLabel = Explanation(PortableApplication.CurrentSettingsPath);
+        settingsPathLabel.Tag = "UserData";
+        content.Add(settingsPathLabel);
         content.Add(SettingsButton("Open folder", (_, _) =>
         {
             try { Process.Start(new ProcessStartInfo(Path.GetDirectoryName(PortableApplication.CurrentExecutablePath)) { UseShellExecute = true }); }
@@ -414,8 +422,193 @@ internal partial class FrmMatrix
             content.Add(SettingsButton("Uninstall…", UninstallInstalledCopy));
         }
         else content.Add(SettingsButton("Install for me…", InstallPortableCopyButton_Click));
-        content.Add(Explanation("Your settings are saved beside MouseWithoutBorders.exe. The app does not install a Windows service, and updates are downloaded manually."));
+        content.Add(Explanation("Your settings are saved beside MouseWithoutBorders.exe. Updates are downloaded manually."));
+
+        var service = Section("System service mode (optional)");
+        service.Add(Explanation(
+            "Normal mode needs no service and cannot control the Windows sign-in, lock or UAC screens. " +
+            "Service mode installs a Windows service (administrator approval required) that keeps mouse and keyboard " +
+            "sharing working on those screens, using the same preferences file shown above. " +
+            "Keep this folder in a fixed local location while service mode is on; moving or deleting it breaks the service."));
+        serviceStatusLabel = Explanation(string.Empty);
+        serviceStatusLabel.Name = "serviceStatus";
+        service.Add(serviceStatusLabel);
+        serviceInstallButton = SettingsButton("Install and enable service…", ServiceInstallButton_Click);
+        serviceInstallButton.Name = "serviceInstall";
+        serviceUninstallButton = SettingsButton("Uninstall service…", ServiceUninstallButton_Click);
+        serviceUninstallButton.Name = "serviceUninstall";
+        service.Add(Actions(serviceInstallButton, serviceUninstallButton));
+        content.Add(service);
+        tab.Enter += (_, _) => RefreshServiceSection();
+        RefreshServiceSection();
+
         HostStack(tab, content); tabControlSetting.TabPages.Add(tab);
+    }
+
+    private void RefreshServiceSection()
+    {
+        if (serviceStatusLabel == null || serviceStatusLabel.IsDisposed)
+        {
+            return;
+        }
+
+        var state = ServiceMode.Query(out string registeredPath, out bool running);
+        string registeredPrefs = ServiceMode.GetPrefsFromCommandLine(registeredPath);
+        bool prefsMatch = ServiceMode.PathsEqual(registeredPrefs, PortableApplication.CurrentSettingsPath);
+        bool useService = Setting.Values.UseService;
+
+        string status = state switch
+        {
+            ServiceInstallState.NotInstalled => UiLanguage.Text("Service mode is off. No service is installed."),
+            ServiceInstallState.InstalledForThisPath when !prefsMatch => UiLanguage.Format(
+                "The service is installed for this copy but points at another preferences file:\r\n{0}\r\nRepair it to use the preferences above.", registeredPrefs ?? string.Empty),
+            ServiceInstallState.InstalledForThisPath => UiLanguage.Format(
+                useService
+                    ? (running ? "Service mode is on and the service is running." : "Service mode is on. The service starts with Windows and when this app starts.")
+                    : "The service is installed for this copy but service mode is off."),
+            ServiceInstallState.InstalledForAnotherPath => UiLanguage.Format(
+                "A Mouse Without Borders service is installed for another copy:\r\n{0}", registeredPath ?? string.Empty),
+            _ => UiLanguage.Text("The service state could not be read."),
+        };
+        serviceStatusLabel.Text = status;
+
+        serviceInstallButton.Text = UiLanguage.Text(state switch
+        {
+            ServiceInstallState.InstalledForThisPath when prefsMatch && !useService => "Enable service mode",
+            ServiceInstallState.InstalledForThisPath when prefsMatch => "Repair service registration…",
+            ServiceInstallState.InstalledForAnotherPath => "Point the service at this copy…",
+            _ => "Install and enable service…",
+        });
+        bool policyDisabled = Setting.Values.AllowServiceModeIsGpoConfigured;
+        if (policyDisabled)
+        {
+            serviceStatusLabel.Text = UiLanguage.Text("Service mode is disabled by administrator policy.");
+        }
+
+        serviceInstallButton.Enabled = !policyDisabled && !serviceBusy && state != ServiceInstallState.Unknown
+            && !(state == ServiceInstallState.InstalledForThisPath && prefsMatch && useService && running);
+        serviceUninstallButton.Enabled = !serviceBusy && state == ServiceInstallState.InstalledForThisPath;
+    }
+
+    private void ServiceInstallButton_Click(object sender, EventArgs e)
+    {
+        var state = ServiceMode.Query(out string registeredPath, out _);
+        string registeredPrefs = ServiceMode.GetPrefsFromCommandLine(registeredPath);
+        bool prefsMatch = ServiceMode.PathsEqual(registeredPrefs, PortableApplication.CurrentSettingsPath);
+
+        if (state == ServiceInstallState.InstalledForThisPath && prefsMatch)
+        {
+            Setting.Values.UseService = true;
+            RefreshServiceSection();
+            OfferRestartForServiceMode();
+            return;
+        }
+
+        string message = state == ServiceInstallState.InstalledForAnotherPath
+            ? UiLanguage.Format("A Mouse Without Borders service is installed for another copy:\r\n\r\n{0}\r\n\r\nPoint it at this copy and use it? Installing needs administrator approval; Windows will ask once.", registeredPath ?? string.Empty)
+            : UiLanguage.Text("Install the Mouse Without Borders service and enable service mode?\r\n\r\nThe service keeps the mouse and keyboard shared on the sign-in, lock and UAC screens. Installing needs administrator approval; Windows will ask once.\r\n\r\nYou can uninstall it later in Settings > Installation.");
+        if (MessageBox.Show(this, message, UiLanguage.Text("System service mode"),
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        serviceBusy = true;
+        RefreshServiceSection();
+        ServiceMode.Install(result =>
+        {
+            serviceBusy = false;
+            if (result == ServiceInstallResult.Succeeded)
+            {
+                Setting.Values.UseService = true;
+                RefreshServiceSection();
+                OfferRestartForServiceMode();
+                return;
+            }
+
+            RefreshServiceSection();
+            MessageBox.Show(this, ServiceMode.DescribeFailure(result, "installed"),
+                UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        });
+    }
+
+    private void ServiceUninstallButton_Click(object sender, EventArgs e)
+    {
+        if (MessageBox.Show(this,
+            UiLanguage.Text("Uninstall the Mouse Without Borders service and turn service mode off?\r\n\r\nThe sign-in, lock and UAC screens will no longer be shared. Your preferences are kept. Administrator approval is required."),
+            UiLanguage.Text("System service mode"),
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        serviceBusy = true;
+        RefreshServiceSection();
+        ServiceMode.Uninstall(result =>
+        {
+            serviceBusy = false;
+            if (result == ServiceInstallResult.Succeeded)
+            {
+                Setting.Values.UseService = false;
+                RefreshServiceSection();
+                MessageBox.Show(this,
+                    Common.RunWithNoAdminRight
+                        ? UiLanguage.Text("The service was removed and service mode is off.")
+                        : UiLanguage.Text("The service was removed and service mode is off. This copy is still running as SYSTEM; exit it and start Mouse Without Borders normally."),
+                    UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            RefreshServiceSection();
+            MessageBox.Show(this, ServiceMode.DescribeFailure(result, "uninstalled"),
+                UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        });
+    }
+
+    private void OfferRestartForServiceMode()
+    {
+        if (!Common.RunWithNoAdminRight)
+        {
+            // Already the SYSTEM instance the service launched.
+            return;
+        }
+
+        if (MessageBox.Show(this,
+            UiLanguage.Format("The service is ready. Restart {0} now to use it?\r\n\r\nUntil you restart, this window keeps running as before.", Application.ProductName),
+            UiLanguage.Text("System service mode"),
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        RestartApplicationForServiceMode();
+    }
+
+    private void RestartApplicationForServiceMode()
+    {
+        if (Common.MainForm == null)
+        {
+            return;
+        }
+
+        // Let the replacement start before this instance is found by window title,
+        // and free the per-desktop single-instance event for the service instance.
+        Common.MainForm.Text = Setting.Values.MyIdEx;
+        MachineStuff.oneInstanceCheck?.Close();
+        try
+        {
+            _ = Process.Start(PortableApplication.CurrentExecutablePath);
+        }
+        catch (Exception error)
+        {
+            Common.MainForm.Text = Setting.Values.MyID;
+            MachineStuff.AssertOneInstancePerDesktopSession();
+            MessageBox.Show(this, UiLanguage.Format("Cannot restart {0}: {1}", Application.ProductName, error.Message),
+                Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        Common.MainForm.Quit(cleanup: true, isFormClosing: false);
     }
     private void RefreshInstallationStartup()
     {
@@ -426,10 +619,18 @@ internal partial class FrmMatrix
     }
     private void UninstallInstalledCopy(object sender, EventArgs e)
     {
-        if (MessageBox.Show(this, "Uninstall this copy of Mouse Without Borders?", "Uninstall Mouse Without Borders",
+        if (MessageBox.Show(this, UiLanguage.Text("Uninstall this copy of Mouse Without Borders?"), UiLanguage.Text("Uninstall Mouse Without Borders"),
             MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        var choice = MessageBox.Show(this, "Delete MouseWithoutBorders.prefs.json too?\n\nChoose No to keep your computer layout, security key, and preferences for a later reinstall.",
-            "Delete preferences?", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (ServiceMode.Query(out _, out _) == ServiceInstallState.InstalledForThisPath
+            && MessageBox.Show(this,
+                UiLanguage.Text("The system service for this copy is still installed. Uninstall the service first from Settings > Installation, then uninstall this copy, so Windows does not keep trying to start a deleted program."),
+                UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Warning) == DialogResult.OK)
+        {
+            return;
+        }
+
+        var choice = MessageBox.Show(this, UiLanguage.Text("Delete MouseWithoutBorders.prefs.json too?\n\nChoose No to keep your computer layout, security key, and preferences for a later reinstall."),
+            UiLanguage.Text("Delete preferences?"), MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (choice == DialogResult.Cancel) return;
         try
         {
@@ -438,6 +639,47 @@ internal partial class FrmMatrix
                 afterPreflight: () => PortableApplication.BeginUninstall(choice == DialogResult.Yes));
         }
         catch (Exception error) { SettingsError(error); }
+    }
+
+    internal void ExportDiagnostics()
+    {
+        string contents = string.Join("\r\n", DiagnosticExport.ContentsDescription.Select(line => "- " + UiLanguage.Text(line)));
+        string message = UiLanguage.Format(
+            "Export a diagnostics bundle (zip) for feedback?\r\n\r\nIt contains:\r\n{0}\r\n\r\nThe pairing/security key, other key material in the preferences, and clipboard contents are never included. Computer names, IP addresses and local paths are included; review the bundle before sharing it.",
+            contents);
+        if (MessageBox.Show(this, message, UiLanguage.Text("Export diagnostics"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = UiLanguage.Text("Export diagnostics"),
+            Filter = UiLanguage.Text("Zip archive (*.zip)|*.zip"),
+            FileName = "MouseWithoutBorders-diagnostics-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip",
+            AddExtension = true,
+            DefaultExt = "zip",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        try
+        {
+            DiagnosticExport.CreateZip(dialog.FileName, PortableDiagnosticControls());
+            MessageBox.Show(this,
+                UiLanguage.Format("Diagnostics bundle saved to:\r\n{0}", dialog.FileName),
+                UiLanguage.Text("Export diagnostics"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception error)
+        {
+            Logger.Log(error);
+            MessageBox.Show(this,
+                UiLanguage.Text("The diagnostics bundle could not be saved.\r\n\r\n") + error.Message,
+                UiLanguage.Text("Export diagnostics"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private IEnumerable<Control.ControlCollection> PortableDiagnosticControls()

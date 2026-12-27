@@ -44,6 +44,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="PineLime.ico" LogicalName="MouseWithoutBorders.PineLime.ico" />
+    <EmbeddedResource Include="Properties\UiTranslations.json" LogicalName="MouseWithoutBorders.UiTranslations.json" />
 
     <Compile Update="Properties\Images.Designer.cs">
       <DesignTime>true</DesignTime>

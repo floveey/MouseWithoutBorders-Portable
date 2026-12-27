@@ -9,6 +9,7 @@ using System.Drawing;
 using System.Diagnostics;
 using System.Threading;
 using System.Windows.Forms;
+using MouseWithoutBorders.Class;
 using MouseWithoutBorders.Core;
 
 namespace MouseWithoutBorders;
@@ -18,16 +19,16 @@ internal partial class FrmAbout
     private void ApplyPortableAboutContent()
     {
         Opacity = 1D;
-        Text = "About Mouse Without Borders — Portable";
+        Text = UiLanguage.Text("About Mouse Without Borders — Portable");
         labelProductName.Text = $"Mouse Without Borders — Portable {Application.ProductVersion}";
-        labelCompanyName.Text = "Original creator: Truong Do (Đỗ Đức Trường)";
+        labelCompanyName.Text = UiLanguage.Text("Original creator: Truong Do (Đỗ Đức Trường)");
         groupBoxContributors.Text = " Portable edition and project credits ";
 
         StandaloneBranding.Apply(this);
         logoPictureBox.Image = StandaloneBranding.CreateProductIconBitmap(new Size(128, 128));
         logoPictureBox.SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom;
 
-        var check = new Button { Text = "Check for updates", Location = new Point(9, 532), Size = new Size(140, 27), Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
+        var check = new Button { Text = UiLanguage.Text("Check for updates"), Location = new Point(9, 532), Size = new Size(140, 27), Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
         var result = new LinkLabel { Location = new Point(155, 537), Size = new Size(242, 24), Anchor = AnchorStyles.Bottom | AnchorStyles.Left, AutoEllipsis = true };
         BindUpdateCheck(this, check, result);
         Controls.Add(check); Controls.Add(result);
@@ -57,17 +58,17 @@ internal partial class FrmAbout
         result.LinkClicked += (_, _) => Process.Start(new ProcessStartInfo(releaseUrl) { UseShellExecute = true });
         check.Click += async (_, _) =>
         {
-            check.Enabled = false; result.Text = "Checking GitHub…"; result.Links.Clear();
+            check.Enabled = false; result.Text = UiLanguage.Text("Checking GitHub…"); result.Links.Clear();
             try
             {
                 string tag = await ManualUpdates.Check(Application.ProductVersion, cancelCheck.Token);
                 if (owner.IsDisposed) return;
-                result.Text = tag == null ? "You're up to date" : tag.Replace("mwb-v", "") + " available on GitHub";
+                result.Text = tag == null ? UiLanguage.Text("You're up to date") : UiLanguage.Format("{0} available on GitHub", tag.Replace("mwb-v", ""));
                 releaseUrl = tag == null ? ManualUpdates.Releases : ManualUpdates.Releases + "/tag/" + Uri.EscapeDataString(tag);
                 if (tag != null) result.Links.Add(0, result.Text.Length);
             }
-            catch (OperationCanceledException) { if (!owner.IsDisposed) { result.Text = "Check timed out. Open GitHub"; result.Links.Add(0, result.Text.Length); } }
-            catch (Exception error) { Logger.Log("Update check: " + error.Message); if (!owner.IsDisposed) { result.Text = "Couldn't check for updates. Open GitHub"; result.Links.Add(0, result.Text.Length); } }
+            catch (OperationCanceledException) { if (!owner.IsDisposed) { result.Text = UiLanguage.Text("Check timed out. Open GitHub"); result.Links.Add(0, result.Text.Length); } }
+            catch (Exception error) { Logger.Log("Update check: " + error.Message); if (!owner.IsDisposed) { result.Text = UiLanguage.Text("Couldn't check for updates. Open GitHub"); result.Links.Add(0, result.Text.Length); } }
             finally { if (!owner.IsDisposed) check.Enabled = true; }
         };
     }
