@@ -12,12 +12,12 @@ namespace MouseWithoutBorders.Core;
 
 internal static class ManualUpdates
 {
-    internal const string Releases = "https://github.com/aeae1/MouseWithoutBorders-Portable/releases";
+    internal const string Releases = "https://github.com/floveey/MouseWithoutBorders-Portable/releases";
     internal static async Task<string> Check(string current, CancellationToken token)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024 };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("MouseWithoutBorders-Portable/" + current);
-        string json = await http.GetStringAsync("https://api.github.com/repos/aeae1/MouseWithoutBorders-Portable/releases?per_page=100", token);
+        string json = await http.GetStringAsync("https://api.github.com/repos/floveey/MouseWithoutBorders-Portable/releases?per_page=100", token);
         return SelectNewer(json, current);
     }
     internal static string SelectNewer(string json, string current)

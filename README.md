@@ -10,13 +10,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/aeae1/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe"><strong>Download MouseWithoutBorders.exe for Windows x64</strong></a><br>
-  Version 1.2.7 · One EXE · .NET 10 included<br>
+  <a href="https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe"><strong>Download MouseWithoutBorders.exe for Windows x64</strong></a><br>
+  Version 1.3.0 · One EXE · .NET 10 included<br>
   <a href="#getting-started">Setup</a> ·
   <a href="#everyday-use">Everyday use</a> ·
   <a href="#updating">Updating</a> ·
-  <a href="https://github.com/aeae1/MouseWithoutBorders-Portable/releases/latest">Release notes</a> ·
-  <a href="https://github.com/aeae1/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe.sha256">SHA-256</a>
+  <a href="https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest">Release notes</a> ·
+  <a href="https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe.sha256">SHA-256</a>
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@ Copy a link on your desktop, slide the pointer over to your laptop, and paste it
 
 ### Choose how to run it
 
-[Download the EXE](https://github.com/aeae1/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe) on each PC and connect them to the same trusted network. You don’t need to install PowerToys or .NET separately.
+[Download the EXE](https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe) on each PC and connect them to the same trusted network. You don’t need to install PowerToys or .NET separately.
 
 When you first open the EXE, you’ll see two choices.
 
@@ -124,7 +124,7 @@ Open **Settings → Network** to compare response times over the last minute. Ea
 
 ## Updating
 
-Check **Settings → About → Check for updates** or visit [GitHub Releases](https://github.com/aeae1/MouseWithoutBorders-Portable/releases/latest). Finish any transfers, then right-click the tray icon and choose **Exit**.
+Check **Settings → About → Check for updates** or visit [GitHub Releases](https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest). Finish any transfers, then right-click the tray icon and choose **Exit**.
 
 - For a **portable copy**, replace only `MouseWithoutBorders.exe` in its existing folder.
 - For an **installed copy**, run the new EXE from a different folder, choose **Install for me**, and select the existing installation folder.
@@ -137,8 +137,8 @@ Leave each PC’s `MouseWithoutBorders.prefs.json` and recovery files in place. 
 
 This independent fork of Microsoft PowerToys Mouse Without Borders runs on the normal Windows desktop without a Windows service by default. An optional system service mode (Settings → Installation, administrator approval required) can keep sharing working on the Windows sign-in, lock and UAC screens; see [docs/SERVICE_MODE.md](docs/SERVICE_MODE.md). The interface defaults to Simplified Chinese and can be switched to English at the top of Settings. Settings → About can export a diagnostics zip for feedback; it never includes the security key or clipboard contents. The EXE is unsigned, so Windows may show a SmartScreen prompt.
 
-Truong Do created Mouse Without Borders. Microsoft and the PowerToys contributors developed the upstream version. This fork is maintained by `aeae1` with assistance from ChatGPT. Microsoft does not endorse or maintain this fork.
+Truong Do created Mouse Without Borders. Microsoft and the PowerToys contributors developed the upstream version. This edition is maintained by `floveey`, building on the portable fork by `aeae1`. Microsoft does not endorse or maintain this fork.
 
-[Project history](docs/README.md) · [Development](docs/DEVELOPMENT.md) · [Windows builds](https://github.com/aeae1/MouseWithoutBorders-Portable/actions/workflows/build.yml) · [Upstream changes](docs/UPSTREAM_SYNC.md) · [AI assistance](docs/AI_ASSISTANCE.md)
+[Project history](docs/README.md) · [Development](docs/DEVELOPMENT.md) · [Windows builds](https://github.com/floveey/MouseWithoutBorders-Portable/actions/workflows/build.yml) · [Upstream changes](docs/UPSTREAM_SYNC.md) · [AI assistance](docs/AI_ASSISTANCE.md)
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)

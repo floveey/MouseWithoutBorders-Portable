@@ -4,11 +4,11 @@ The `main` branch contains a portable Windows build of Mouse Without Borders der
 
 ## Current stable release
 
-**[Portable 1.2.7](RELEASE_1.2.7.md)** gives you more room to edit IP mappings. The tab fits the Settings window, and only long lists need a scrollbar. The Windows x64 EXE includes .NET 10 and the clipboard helper.
+**[Portable 1.3.0](RELEASE_1.3.0.md)** adds an optional Windows service mode for the sign-in, lock and UAC screens, Simplified Chinese / English UI switching (Chinese by default), and a redacted diagnostics export. The Windows x64 EXE includes .NET 10 and the clipboard helper.
 
 - [Setup, screenshots and downloads](../README.md)
-- [Adding an IP mapping](RELEASE_1.2.7.md#adding-a-mapping) · [Upgrading](RELEASE_1.2.7.md#upgrading)
-- [Network readings](RELEASE_1.2.6.md#reading-the-network-tab)
+- [Service mode](SERVICE_MODE.md) · [Upgrading](RELEASE_1.3.0.md#升级方法)
+- [Network readings](RELEASE_1.2.6.md#reading-the-network-tab) · [Previous stable release](RELEASE_1.2.7.md)
 - [File transfers and recovery](FILE_TRANSFERS.md) · [Undo a clear](FILE_TRANSFERS.md#undo-a-clear)
 - [Previous stable release](RELEASE_1.2.6.md) · [Old clipboard copies](RELEASE_1.2.5.md#old-clipboard-copies)
 - [Development guide](DEVELOPMENT.md), [upstream tracking](UPSTREAM_SYNC.md) and [roadmap](ROADMAP.md)
