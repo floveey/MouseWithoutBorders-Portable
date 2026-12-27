@@ -24,7 +24,7 @@ internal partial class FrmMatrix
     private CheckBox checkBoxMouseEdgeSwitching;
     private ComboBox languageSelector;
     private bool refreshingLanguage;
-    private bool otherOptionsFitChecked;
+    private bool ensuringOtherOptionsFit;
     private bool portableMachineTilesConfigured;
     private bool layingOutMatrix;
 
@@ -77,7 +77,6 @@ internal partial class FrmMatrix
         if (!IsDisposed)
         {
             RefreshLanguage();
-            otherOptionsFitChecked = false;
             EnsureOtherOptionsFits(finalCheck: tabControlSetting.SelectedTab == tabPageOther);
         }
     }
@@ -139,14 +138,23 @@ internal partial class FrmMatrix
     }
 
     // At large text scaling the Other Options sections wrap taller than the
-    // tab page. Grow the window by the deficit (before InitAll records the
-    // original height) so the page fits without a scrollbar at its
-    // original size, matching how the machine tiles already grow the
-    // window for larger text. At normal scaling the content fits and
-    // this is a no-op.
+    // tab page. Grow the window until the page fits without a scrollbar at
+    // its original size, matching how the machine tiles already grow the
+    // window for larger text. At normal scaling the content fits and this
+    // is a no-op.
+    //
+    // This must not be a one-shot latch: the window size can be reset after
+    // a successful grow (the two-row toggle restores formOrgHeight, tests
+    // restore ClientSize between widths), and a latched check then leaves
+    // the page scrolling again. The form is FixedDialog, so re-checking on
+    // every selection of the page cannot fight a manual resize. Height
+    // growth alone can also be clamped by the working area at 200%
+    // scaling; widening then unwraps the two option columns and brings
+    // the content height down instead.
     private void EnsureOtherOptionsFits(bool finalCheck = false)
     {
-        if (otherOptionsFitChecked || IsDisposed)
+        _ = finalCheck;
+        if (ensuringOtherOptionsFit || IsDisposed)
         {
             return;
         }
@@ -157,32 +165,59 @@ internal partial class FrmMatrix
             return;
         }
 
-        // Force the hidden page to lay out at its real width before
-        // measuring; a deferred layout reports stale, smaller heights.
-        tabPageOther.PerformLayout();
-        content.PerformLayout();
-        int width = Math.Max(1, tabPageOther.ClientSize.Width - tabPageOther.Padding.Horizontal);
-        int needed = Math.Max(
-            Math.Max(content.Height, content.Bottom + tabPageOther.Padding.Bottom),
-            content.GetPreferredSize(new Size(width, 0)).Height + tabPageOther.Padding.Vertical);
-        int deficit = needed - tabPageOther.ClientSize.Height;
-        if (deficit > 0)
+        ensuringOtherOptionsFit = true;
+        try
         {
-            Height += deficit;
-            // Keep the recorded original height in step so the two-row
-            // toggle does not shrink the window back below the fit.
-            if (formOrgHeight > 0)
+            var work = (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen)?.WorkingArea
+                ?? new Rectangle(0, 0, int.MaxValue, int.MaxValue);
+            for (int attempt = 0; attempt < 6; attempt++)
             {
-                formOrgHeight += deficit;
-            }
+                // Force the page to lay out at its real width before
+                // measuring; a deferred layout reports stale, smaller
+                // heights, especially while the page is still hidden.
+                tabPageOther.PerformLayout();
+                content.PerformLayout();
+                int width = Math.Max(1, tabPageOther.ClientSize.Width - tabPageOther.Padding.Horizontal);
+                int needed = Math.Max(
+                    Math.Max(content.Height, content.Bottom + tabPageOther.Padding.Bottom),
+                    content.GetPreferredSize(new Size(width, 0)).Height + tabPageOther.Padding.Vertical);
+                int deficit = needed - tabPageOther.ClientSize.Height;
+                if (deficit <= 0)
+                {
+                    return;
+                }
 
-            otherOptionsFitChecked = true;
+                int beforeHeight = Height;
+                Height = Math.Min(work.Height, Height + deficit);
+                if (formOrgHeight > 0)
+                {
+                    // Keep the recorded original height in step so the
+                    // two-row toggle does not shrink the window back
+                    // below the fit.
+                    formOrgHeight += Height - beforeHeight;
+                }
+
+                PerformLayout();
+                tabPageOther.PerformLayout();
+                content.PerformLayout();
+                width = Math.Max(1, tabPageOther.ClientSize.Width - tabPageOther.Padding.Horizontal);
+                needed = Math.Max(
+                    Math.Max(content.Height, content.Bottom + tabPageOther.Padding.Bottom),
+                    content.GetPreferredSize(new Size(width, 0)).Height + tabPageOther.Padding.Vertical);
+                deficit = needed - tabPageOther.ClientSize.Height;
+                if (deficit <= 0 || Width >= work.Width)
+                {
+                    return;
+                }
+
+                // Height was clamped (or not enough on its own): widen so
+                // the option columns unwrap and the content gets shorter.
+                Width = Math.Min(work.Width, Width + Math.Max(80, deficit));
+            }
         }
-        else if (finalCheck)
+        finally
         {
-            // The page was visible and laid out and it fits; do not grow
-            // the window later if the user resizes it by hand.
-            otherOptionsFitChecked = true;
+            ensuringOtherOptionsFit = false;
         }
     }
 
@@ -224,6 +259,8 @@ internal partial class FrmMatrix
             ResumeLayout(true);
             refreshingLanguage = false;
         }
+
+        EnsureOtherOptionsFits();
     }
 
     private void RebuildLanguageComboItems()

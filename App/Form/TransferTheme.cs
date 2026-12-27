@@ -113,18 +113,29 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         int contentHeight = title.PreferredHeight + 14 + message.PreferredHeight + 18
             + buttons.PreferredSize.Height;
         ClientSize = new Size(contentWidth + 48, contentHeight + 34);
+        PerformLayout();
         Shown += (_, _) => cancel.Focus();
     }
 
     protected override void OnLayout(LayoutEventArgs e)
     {
         base.OnLayout(e);
+        // Layout also runs while the constructor is still setting the
+        // form's own properties, before these fields are assigned.
+        if (title == null || message == null || buttons == null)
+        {
+            return;
+        }
+
         int y = 17;
-        title.Location = new Point(Math.Max(0, (ClientSize.Width - title.Width) / 2), y);
+        int titleWidth = Math.Max(title.Width, title.PreferredWidth);
+        title.Location = new Point(Math.Max(0, (ClientSize.Width - titleWidth) / 2), y);
         y += title.Height + 14;
-        message.Location = new Point(Math.Max(0, (ClientSize.Width - message.Width) / 2), y);
+        int messageWidth = Math.Max(message.Width, message.PreferredWidth);
+        message.Location = new Point(Math.Max(0, (ClientSize.Width - messageWidth) / 2), y);
         y += message.Height + 18;
-        buttons.Location = new Point(Math.Max(0, (ClientSize.Width - buttons.Width) / 2), y);
+        int buttonsWidth = Math.Max(buttons.Width, buttons.PreferredSize.Width);
+        buttons.Location = new Point(Math.Max(0, (ClientSize.Width - buttonsWidth) / 2), y);
     }
 }
 

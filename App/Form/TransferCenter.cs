@@ -364,9 +364,10 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
         {
             Logger.Log(error);
             if (DurableTransfers.RecoveryError.Length != 0) return;
-            var owner = InstanceForDialog;
-            owner?.PrepareForModal();
-            MessageBox.Show(owner, error.Message, UiLanguage.Text("Transfer unavailable"));
+            // Route through TransferDialogs so the alert gets a usable
+            // top-level owner (or the native topmost fallback) instead of
+            // WinForms inferring one from a hidden/disabled window.
+            TransferDialogs.Alert(error.Message, UiLanguage.Text("Transfer unavailable"));
         }
     }
     private void Foreground()
