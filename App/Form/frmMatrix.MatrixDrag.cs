@@ -223,6 +223,7 @@ internal partial class FrmMatrix
                 Update();
             }
             // A target must be entered decisively, avoiding flip-flop at its boundary.
+            bool swapped = false;
             for (int i = 0; i < slots.Length; i++)
             {
                 var target = slots[i]; target.Inflate(-Math.Max(4, target.Width / 8), -Math.Max(4, target.Height / 8));
@@ -231,10 +232,20 @@ internal partial class FrmMatrix
                     int from = Array.IndexOf(order, held);
                     (order[from], order[i]) = (order[i], order[from]);
                     focusedSlot = i;
+                    swapped = true;
                     break;
                 }
             }
             Invalidate(); // Let Windows combine pending paints; never force a repaint per mouse event.
+            if (swapped)
+            {
+                // A swap is a discrete state change, not pointer motion: paint it
+                // now so the dashed target outline and tile order on screen never
+                // lag the model behind a pending WM_PAINT. Without this, the
+                // surface can keep showing the pre-swap outline until the next
+                // message pump happens to synthesize the paint.
+                Update();
+            }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
