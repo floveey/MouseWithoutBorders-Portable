@@ -201,7 +201,11 @@ public sealed class Rc8SettingsTests
                     + string.Join("; ", Descendants(other).Where(c => c.Visible).Select(c => $"{c.GetType().Name}/{c.Name}: {c.Bounds}")));
                 Assert.IsFalse(Descendants(other).Any(c => c.Visible && c.Text.Contains("Default:")), "Defaults belong in tooltips, not visible option rows.");
                 var divider = controls.OfType<Panel>().Single(c => c.Name == "keyboardShortcutDivider");
-                var shortcuts = controls.Single(c => c.Name == "checkBoxEnableKeyboardShortcuts").Parent!;
+                // The master switch shares a flow row with the switch-PC
+                // radios, so its parent is that row; the shortcuts stack
+                // (the divider's sibling, same coordinate space) is the
+                // row's parent.
+                var shortcuts = controls.Single(c => c.Name == "checkBoxEnableKeyboardShortcuts").Parent!.Parent!;
                 Assert.IsTrue(divider.Visible && divider.Height >= 2);
                 Assert.IsTrue(divider.Bottom <= shortcuts.Top, "The divider must separate options from shortcuts.");
                 var twoRows = controls.Single(c => c.Name == "checkBoxTwoRow");
@@ -459,9 +463,27 @@ public sealed class Rc8SettingsTests
                         $"Button overlaps language selector at {scalePercent}%: {transfers.Bounds} vs {selectorBounds}");
                     Assert.IsTrue(Math.Abs(transfers.Height - selector.Height) <= 2,
                         $"Button height should follow the language selector at {scalePercent}%: {transfers.Height} vs {selector.Height}");
+                    // GetTabRect is tab-control-relative while transfers.Bounds
+                    // is form-relative: convert before comparing. The button
+                    // lives in the language bar above the tab strip, so the
+                    // rows are vertically disjoint at every scale and the
+                    // last tab may extend past the button's left edge
+                    // horizontally without ever touching it (100%: tab
+                    // {415,0,44,23} in tab space vs button {448,4,111,23} in
+                    // form space; 200%: {743,0,86,40} vs {808,2,188,40}).
+                    // Assert the real geometry instead of a horizontal-only
+                    // clearance in mixed coordinate systems.
                     for (int i = 0; i < tabs.TabCount; i++)
-                        Assert.IsTrue(tabs.GetTabRect(i).Right + 2 <= transfers.Left,
-                            $"Tab {i} touches File Transfers at {scalePercent}%: {tabs.GetTabRect(i)} vs {transfers.Bounds}");
+                    {
+                        var tabRect = tabs.GetTabRect(i);
+                        var tabBounds = new Rectangle(
+                            tabs.Left + tabRect.X, tabs.Top + tabRect.Y,
+                            tabRect.Width, tabRect.Height);
+                        Assert.IsTrue(transfers.Bottom <= tabBounds.Top,
+                            $"File Transfers is not above tab {i} at {scalePercent}%: {transfers.Bounds} vs tab {tabBounds} (tab-control space {tabRect}, tabs at {tabs.Bounds})");
+                        Assert.IsFalse(transfers.Bounds.IntersectsWith(tabBounds),
+                            $"Tab {i} overlaps File Transfers at {scalePercent}%: tab {tabBounds} vs {transfers.Bounds}");
+                    }
                     // Apply/Close footer is visible and usable on every tab,
                     // right-aligned inside the client area, below the tabs.
                     foreach (var footerButton in new[] { apply, close })

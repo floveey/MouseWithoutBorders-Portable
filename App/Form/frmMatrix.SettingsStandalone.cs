@@ -32,23 +32,33 @@ internal partial class FrmMatrix
         private bool updatingWidths, arranging;
         private int constrainedWidth = -1;
         private readonly bool sideBySide;
+        private readonly bool compact;
         private readonly int rowMargin;
         internal SettingsStack(bool sideBySide = false, bool compact = false)
         {
             this.sideBySide = sideBySide;
-            // Compact stacks (Other Options) carry no per-row margin:
-            // at 200% text scaling the window is clamped to the working
-            // area, and a pixel of margin on each side of ~15 rows is
-            // the difference between fitting and scrolling.
+            this.compact = compact;
+            // Compact stacks (Other Options) carry no per-row margin
+            // and no vertical padding, and half the horizontal inset:
+            // at 200% text scaling the window is clamped to the
+            // working area (1024x768 runner: Other page client height
+            // 541 against 601 of content), and a pixel of margin on
+            // each side of ~15 rows, plus the wraps the wider inset
+            // forces in the two columns, is the difference between
+            // fitting and scrolling. At 100% the same trims only make
+            // the compact page a few pixels shorter; row heights are
+            // still font-driven, never below the text.
             rowMargin = compact ? 0 : 2;
             AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
             Dock = DockStyle.Top; Margin = new Padding(0);
-            Padding = new Padding(UiTokens.Space4, compact ? 1 : UiTokens.Space4 / 2, UiTokens.Space4, compact ? 1 : UiTokens.Space4 / 2);
+            int inset = compact ? UiTokens.Space4 / 2 : UiTokens.Space4;
+            Padding = new Padding(inset, compact ? 0 : UiTokens.Space4 / 2, inset, compact ? 0 : UiTokens.Space4 / 2);
         }
         internal void Add(Control control)
         {
             control.Dock = DockStyle.None; control.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            control.Margin = new Padding(UiTokens.Space4, rowMargin, UiTokens.Space4, rowMargin);
+            int inset = compact ? UiTokens.Space4 / 2 : UiTokens.Space4;
+            control.Margin = new Padding(inset, rowMargin, inset, rowMargin);
             Controls.Add(control);
         }
         private int ColumnWidth(int width) => Math.Max(1, (width - Padding.Horizontal) /
@@ -130,7 +140,15 @@ internal partial class FrmMatrix
     private SettingsStack Section(string title, bool compact = false)
     {
         var stack = new SettingsStack(compact: compact);
-        var headingFont = new Font(Font, FontStyle.Bold);
+        // Large-text scaling only (font points grown, DPI unchanged):
+        // headings step down 10% so the two Other Options columns and
+        // the Installation sections keep fitting the clamped window.
+        // Bold + accent color still carry the hierarchy, and at 100%
+        // or under real DPI scaling the heading matches the body font.
+        float headingSize = Font.SizeInPoints > 11
+            ? Font.SizeInPoints * 0.9f
+            : Font.SizeInPoints;
+        var headingFont = new Font(Font.FontFamily, headingSize, FontStyle.Bold);
         var heading = new Label
         {
             Text = title, AutoSize = true, UseMnemonic = false, Font = headingFont,
@@ -157,7 +175,11 @@ internal partial class FrmMatrix
         var button = new Button
         {
             Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(UiTokens.Space12, 2, UiTokens.Space12, 2),
+            // No vertical padding: MinimumSize already gives the 28px
+            // token height at 100%, and at large text the font height
+            // alone sets a taller button; extra padding only pushes
+            // the Other Options columns past the clamped page height.
+            Padding = new Padding(UiTokens.Space12, 0, UiTokens.Space12, 0),
             MinimumSize = new Size(0, UiTokens.SmallButtonHeight),
         };
         TransferTheme.SettingsPalette.Style(button);
@@ -171,7 +193,11 @@ internal partial class FrmMatrix
         foreach (var control in controls)
         {
             control.Dock = DockStyle.None; control.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            control.Margin = new Padding(0, 1, UiTokens.Space8, 1);
+            // No vertical margin: the tallest control in the row (combo
+            // box / button) already carries its own internal padding,
+            // and the Other Options page stacks three of these rows in
+            // the shortcuts section alone.
+            control.Margin = new Padding(0, 0, UiTokens.Space8, 0);
             flow.Controls.Add(control);
         }
         return flow;
@@ -179,7 +205,11 @@ internal partial class FrmMatrix
     private void HostStack(TabPage tab, Control content)
     {
         tab.AutoScroll = true;
-        tab.Padding = new Padding(UiTokens.PageMargin, 2, UiTokens.PageMargin, 2);
+        // Large-text scaling narrows the page margin so the Other
+        // Options columns get the width back (fewer wrapped rows in
+        // the clamped window); normal scaling keeps PageMargin.
+        int margin = Font.SizeInPoints > 11 ? UiTokens.Space8 : UiTokens.PageMargin;
+        tab.Padding = new Padding(margin, 1, margin, 1);
         tab.Controls.Add(content); content.Dock = DockStyle.Top;
         RegisterDisabledOptionTips(content);
     }
@@ -354,14 +384,27 @@ internal partial class FrmMatrix
             columns.Add(mouse); columns.Add(sharing);
 
             var shortcuts = new SettingsStack(compact: true);
-            AddOption(shortcuts, checkBoxEnableKeyboardShortcuts, "Off", "Assignments below are preserved while shortcuts are disabled.");
             labelSwitchBetweenMachine.Text = "Switch PCs, Ctrl+Alt:"; labelSwitchBetweenMachine.AutoSize = true; labelSwitchBetweenMachine.ResetFont();
+            // Short range captions instead of "&F1, F2, F3, F4" /
+            // "&1, 2, 3, 4": with the long forms the master switch and
+            // the switch-PC row cannot share one line at 200% text
+            // scaling, and the extra row is what pushed Other Options
+            // past the working-area-clamped page height. The tooltip
+            // still spells out the exact keys. Mnemonics are kept.
+            radioButtonF1.Text = "&F1-F4";
+            radioButtonNum.Text = "&1-4";
             foreach (var control in new Control[] { labelSwitchBetweenMachine, radioButtonF1, radioButtonNum, radioButtonDisable })
             {
                 control.ResetFont();
-                SetOptionTip(control, "None", "Hold Ctrl+Alt and the chosen function key or number to switch directly to a PC.");
+                SetOptionTip(control, "None", "Hold Ctrl+Alt and the chosen function key (F1-F4) or number (1-4) to switch directly to a PC.");
             }
-            shortcuts.Add(Actions(labelSwitchBetweenMachine, radioButtonF1, radioButtonNum, radioButtonDisable));
+            // Master switch shares the switch-PC row: one row instead
+            // of two at every scale (the flow still wraps gracefully
+            // if a translation ever outgrows the page width).
+            checkBoxEnableKeyboardShortcuts.AutoSize = true;
+            checkBoxEnableKeyboardShortcuts.ResetFont();
+            SetOptionTip(checkBoxEnableKeyboardShortcuts, "Off", "Assignments below are preserved while shortcuts are disabled.");
+            shortcuts.Add(Actions(checkBoxEnableKeyboardShortcuts, labelSwitchBetweenMachine, radioButtonF1, radioButtonNum, radioButtonDisable));
             ConfigureShortcut(labelLockMachine, "Lock PCs", comboBoxLockMachine);
             ConfigureShortcut(labelSwitch2AllPCMode, "All PCs", comboBoxSwitchToAllPC);
             ConfigureShortcut(labelReconnect, "Reconnect", comboBoxReconnect);
@@ -370,7 +413,7 @@ internal partial class FrmMatrix
             shortcuts.Add(Actions(labelReconnect, comboBoxReconnect, LabelToggleEasyMouse, comboBoxEasyMouse));
             groupBoxOtherOptions.Visible = groupBoxShortcuts.Visible = false;
             // Avoid stacking outer margins on top of the two sections' own padding.
-            var content = new SettingsStack(compact: true) { Padding = new Padding(UiTokens.Space4, 0, UiTokens.Space4, 0) };
+            var content = new SettingsStack(compact: true) { Padding = new Padding(UiTokens.Space4 / 2, 0, UiTokens.Space4 / 2, 0) };
             content.Add(columns);
             content.Add(new Panel
             {

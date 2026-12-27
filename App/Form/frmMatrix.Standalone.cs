@@ -451,6 +451,15 @@ internal partial class FrmMatrix
         groupBoxMachineMatrix.Controls.Add(matrixGuide);
     }
 
+    // Large-text scaling (font grown without a matching DPI/window
+    // growth, e.g. Windows text-size accessibility or the layout
+    // tests' 200% font on a 1024x768 desktop): the window is clamped
+    // to the working area, so chrome padding is trimmed to give the
+    // tab pages the height instead. Real DPI scaling grows the font
+    // and LogicalToDeviceUnits together, so it never trips this.
+    private bool LargeTextChrome =>
+        Font.Height > LogicalToDeviceUnits(20);
+
     private void InitializeLanguageSelector()
     {
         var palette = TransferTheme.SettingsPalette;
@@ -459,12 +468,12 @@ internal partial class FrmMatrix
         {
             Name = "languagePanel",
             Dock = DockStyle.Top,
-            Height = selectorHeight + LogicalToDeviceUnits(UiTokens.Space4),
+            Height = selectorHeight + (LargeTextChrome ? 2 : LogicalToDeviceUnits(UiTokens.Space4)),
             Padding = new Padding(
                 LogicalToDeviceUnits(UiTokens.PageMargin),
-                LogicalToDeviceUnits(2),
+                LargeTextChrome ? 0 : LogicalToDeviceUnits(2),
                 LogicalToDeviceUnits(UiTokens.PageMargin),
-                LogicalToDeviceUnits(2)),
+                LargeTextChrome ? 0 : LogicalToDeviceUnits(2)),
             WrapContents = false,
             BackColor = palette.Surface,
         };
@@ -729,8 +738,14 @@ internal partial class FrmMatrix
 
     // Button height token, grown with the font so large text scaling
     // keeps the 28-32px-at-100% proportions instead of clipping.
+    // Font.Height already includes line leading, so +4 (2px above and
+    // below the text) is enough once the font outgrows the token;
+    // the old +8 only inflated the language bar, footer and key row
+    // in exactly the large-text case where the clamped window can
+    // least afford it. At 100% and under real DPI scaling the token
+    // term dominates, so those heights are unchanged.
     private int TokenButtonHeight(int token) =>
-        Math.Max(LogicalToDeviceUnits(token), Font.Height + LogicalToDeviceUnits(8));
+        Math.Max(LogicalToDeviceUnits(token), Font.Height + LogicalToDeviceUnits(4));
 
     private void ApplyTokenColors()
     {
@@ -1049,7 +1064,11 @@ internal partial class FrmMatrix
         {
             Name = "settingsFooter",
             Dock = DockStyle.Bottom,
-            Height = TokenButtonHeight(UiTokens.ButtonHeight) + LogicalToDeviceUnits(UiTokens.Space8),
+            // Large text: 2px above/below the buttons instead of 4px,
+            // returning the height to the tab pages (see
+            // LargeTextChrome). Buttons stay centered either way.
+            Height = TokenButtonHeight(UiTokens.ButtonHeight)
+                + (LargeTextChrome ? LogicalToDeviceUnits(UiTokens.Space4) : LogicalToDeviceUnits(UiTokens.Space8)),
             BackColor = palette.Surface,
         };
         settingsFooter.Paint += (_, e) =>
@@ -1213,7 +1232,11 @@ internal partial class FrmMatrix
             finally { arranging = false; }
         }
         arrangeFileTransfersButton = Arrange;
-        tabs.Padding = new Point(4, 3);
+        // Large text trims the tab strip's vertical padding (captions
+        // are owner-drawn vertically centered, so 1px still clears
+        // the text and the selected-tab underline); 100% and real
+        // DPI scaling keep the roomier strip.
+        tabs.Padding = new Point(4, LargeTextChrome ? 1 : 3);
         Controls.Add(transfers);
         transfers.BringToFront();
         SizeChanged += (_, _) => Arrange();

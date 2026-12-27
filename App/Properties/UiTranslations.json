@@ -785,5 +785,7 @@
   "Mouse Without Borders": "Mouse Without Borders",
   "Dump file created: {0} and placed in the Clipboard.": "日志文件已创建：{0}，路径已放入剪贴板。",
   "The dump file could not be created. Details were written to the log.\r\n\r\n{0}": "无法创建日志文件。详情已写入日志。\r\n\r\n{0}",
-  "Service mode is on, but the service is not running. It starts with Windows and when this app starts; if it still does not run, check Settings > Installation.": "服务模式已开启，但服务当前未运行。服务会随 Windows 启动，也会在此程序启动时启动；若仍未运行，请检查“设置 > 安装”。"
+  "Service mode is on, but the service is not running. It starts with Windows and when this app starts; if it still does not run, check Settings > Installation.": "服务模式已开启，但服务当前未运行。服务会随 Windows 启动，也会在此程序启动时启动；若仍未运行，请检查“设置 > 安装”。",
+  "&F1-F4": "&F1-F4",
+  "&1-4": "&1-4"
 }

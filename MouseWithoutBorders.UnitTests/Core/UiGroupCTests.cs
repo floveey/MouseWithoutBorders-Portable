@@ -243,9 +243,12 @@ public sealed class UiGroupCTests
         }
 
         // Service status: enabled-but-not-running says so in Chinese
-        // instead of only describing when it would start.
+        // instead of only describing when it would start. This is the
+        // exact string RefreshServiceSection shows; the previous
+        // wording ("Service mode is on. The service starts...") is no
+        // longer produced anywhere and has no translation entry.
         StringAssert.Contains(
-            UiLanguage.Text("Service mode is on. The service starts with Windows and when this app starts."),
+            UiLanguage.Text("Service mode is on, but the service is not running. It starts with Windows and when this app starts; if it still does not run, check Settings > Installation."),
             "\u672A\u8FD0\u884C");
     }
 }
