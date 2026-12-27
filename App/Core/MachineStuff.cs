@@ -6,6 +6,7 @@ using System;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
@@ -1129,6 +1130,25 @@ internal static class MachineStuff
     internal static bool IsProbeOnlyInstanceCheck(bool sendMessage, bool hasDesktopArgument) =>
         !sendMessage && !hasDesktopArgument;
 
+    // Pure second-instance decision for a held mutex (tests). The named
+    // object's owner is its creator, not its current holder: a squatter
+    // can open the predictable Global name while a legitimate copy holds
+    // it (or after that copy created it), wait for the legitimate copy
+    // to exit, then acquire the hold itself. The owner SID still reads
+    // SYSTEM/administrator/this user, so trusting it would let an
+    // ordinary process suppress the SYSTEM winlogon instance and leave
+    // the lock screen uncovered. Owner trust is therefore deliberately
+    // not evidence; exactly like the event path in
+    // AssertOneInstancePerDesktopSession, only a verified peer process
+    // on this desktop makes this copy the second instance. With no
+    // peer, fail open and run (without the guard) rather than exit.
+    internal static bool IsSecondInstanceWhenMutexHeld(
+        bool peerRunning, bool ownerTrusted)
+    {
+        _ = ownerTrusted; // Creator, not holder: never evidence (above).
+        return peerRunning;
+    }
+
     internal static bool HasDesktopArgument(string[] args) =>
         args != null && args.Length > 1 && !string.IsNullOrWhiteSpace(args[1])
         && !args[1].Trim().StartsWith("--", StringComparison.Ordinal);
@@ -1143,6 +1163,7 @@ internal static class MachineStuff
             if (argument == null) continue;
             string value = argument.Trim();
             if (value.Equals("--mwb-clipboard-helper", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--mwb-launch-installed", StringComparison.OrdinalIgnoreCase)
                 || value.Equals("--service", StringComparison.OrdinalIgnoreCase)
                 || value.Equals("--install-service", StringComparison.OrdinalIgnoreCase)
                 || value.Equals("--uninstall-service", StringComparison.OrdinalIgnoreCase)
@@ -1155,6 +1176,75 @@ internal static class MachineStuff
         }
 
         return false;
+    }
+
+    // Verified-peer decision (pure for tests). A command line alone is
+    // forgeable by any interactive user: running
+    // "exe winlogon --prefs <ours>" on the default desktop used to count
+    // as a peer on winlogon and could suppress the genuine SYSTEM
+    // winlogon instance, leaving the sign-in/lock screen uncovered.
+    // A peer therefore also needs a token that could legitimately serve
+    // the desktop it claims: a non-default desktop (winlogon,
+    // Screen-saver, any service-launched desktop) is served only by a
+    // LocalSystem instance, while the default desktop may be served by
+    // the SYSTEM instance or by this user's own interactive copy --
+    // never by another user's copy. An unreadable token
+    // (<paramref name="peerTokenSid"/> null/empty) verifies nothing.
+    // The peer must also be running on this instance's preferences: its
+    // effective --prefs value (first occurrence wins, exactly as the
+    // entry point reads it; no usable --prefs means the default prefs
+    // file beside the executable) must equal
+    // <paramref name="ownPrefsPath"/>, so another portable copy with its
+    // own preferences is not a peer of this one.
+    internal static bool IsVerifiedPeerInstance(
+        string[] arguments, string desktop, string executablePath,
+        string ownPrefsPath, string defaultPrefsPath,
+        string peerTokenSid, string currentUserSid)
+    {
+        if (arguments == null || arguments.Length == 0
+            || string.IsNullOrWhiteSpace(executablePath)
+            || string.IsNullOrWhiteSpace(ownPrefsPath)
+            || !ServiceMode.PathsEqual(arguments[0], executablePath)
+            || IsAuxiliaryInvocation(arguments))
+        {
+            return false;
+        }
+
+        string ownDesktop = string.IsNullOrWhiteSpace(desktop)
+            ? "default"
+            : desktop.Trim();
+        string peerDesktop = arguments.Length > 1
+            && !string.IsNullOrWhiteSpace(arguments[1])
+            && !arguments[1].Trim().StartsWith("--", StringComparison.Ordinal)
+            ? arguments[1].Trim()
+            : "default";
+        if (!peerDesktop.Equals(ownDesktop, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string peerPrefsPath = ServiceMode.TryGetArgumentValue(
+                arguments, ServiceMode.PrefsArgument, out string namedPrefs)
+            ? namedPrefs
+            : defaultPrefsPath;
+        if (string.IsNullOrWhiteSpace(peerPrefsPath)
+            || !ServiceMode.PathsEqual(peerPrefsPath, ownPrefsPath))
+        {
+            return false;
+        }
+
+        string peerSid = peerTokenSid?.Trim();
+        if (string.Equals(peerSid, ServiceMode.SystemSid, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Only the default desktop may be served by a non-SYSTEM copy,
+        // and only by this user's own interactive copy.
+        return ownDesktop.Equals("default", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(currentUserSid)
+            && string.Equals(
+                peerSid, currentUserSid.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool CheckSecondInstance(bool sendMessage = false)
@@ -1251,21 +1341,26 @@ internal static class MachineStuff
                 return false;
             }
 
-            // Held by somebody. That is a genuine second instance only when
-            // a peer copy is actually running on this desktop, or the owner
-            // is trusted (SYSTEM/administrator/this user). A squatter
-            // holding the name must not make this instance exit.
+            // Held by somebody. That is a genuine second instance only
+            // when a peer copy is actually running on this desktop. The
+            // owner SID is the object's creator, not its current holder
+            // (see IsSecondInstanceWhenMutexHeld), so even a trusted
+            // owner proves nothing: a squatter that acquired the hold
+            // after a legitimate SYSTEM/user copy created the name must
+            // not make this instance -- in particular the SYSTEM
+            // winlogon instance -- exit and leave the desktop uncovered.
             bool peerRunning = HasPeerInstanceOnDesktop(desktop);
             bool ownerTrusted = Common.IsTrustedNamedObjectOwner(
                 Common.GetWaitHandleOwner(mutex));
             mutex.Dispose();
-            if (peerRunning || ownerTrusted)
+            if (IsSecondInstanceWhenMutexHeld(peerRunning, ownerTrusted))
             {
                 return true;
             }
 
-            Logger.Log($"Single-instance mutex {mutexName} is held by an untrusted owner "
-                + "with no peer instance running; treating it as squatted and continuing.");
+            Logger.Log($"Single-instance mutex {mutexName} is held "
+                + $"(trusted owner: {ownerTrusted}) but no peer instance is running; "
+                + "treating it as squatted and continuing without the one-instance guard.");
             return false;
         }
         catch (Exception e)
@@ -1394,6 +1489,13 @@ internal static class MachineStuff
         try
         {
             int sessionId = Process.GetCurrentProcess().SessionId;
+            string executablePath = Application.ExecutablePath;
+            string ownPrefsPath = PortableApplication.CurrentSettingsPath;
+            string defaultPrefsPath = Path.Combine(
+                Path.GetDirectoryName(executablePath) ?? AppContext.BaseDirectory,
+                PortableApplication.SettingsFileName);
+            string currentUserSid =
+                ServiceHost.TryGetProcessUserSid(Environment.ProcessId);
             foreach (var process in Process.GetProcessesByName(Common.BinaryName))
             {
                 using (process)
@@ -1406,22 +1508,45 @@ internal static class MachineStuff
                             continue;
                         }
 
+                        // An unreadable command line verifies nothing and
+                        // is skipped (fail open): in particular an
+                        // interactive copy cannot read the SYSTEM
+                        // instance's command line, so it may run beside
+                        // it until the single-instance guard/handover
+                        // resolves the duplicate. Treating "unreadable"
+                        // as a peer instead would let any same-named
+                        // process suppress this instance.
                         string commandLine = ServiceHost.TryGetProcessCommandLine(process.Id);
                         if (commandLine == null
-                            || !ServiceMode.TryParseCommandLineArguments(commandLine, out var arguments)
-                            || !ServiceMode.PathsEqual(arguments[0], Application.ExecutablePath)
-                            || IsAuxiliaryInvocation(arguments.ToArray()))
+                            || !ServiceMode.TryParseCommandLineArguments(commandLine, out var arguments))
                         {
                             continue;
                         }
 
-                        string peerDesktop = arguments.Count > 1
-                            && !arguments[1].StartsWith("--", StringComparison.Ordinal)
-                            ? arguments[1]
-                            : "default";
-                        if (peerDesktop.Equals(desktop, StringComparison.OrdinalIgnoreCase))
+                        string[] argumentArray = arguments.ToArray();
+                        if (IsVerifiedPeerInstance(
+                                argumentArray, desktop, executablePath,
+                                ownPrefsPath, defaultPrefsPath,
+                                ServiceHost.TryGetProcessUserSid(process.Id),
+                                currentUserSid))
                         {
                             return true;
+                        }
+
+                        string claimedDesktop = argumentArray.Length > 1
+                            && !argumentArray[1].StartsWith("--", StringComparison.Ordinal)
+                            ? argumentArray[1]
+                            : "default";
+                        if (claimedDesktop.Equals(
+                                string.IsNullOrWhiteSpace(desktop) ? "default" : desktop.Trim(),
+                                StringComparison.OrdinalIgnoreCase)
+                            && ServiceMode.PathsEqual(argumentArray[0], executablePath)
+                            && !IsAuxiliaryInvocation(argumentArray))
+                        {
+                            Logger.LogDebug(
+                                $"Process {process.Id} claims desktop '{claimedDesktop}' "
+                                + "but is not a verified peer (token or preferences "
+                                + "do not match); not treating it as a second instance.");
                         }
                     }
                     catch (Exception e) when (e is InvalidOperationException

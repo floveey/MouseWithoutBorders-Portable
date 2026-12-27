@@ -752,15 +752,26 @@ internal static class ServiceMode
     /// installing-user entry is preserved; failing that, the interactive
     /// session user is used ONLY when the DACL gives no reason to think
     /// somebody else is the installer: either it has no per-user entry at
-    /// all (fresh install), or the session user already carries an allow
-    /// ACE in it (evidence they are the original installer whose entry
-    /// was modified or is one of several exact entries). When extraction
+    /// all (fresh install), or the session user already carries an
+    /// installing-user-shaped allow ACE in it (see
+    /// <see cref="AnalyzeDaclUserEntries"/>; evidence they are the
+    /// original installer whose entry was broadened or is one of several
+    /// exact entries -- any lesser allow ACE, such as a query-only entry
+    /// someone else added for the session user, is not evidence). When extraction
     /// failed because exact entries are ambiguous or the DACL was
     /// modified for another user, granting the session user would hand
     /// start/stop + prefs access to a third person, so the result is
     /// null and the DACL simply has no per-user entry. An existing DACL
     /// that could not be read at all (<paramref name="existingDaclKnown"/>
     /// false) likewise never falls back: "no entries" cannot be proven.
+    /// A deny ACE (D/OD/XD) naming the candidate blocks both routes: an
+    /// exact allow entry beside a deny for the same user is an
+    /// administrator's explicit refusal, not installer evidence, and
+    /// re-granting that user would silently undo it. A null descriptor
+    /// means there is no existing service (fresh install); a non-null
+    /// but empty DACL ("D:", an empty string from the query) is an
+    /// existing service whose DACL was emptied, which is a modified
+    /// state and never takes the no-entry fallback.
     /// Pure for tests.
     /// </summary>
     internal static string ResolveEffectiveUserSid(
@@ -793,29 +804,74 @@ internal static class ServiceMode
         string session = sessionUserSid.Trim();
         AnalyzeDaclUserEntries(
             existingDaclSddl, session,
-            out bool hasUserEntry, out bool sessionHasAllowEntry, out bool malformed);
-        return (!malformed && !hasUserEntry) || sessionHasAllowEntry
-            ? session
-            : null;
+            out bool hasUserEntry, out bool sessionHasAllowEntry,
+            out bool sessionHasDenyEntry, out bool hasAnyAce, out bool malformed);
+        // No-entry fallback: only a fresh install (null descriptor) or
+        // an existing DACL that still carries its ordinary entries but
+        // no per-user one. An existing empty DACL (non-null descriptor,
+        // zero ACEs) was emptied by somebody and proves nothing about
+        // who the installer was.
+        bool noEntryFallback = !malformed && !hasUserEntry
+            && !sessionHasDenyEntry
+            && (existingDaclSddl == null || hasAnyAce);
+        // Evidence also requires a fully parseable DACL: a malformed
+        // or truncated ACE tail could hide a deny for the session user.
+        bool evidenceFallback = sessionHasAllowEntry
+            && !sessionHasDenyEntry && !malformed;
+        return noEntryFallback || evidenceFallback ? session : null;
     }
+
+    // Deny ACE types in SDDL: plain, object and conditional deny. Any
+    // of them naming a candidate SID blocks that candidate (see
+    // ResolveEffectiveUserSid / ExtractUserSidFromSecurityDescriptor),
+    // whatever rights or flags the deny carries.
+    private static bool IsDenyAceType(string aceType) =>
+        aceType != null
+        && (aceType.Trim().Equals("D", StringComparison.OrdinalIgnoreCase)
+            || aceType.Trim().Equals("OD", StringComparison.OrdinalIgnoreCase)
+            || aceType.Trim().Equals("XD", StringComparison.OrdinalIgnoreCase));
 
     // Scans the DACL section for per-user entries: any ACE whose trustee
     // is a valid user SID counts as an existing entry (allow or deny --
-    // a deny for somebody is still a modified DACL), while only an allow
-    // ACE for the session user is evidence they are the original
-    // installer. A non-empty descriptor with no DACL section, or an ACE
-    // that does not parse, is malformed/modified and blocks the
-    // no-entries fallback.
+    // a deny for somebody is still a modified DACL), while only an
+    // installing-user-shaped allow ACE for the session user is evidence
+    // they are the original installer: the same shape the extraction
+    // rule requires (plain "A" type, exactly six fields, no ACE flags,
+    // no object GUIDs, well-formed rights codes) and rights that include
+    // the full installing-user set RP+WP+DT+LO. Rights may be a superset
+    // of that set (an entry an administrator broadened still identifies
+    // its installer, which is the modified-DACL case this evidence rule
+    // exists for), but a query-only, partial, conditional (XA / seventh
+    // field), object (OA / GUID) or inherited entry proves nothing: any
+    // of those could have been added for the session user by somebody
+    // else, and treating it as installer evidence would hand that user
+    // start/stop + prefs access. A non-empty descriptor with no DACL
+    // section, or an ACE that does not parse, is malformed/modified and
+    // blocks the no-entries fallback. A deny ACE naming the session
+    // user blocks the evidence fallback too; a deny ACE that does not
+    // parse cannot be proven to name somebody else, so it blocks as
+    // well. Only a null descriptor is "no existing service" (fresh
+    // install): an empty/whitespace descriptor is an existing service
+    // with an emptied DACL and is malformed for fallback purposes.
     private static void AnalyzeDaclUserEntries(
         string sddl, string sessionUserSid,
-        out bool hasUserEntry, out bool sessionHasAllowEntry, out bool malformed)
+        out bool hasUserEntry, out bool sessionHasAllowEntry,
+        out bool sessionHasDenyEntry, out bool hasAnyAce, out bool malformed)
     {
         hasUserEntry = false;
         sessionHasAllowEntry = false;
+        sessionHasDenyEntry = false;
+        hasAnyAce = false;
         malformed = false;
-        if (string.IsNullOrEmpty(sddl))
+        if (sddl == null)
         {
-            return; // No existing service/DACL: no entries.
+            return; // No existing service: fresh install, no entries.
+        }
+
+        if (string.IsNullOrWhiteSpace(sddl))
+        {
+            malformed = true; // Existing service, emptied DACL.
+            return;
         }
 
         int daclStart = FindSddlSection(sddl, 'D');
@@ -845,25 +901,47 @@ internal static class ServiceMode
 
             string ace = sddl.Substring(open + 1, close - open - 1);
             index = close + 1;
+            hasAnyAce = true;
             string[] fields = ace.Split(';');
             if (fields.Length < 6)
             {
                 malformed = true;
+                if (fields.Length > 0 && IsDenyAceType(fields[0]))
+                {
+                    // Trustee unreadable: cannot prove the deny names
+                    // somebody other than the session user.
+                    sessionHasDenyEntry = true;
+                }
+
                 continue;
             }
 
             string sid = fields[5].Trim();
+            if (IsDenyAceType(fields[0]) && sid.Length == 0)
+            {
+                // Deny with no trustee: cannot prove it names
+                // somebody other than the session user.
+                sessionHasDenyEntry = true;
+                continue;
+            }
+
             if (!IsValidUserSid(sid))
             {
                 continue;
             }
 
             hasUserEntry = true;
-            bool isAllow = fields[0] is "A" or "OA" or "XA";
-            if (isAllow
-                && sid.Equals(sessionUserSid, StringComparison.OrdinalIgnoreCase))
+            if (sid.Equals(sessionUserSid, StringComparison.OrdinalIgnoreCase))
             {
-                sessionHasAllowEntry = true;
+                if (IsDenyAceType(fields[0]))
+                {
+                    sessionHasDenyEntry = true;
+                }
+                else if (IsInstallingUserAceShape(fields)
+                    && RightsIncludeInstallingUserRights(fields[2]))
+                {
+                    sessionHasAllowEntry = true;
+                }
             }
         }
     }
@@ -893,7 +971,12 @@ internal static class ServiceMode
     /// carrying the exact entry are ambiguous and also yield null; the
     /// caller may then use the session user only under the evidence rule
     /// in <see cref="ResolveEffectiveUserSid"/>, never by guessing.
-    /// Aliases (SY/BA/IU/...) never match
+    /// A deny ACE (D/OD/XD, any rights/flags) naming the candidate
+    /// blocks extraction outright: allow+deny for the same user is an
+    /// administrator's explicit refusal, and preserving the allow half
+    /// into the rewritten DACL would silently undo it. A deny ACE that
+    /// does not parse, or a truncated ACE tail that could hide one,
+    /// likewise yields null. Aliases (SY/BA/IU/...) never match
     /// <see cref="IsValidUserSid"/>. Pure for tests.
     /// </summary>
     internal static string ExtractUserSidFromSecurityDescriptor(string sddl)
@@ -916,6 +999,8 @@ internal static class ServiceMode
         int daclEnd = saclStart >= 0 ? saclStart : sddl.Length;
 
         string found = null;
+        var deniedSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool unparseableDeny = false;
         int index = daclStart;
         while (index < daclEnd)
         {
@@ -928,20 +1013,30 @@ internal static class ServiceMode
             int close = sddl.IndexOf(')', open + 1, daclEnd - open - 1);
             if (close < 0)
             {
-                break;
+                // Truncated ACE tail: it could hide a deny for the
+                // candidate, so nothing in this descriptor is trusted.
+                return null;
             }
 
             string ace = sddl.Substring(open + 1, close - open - 1);
             index = close + 1;
             string[] fields = ace.Split(';');
-            // ace_type;ace_flags;rights;object_guid;inherit_object_guid;
-            // account_sid -- exactly the shape we write. Conditional ACEs
-            // carry a seventh field and are rejected by the count.
-            if (fields.Length != 6
-                || fields[0] != "A"
-                || fields[1].Length != 0
-                || fields[3].Length != 0
-                || fields[4].Length != 0
+            if (fields.Length > 0 && IsDenyAceType(fields[0]))
+            {
+                if (fields.Length >= 6 && IsValidUserSid(fields[5].Trim()))
+                {
+                    deniedSids.Add(fields[5].Trim());
+                }
+                else if (fields.Length < 6
+                    || string.IsNullOrWhiteSpace(fields[5]))
+                {
+                    unparseableDeny = true;
+                }
+
+                continue;
+            }
+
+            if (!IsInstallingUserAceShape(fields)
                 || !RightsExactlyMatch(fields[2]))
             {
                 continue;
@@ -963,8 +1058,19 @@ internal static class ServiceMode
             found = sid;
         }
 
-        return found;
+        return found == null || unparseableDeny || deniedSids.Contains(found)
+            ? null
+            : found;
     }
+
+    /// <summary>
+    /// True when the descriptor carries a top-level DACL section at
+    /// all (even an empty one, "D:"). Install capture validation uses
+    /// this beside an SDDL conversion check: a captured descriptor
+    /// without a DACL section cannot be restored as one. Pure.
+    /// </summary>
+    internal static bool HasDaclSection(string sddl) =>
+        !string.IsNullOrWhiteSpace(sddl) && FindSddlSection(sddl, 'D') >= 0;
 
     // Index just past "D:"/"S:" for a top-level SDDL section, or -1. Section
     // headers only count outside ACE parentheses, so a SID or rights string
@@ -995,6 +1101,51 @@ internal static class ServiceMode
         }
 
         return -1;
+    }
+
+    // The ACE shape BuildSecurityDescriptor writes, shared by extraction
+    // and by the installer-evidence rule so the two can never drift
+    // apart: ace_type;ace_flags;rights;object_guid;inherit_object_guid;
+    // account_sid, a plain allow ("A", never OA/XA), no flags, no GUIDs.
+    // Conditional ACEs carry a seventh field and are rejected by the
+    // count.
+    private static bool IsInstallingUserAceShape(string[] fields) =>
+        fields.Length == 6
+        && fields[0] == "A"
+        && fields[1].Length == 0
+        && fields[3].Length == 0
+        && fields[4].Length == 0;
+
+    // Evidence-rule rights: well-formed two-letter codes, no duplicates,
+    // including the full installing-user set. Extra rights are allowed
+    // (a broadened installer entry); missing, duplicated, odd-length or
+    // boundary-coincidence rights are not.
+    private static bool RightsIncludeInstallingUserRights(string rights)
+    {
+        if (rights == null || rights.Length < InstallingUserRights.Length * 2
+            || rights.Length % 2 != 0)
+        {
+            return false;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < rights.Length; i += 2)
+        {
+            if (!seen.Add(rights.Substring(i, 2)))
+            {
+                return false;
+            }
+        }
+
+        foreach (string required in InstallingUserRights)
+        {
+            if (!seen.Contains(required))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // Rights are concatenated two-letter SDDL codes; compare as a set so a

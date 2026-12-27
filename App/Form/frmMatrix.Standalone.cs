@@ -956,6 +956,105 @@ internal partial class FrmMatrix
         return digit >= 0 && digit < tabCount ? digit : -1;
     }
 
+    // The access key in a caption: the character after a single &,
+    // upper-cased, or '\0' when there is none ("&&" is a literal &).
+    internal static char MnemonicChar(string caption)
+    {
+        if (string.IsNullOrEmpty(caption))
+        {
+            return '\0';
+        }
+
+        for (int i = 0; i + 1 < caption.Length; i++)
+        {
+            if (caption[i] != '&')
+            {
+                continue;
+            }
+
+            if (caption[i + 1] == '&')
+            {
+                i++;
+                continue;
+            }
+
+            return char.ToUpperInvariant(caption[i + 1]);
+        }
+
+        return '\0';
+    }
+
+    // Alt+<digit> belongs to the tabs, but a visible, enabled control
+    // on the current page claiming the same digit as its mnemonic
+    // wins: the tab handler must yield and let mnemonic processing
+    // run. (The number-switch radio used to claim &1 and was eaten;
+    // its mnemonic is D now, and this keeps any future caption from
+    // silently losing to the tabs again.)
+    internal static bool TabMnemonicYieldsToControl(
+        int tabIndex, System.Collections.Generic.IEnumerable<char> pageMnemonics)
+    {
+        if (tabIndex < 0 || tabIndex > 8 || pageMnemonics == null)
+        {
+            return false;
+        }
+
+        char digit = (char)('1' + tabIndex);
+        foreach (char mnemonic in pageMnemonics)
+        {
+            if (char.ToUpperInvariant(mnemonic) == digit)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Mnemonics a user could actually invoke on the selected page:
+    // visible through every ancestor up to the page, and enabled.
+    // Hidden legacy group boxes still hold captioned controls, and
+    // those must not block tab switching.
+    private System.Collections.Generic.List<char> SelectedPageMnemonics()
+    {
+        var mnemonics = new System.Collections.Generic.List<char>();
+        TabPage page = tabControlSetting.SelectedTab;
+        if (page == null)
+        {
+            return mnemonics;
+        }
+
+        void Walk(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                if (!child.Visible || !child.Enabled)
+                {
+                    continue;
+                }
+
+                bool useMnemonic = child switch
+                {
+                    ButtonBase button => button.UseMnemonic,
+                    Label label => label.UseMnemonic,
+                    _ => false,
+                };
+                if (useMnemonic)
+                {
+                    char mnemonic = MnemonicChar(child.Text);
+                    if (mnemonic != '\0')
+                    {
+                        mnemonics.Add(mnemonic);
+                    }
+                }
+
+                Walk(child);
+            }
+        }
+
+        Walk(page);
+        return mnemonics;
+    }
+
     internal static int TabHoverIndex(Rectangle[] tabRects, Point location)
     {
         for (int i = 0; i < tabRects.Length; i++)
@@ -1006,6 +1105,13 @@ internal partial class FrmMatrix
         KeyDown += (_, e) =>
         {
             int index = TabIndexForMnemonicKey(e.KeyData, tabControlSetting.TabCount);
+            if (index >= 0 && TabMnemonicYieldsToControl(index, SelectedPageMnemonics()))
+            {
+                // Leave the key unhandled so WinForms mnemonic
+                // processing reaches the control claiming this digit.
+                return;
+            }
+
             if (index >= 0)
             {
                 tabControlSetting.SelectedIndex = index;

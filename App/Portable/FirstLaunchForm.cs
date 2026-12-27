@@ -398,6 +398,18 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             control.Text, control.Font, Size.Empty,
             TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width;
 
+    // Layout coordinates below are unscrolled content coordinates.
+    // Child bounds in a scrolled container are offset by the scroll
+    // position, so laying out while the user had scrolled down (then
+    // switched language, or DPI changed) shifted every control by
+    // that offset - the stack drifted, overlapped the top, or left a
+    // blank band. Layout always starts from the top; the caller
+    // re-derives AutoScrollMinSize afterwards, so whether the
+    // scrollbar appears is unchanged, only the scroll offset resets
+    // (the language selector the user just used is at the top).
+    internal static Point ScrollPositionForLayout(Point currentScrollPosition) =>
+        Point.Empty;
+
     // Sequential layout of the whole wizard from measured text heights.
     // Returns the content height (including the bottom margin) so the
     // caller can size the dialog to it, clamped to the working area,
@@ -410,8 +422,14 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         }
 
         layingOutContent = true;
+        SuspendLayout();
         try
         {
+            if (AutoScrollPosition != ScrollPositionForLayout(AutoScrollPosition))
+            {
+                AutoScrollPosition = ScrollPositionForLayout(AutoScrollPosition);
+            }
+
             int margin = Scaled(30);
             int contentWidth = Math.Max(Scaled(240), ClientSize.Width - (margin * 2));
             int x = margin;
@@ -562,7 +580,15 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
             return y + Scaled(14);
         }
-        finally { layingOutContent = false; }
+        finally
+        {
+            layingOutContent = false;
+            // No forced layout pass: FitToContentAndWorkingArea sets
+            // ClientSize/AutoScrollMinSize right after this returns,
+            // and those drive the scrollbar/layout update. Forcing one
+            // here could re-scroll before the new minimum size is in.
+            ResumeLayout(performLayout: false);
+        }
     }
 
     // Size to the measured content, clamped to the working area; when

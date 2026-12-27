@@ -846,7 +846,7 @@ namespace MouseWithoutBorders
             this.radioButtonNum.Size = new System.Drawing.Size(67, 17);
             this.radioButtonNum.TabIndex = 201;
             this.radioButtonNum.TabStop = true;
-            this.radioButtonNum.Text = "&1, 2, 3, 4";
+            this.radioButtonNum.Text = "1, 2, 3, 4 (&D)";
             this.radioButtonNum.UseVisualStyleBackColor = true;
             this.radioButtonNum.CheckedChanged += new System.EventHandler(this.RadioButton_CheckedChanged);
             // 

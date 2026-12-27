@@ -64,6 +64,50 @@ internal enum InstallRollbackSteps
 }
 
 /// <summary>
+/// Whether an install moves the service to a different preferences
+/// file than the prior registration used. <see cref="Unknown"/> (the
+/// prior binary path does not parse as a service registration this
+/// product wrote) is deliberately distinct from
+/// <see cref="Changed"/>: rollback treats unknown as same, because
+/// revoking the preferences grant or clearing the UseService flag on
+/// a guess could break the prior service rollback is about to restart.
+/// </summary>
+internal enum PrefsPathChange
+{
+    Same,
+    Changed,
+    Unknown,
+}
+
+/// <summary>How a recorded child's identity can be verified for hung-child recovery.</summary>
+internal enum HungChildIdentity
+{
+    /// <summary>Recorded start ticks can be checked against the PID's owner.</summary>
+    VerifiedByStartTicks,
+
+    /// <summary>
+    /// Start ticks are unknown, but a retained handle (launcher or
+    /// Process) still identifies the original process object.
+    /// </summary>
+    VerifiedByRetainedHandle,
+
+    /// <summary>
+    /// Neither ticks nor a retained handle: the PID's current owner
+    /// cannot be proven to be our child, so hung recovery must not
+    /// judge or terminate it (fail closed).
+    /// </summary>
+    Unverifiable,
+}
+
+/// <summary>Next termination route when a stronger one fails.</summary>
+internal enum KillFallback
+{
+    None,
+    ProcessHandle,
+    ProcessId,
+}
+
+/// <summary>
 /// The Windows service entry point and its elevated maintenance commands, hosted in the
 /// same single-file executable as the application.
 /// </summary>
@@ -146,6 +190,10 @@ internal static class ServiceHost
         public DateTime UnresponsiveSinceUtc;
         public int UnresponsivePolls;
 
+        // The fail-closed hung-recovery skip (unknown start ticks and
+        // no retained handle) is logged once per record, not per poll.
+        public bool HungRecoverySkipLogged;
+
         // Retained process handle, opened while the child was alive. It
         // keeps the process object (and its real ExitTime) queryable after
         // the child exits and even after its PID is recycled, so quota
@@ -153,7 +201,23 @@ internal static class ServiceHost
         // when a later poll happened to notice. Disposed when the child is
         // pruned, recycled, terminated or the monitor stops.
         public Process Handle;
+
+        // The PROCESS_INFORMATION.hProcess handle handed over by the
+        // launcher for a child this monitor created (IntPtr.Zero for an
+        // adopted child). This is the one identity that cannot be
+        // confused with a recycled PID: a child that exits before it can
+        // be re-opened by PID still has its creation/exit times and its
+        // exited state readable through this handle, and termination
+        // through it can only ever hit the process we launched. Owned
+        // by this record; closed exactly once by DisposeChildHandles
+        // when the child is pruned, replaced, terminated or the monitor
+        // stops (closing it never terminates the child, so a spared
+        // maintenance caller survives).
+        public IntPtr NativeHandle;
     }
+
+    private const uint WaitObject0 = 0x00000000;
+    private const uint WaitTimeout = 0x00000102;
 
     // How long the SCM should wait for a stop before considering the service
     // hung. It must cover the whole stop path: waking the monitor (a winlogon
@@ -203,6 +267,11 @@ internal static class ServiceHost
     // Desktops currently covered by an established interactive copy, so the
     // coexistence is logged once per transition instead of every poll.
     private static readonly HashSet<string> CoexistenceLogged = new(StringComparer.OrdinalIgnoreCase);
+
+    // Desktops where a retained, still-live child record is blocking a
+    // relaunch (its termination was not confirmed); logged once per
+    // transition, like CoexistenceLogged.
+    private static readonly HashSet<string> RetainedLiveChildLogged = new(StringComparer.OrdinalIgnoreCase);
 
     // Custom desktops (screen-saver and similar) requested while the monitor
     // was already running; covered in addition to winlogon/default for the
@@ -601,7 +670,7 @@ internal static class ServiceHost
         {
             case SERVICE_CONTROL_STOP:
             case SERVICE_CONTROL_SHUTDOWN:
-                ReportStatus(SERVICE_STOP_PENDING, waitHint: StopWaitHintMilliseconds);
+                AdvanceStopPendingCheckpoint(force: true);
                 StopEvent.Set();
                 CheckNowEvent.Set();
                 return 0;
@@ -650,6 +719,50 @@ internal static class ServiceHost
             dwWaitHint = waitHint,
         };
         _ = SetServiceStatus(_statusHandle, ref status);
+    }
+
+    private static long _lastStopCheckpointTickMilliseconds;
+
+    /// <summary>
+    /// Stop-checkpoint cadence (pure for tests): while a stop is in
+    /// progress the checkpoint must keep advancing well inside the
+    /// waitHint, or the SCM may declare the service hung and kill it
+    /// mid-stop -- in particular on the long stop path (maintenance
+    /// exclusion collection over every same-named process, then
+    /// terminating the desktop instances).
+    /// </summary>
+    internal static bool ShouldAdvanceStopCheckpoint(
+        long lastCheckpointTickMilliseconds, long nowTickMilliseconds) =>
+        lastCheckpointTickMilliseconds <= 0
+        || nowTickMilliseconds - lastCheckpointTickMilliseconds >= 2_000;
+
+    /// <summary>
+    /// Remaining stop budget in milliseconds, clamped at zero (pure
+    /// for tests). The child-termination deadline is taken at the
+    /// entry of TerminateLaunchedChildren and shared by exclusion
+    /// collection, the kills and the waits, so a slow collection
+    /// cannot push the whole stop past its budget unnoticed.
+    /// </summary>
+    internal static long RemainingStopWaitMilliseconds(
+        long deadlineTickMilliseconds, long nowTickMilliseconds) =>
+        Math.Max(0, deadlineTickMilliseconds - nowTickMilliseconds);
+
+    // Reports STOP_PENDING with an advanced checkpoint when due (or
+    // forced at the start of a stop). Only stop paths may call this:
+    // reporting STOP_PENDING from a running monitor would leave the
+    // SCM state stuck there. Without a status handle (maintenance
+    // commands) ReportStatus no-ops.
+    private static void AdvanceStopPendingCheckpoint(bool force = false)
+    {
+        long now = Environment.TickCount64;
+        if (!force && !ShouldAdvanceStopCheckpoint(
+                Interlocked.Read(ref _lastStopCheckpointTickMilliseconds), now))
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastStopCheckpointTickMilliseconds, now);
+        ReportStatus(SERVICE_STOP_PENDING, waitHint: StopWaitHintMilliseconds);
     }
 
     /// <summary>
@@ -997,6 +1110,53 @@ internal static class ServiceHost
         PortableSettingsStore.GetLockPath(prefsPath),
     };
 
+    /// <summary>
+    /// Relaunch block for a retained child record (pure for tests): a
+    /// child whose termination was not confirmed stays recorded, and
+    /// while that record's process is still alive no replacement is
+    /// launched on the same desktop -- the duplicate would only die
+    /// as a second instance (the retained child still holds the
+    /// single-instance guard) and burn the crash-loop quota. A dead
+    /// retained record does not block; pruning removes it.
+    /// </summary>
+    internal static bool ShouldBlockRelaunchForRetainedChild(
+        IEnumerable<(string Desktop, bool IsAlive)> retainedChildren, string desktop)
+    {
+        if (retainedChildren == null || string.IsNullOrWhiteSpace(desktop))
+        {
+            return false;
+        }
+
+        foreach (var child in retainedChildren)
+        {
+            if (child.IsAlive
+                && child.Desktop != null
+                && child.Desktop.Equals(desktop, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasRetainedLiveChildOnDesktop(string desktop)
+    {
+        List<KeyValuePair<int, ChildInfo>> children;
+        lock (LaunchedChildrenLock)
+        {
+            children = new List<KeyValuePair<int, ChildInfo>>(LaunchedChildren);
+        }
+
+        var retained = new List<(string Desktop, bool IsAlive)>(children.Count);
+        foreach (var child in children)
+        {
+            retained.Add((child.Value.Desktop, IsChildAlive(child.Key, child.Value)));
+        }
+
+        return ShouldBlockRelaunchForRetainedChild(retained, desktop);
+    }
+
     private static void EnsureDesktopInstances(string desktopArg)
     {
         uint sessionId = WTSGetActiveConsoleSessionId();
@@ -1030,6 +1190,27 @@ internal static class ServiceHost
                 {
                     continue;
                 }
+
+                // A retained child record whose process is still alive
+                // (its hung-child termination was not confirmed) blocks
+                // a relaunch on this desktop even when the coverage
+                // scan above could not verify it just now: launching a
+                // duplicate would die as a second instance and burn
+                // the quota. The record is pruned once it exits, and
+                // hung recovery retries the termination meanwhile.
+                if (HasRetainedLiveChildOnDesktop(desktop))
+                {
+                    if (RetainedLiveChildLogged.Add(desktop))
+                    {
+                        Log($"A retained desktop instance on '{desktop}' is still "
+                            + "alive (its termination was not confirmed); not "
+                            + "launching a duplicate on that desktop.");
+                    }
+
+                    continue;
+                }
+
+                RetainedLiveChildLogged.Remove(desktop);
 
                 // Coexistence/handover: an established interactive copy
                 // (main window up) already covers the default desktop. A
@@ -1067,7 +1248,8 @@ internal static class ServiceHost
                 string workingDirectory = Path.GetDirectoryName(_prefsPath) ?? AppContext.BaseDirectory;
                 Log($"Launching instance on desktop '{desktop}' in session {sessionId}: {commandLine}");
                 bool launched = CreateProcessAsSystemOnDesktop(
-                    commandLine, desktop, (int)sessionId, workingDirectory, out int childProcessId);
+                    commandLine, desktop, (int)sessionId, workingDirectory,
+                    out int childProcessId, out IntPtr childProcessHandle);
                 if (launched && childProcessId > 0)
                 {
                     // Only a launch that actually produced a process counts
@@ -1076,14 +1258,25 @@ internal static class ServiceHost
                     // relaunch backoff but never exhausts the quota. The
                     // counted timestamp is the child's real start time, so
                     // a later refund matches this exact launch.
+                    // RecordLaunchedChild takes ownership of the launcher
+                    // handle (also when it declines to record), so it is
+                    // closed exactly once through the child record.
                     DateTime launchedAtUtc = RecordLaunchedChild(
-                        childProcessId, (int)sessionId, desktop);
+                        childProcessId, (int)sessionId, desktop,
+                        nativeHandle: childProcessHandle);
                     RecordCountedLaunch(
                         desktop,
                         launchedAtUtc == default ? DateTime.UtcNow : launchedAtUtc);
                 }
                 else
                 {
+                    // No process was produced, so no handle should exist;
+                    // close defensively rather than leak one if the
+                    // launcher ever hands one back on a failure path.
+                    if (childProcessHandle != IntPtr.Zero)
+                    {
+                        CloseHandle(childProcessHandle);
+                    }
                     // No process was produced: feed the relaunch backoff so
                     // a persistently failing winlogon launch is retried at
                     // a growing (capped) interval instead of every poll
@@ -1216,7 +1409,8 @@ internal static class ServiceHost
                     }
                     catch (Exception e) when (e is InvalidOperationException or Win32Exception)
                     {
-                        // TerminateChildProcess re-checks identity when ticks are known.
+                        // Unknown ticks refuse the kill (fail closed); the
+                        // next poll retries the verified stale child.
                     }
 
                     TerminateChildProcess(process.Id, ticks);
@@ -1258,11 +1452,45 @@ internal static class ServiceHost
     }
 
     /// <summary>
+    /// Hung-recovery identity rule (pure for tests): known start ticks
+    /// verify the PID's owner; unknown ticks (0) are verified only by
+    /// a retained handle, which can only ever refer to the original
+    /// process object. With neither, the PID may have been recycled
+    /// and hung recovery must not judge -- let alone terminate -- its
+    /// current owner (fail closed). Previously ticks=0 skipped the
+    /// identity check entirely and the recycled PID's window was
+    /// judged as our hung child.
+    /// </summary>
+    internal static HungChildIdentity ClassifyHungChildIdentity(
+        long startTicks, bool hasNativeHandle, bool hasProcessHandle) =>
+        startTicks != 0
+            ? HungChildIdentity.VerifiedByStartTicks
+            : hasNativeHandle || hasProcessHandle
+                ? HungChildIdentity.VerifiedByRetainedHandle
+                : HungChildIdentity.Unverifiable;
+
+    /// <summary>
+    /// Record retention after a hung-child termination attempt (pure
+    /// for tests): only a confirmed exit removes the record. An
+    /// unconfirmed kill keeps it, so the desktop is not relaunched
+    /// over a still-live instance and the termination is retried.
+    /// </summary>
+    internal static bool ShouldRetainChildAfterKillAttempt(bool exitConfirmed) =>
+        !exitConfirmed;
+
+    /// <summary>
     /// A desktop instance whose message loop has been unresponsive across
     /// several polls for over a minute is hung, not busy: terminate it so
     /// the next poll relaunches a working one (the per-desktop crash-loop
     /// guard still applies). Instances without a main window cannot be
-    /// judged this way and are left alone.
+    /// judged this way and are left alone. Identity is verified before
+    /// judging (see <see cref="ClassifyHungChildIdentity"/>): with
+    /// unknown start ticks the retained handle proves liveness, and the
+    /// window is read through the retained Process handle when there is
+    /// one (a live launcher handle likewise proves the PID still
+    /// belongs to our child, so opening it by PID cannot reach a
+    /// recycled process); with no handle at all the child is skipped,
+    /// fail closed, and the skip is logged.
     /// </summary>
     private static void RecoverHungChildren()
     {
@@ -1274,19 +1502,86 @@ internal static class ServiceHost
 
         foreach (var child in children)
         {
+            Process opened = null;
             try
             {
-                using var process = Process.GetProcessById(child.Key);
-                if (process.HasExited || process.MainWindowHandle == IntPtr.Zero)
+                var identity = ClassifyHungChildIdentity(
+                    child.Value.StartTicks,
+                    child.Value.NativeHandle != IntPtr.Zero,
+                    child.Value.Handle != null);
+                if (identity == HungChildIdentity.Unverifiable)
                 {
+                    if (!child.Value.HungRecoverySkipLogged)
+                    {
+                        child.Value.HungRecoverySkipLogged = true;
+                        Log($"Skipping hung-child recovery for desktop instance "
+                            + $"{child.Key} on '{child.Value.Desktop}': its recorded "
+                            + "start time is unknown and no process handle is "
+                            + "retained, so the PID's current owner cannot be "
+                            + "proven to be our child (fail closed).");
+                    }
+
                     child.Value.UnresponsiveSinceUtc = default;
                     child.Value.UnresponsivePolls = 0;
                     continue;
                 }
 
-                if (child.Value.StartTicks != 0
-                    && process.StartTime.ToUniversalTime().Ticks != child.Value.StartTicks)
+                if (child.Value.NativeHandle != IntPtr.Zero
+                    && child.Value.StartTicks == 0)
                 {
+                    uint wait = WaitForSingleObject(child.Value.NativeHandle, 0);
+                    if (wait == WaitObject0)
+                    {
+                        // Our child exited; pruning removes the record.
+                        child.Value.UnresponsiveSinceUtc = default;
+                        child.Value.UnresponsivePolls = 0;
+                        continue;
+                    }
+
+                    if (wait != WaitTimeout)
+                    {
+                        if (!child.Value.HungRecoverySkipLogged)
+                        {
+                            child.Value.HungRecoverySkipLogged = true;
+                            Log($"Skipping hung-child recovery for desktop instance "
+                                + $"{child.Key} on '{child.Value.Desktop}': the "
+                                + "retained handle cannot report liveness "
+                                + "(fail closed).");
+                        }
+
+                        continue;
+                    }
+                }
+
+                // The retained Process handle is the identity when the
+                // ticks are unknown; with known ticks a fresh open plus
+                // the tick check is used as before (and avoids any
+                // cached window handle on the retained object).
+                Process process = child.Value.StartTicks == 0
+                    ? child.Value.Handle
+                    : null;
+                if (process != null)
+                {
+                    process.Refresh();
+                }
+                else
+                {
+                    opened = Process.GetProcessById(child.Key);
+                    process = opened;
+                    if (child.Value.StartTicks != 0
+                        && !process.HasExited
+                        && process.StartTime.ToUniversalTime().Ticks
+                            != child.Value.StartTicks)
+                    {
+                        // Recycled PID: not our child, never judged.
+                        continue;
+                    }
+                }
+
+                if (process.HasExited || process.MainWindowHandle == IntPtr.Zero)
+                {
+                    child.Value.UnresponsiveSinceUtc = default;
+                    child.Value.UnresponsivePolls = 0;
                     continue;
                 }
 
@@ -1313,14 +1608,33 @@ internal static class ServiceHost
                     Log($"Desktop instance {child.Key} on '{child.Value.Desktop}' has been "
                         + $"unresponsive for over 60 seconds across "
                         + $"{child.Value.UnresponsivePolls} polls; terminating it for relaunch.");
-                    TerminateChildProcess(child.Key, child.Value.StartTicks);
-                    RemoveLaunchedChild(child.Key);
+                    bool exitConfirmed = TerminateRecordedChild(child.Key, child.Value);
+                    if (ShouldRetainChildAfterKillAttempt(exitConfirmed))
+                    {
+                        // Not confirmed exited: keep the record (it
+                        // blocks a relaunch on this desktop) and
+                        // re-judge from scratch instead of retrying
+                        // the kill on every poll.
+                        Log($"Desktop instance {child.Key} on '{child.Value.Desktop}' "
+                            + "did not confirm exit after termination; retaining "
+                            + "its record and not relaunching that desktop.");
+                        child.Value.UnresponsiveSinceUtc = now;
+                        child.Value.UnresponsivePolls = 0;
+                    }
+                    else
+                    {
+                        RemoveLaunchedChild(child.Key);
+                    }
                 }
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException
                 or Win32Exception or NotSupportedException)
             {
                 // Already exited or not inspectable.
+            }
+            finally
+            {
+                opened?.Dispose();
             }
         }
     }
@@ -1792,66 +2106,195 @@ internal static class ServiceHost
 
     // ------------------------------------------------------- child cleanup
 
-    // Records a launched/adopted child, retaining its process handle so
-    // the real exit time stays queryable (see ChildInfo.Handle). Returns
-    // the child's real start time (now, when it cannot be read).
+    // Records a launched/adopted child, retaining its process handles so
+    // the real exit time stays queryable (see ChildInfo.Handle and
+    // ChildInfo.NativeHandle). Returns the child's real start time (now,
+    // when it cannot be read). Takes ownership of
+    // <paramref name="nativeHandle"/> in every outcome -- recorded,
+    // declined as a recycled PID, or failed -- so the launcher handle is
+    // closed exactly once and never leaked.
     private static DateTime RecordLaunchedChild(
-        int processId, int sessionId = -1, string desktop = null, long expectedStartTicks = 0)
+        int processId, int sessionId = -1, string desktop = null,
+        long expectedStartTicks = 0, IntPtr nativeHandle = default)
     {
-        long startTicks = 0;
+        // Identity known before re-opening by PID: the verified start
+        // ticks of an adopted child, or the creation time read through
+        // the launcher handle. The latter stays readable even when the
+        // child already exited -- exactly the fast-exit case that used
+        // to be recorded with StartTicks 0, after which a recycled PID
+        // looked like our child and could be terminated as SYSTEM.
+        long startTicks = expectedStartTicks;
+        long nativeStartTicks = 0;
         DateTime launchedAtUtc = DateTime.UtcNow;
+        if (nativeHandle != IntPtr.Zero
+            && TryGetProcessTimesUtc(nativeHandle, out DateTime createdUtc, out _))
+        {
+            nativeStartTicks = createdUtc.Ticks;
+            startTicks = nativeStartTicks;
+            launchedAtUtc = createdUtc;
+        }
+        else if (expectedStartTicks != 0)
+        {
+            launchedAtUtc = new DateTime(expectedStartTicks, DateTimeKind.Utc);
+        }
+
         Process handle = null;
+        bool recorded = false;
         try
         {
-            handle = Process.GetProcessById(processId);
-            DateTime startUtc = handle.StartTime.ToUniversalTime();
-            if (expectedStartTicks != 0 && startUtc.Ticks != expectedStartTicks)
+            try
             {
-                // The PID was recycled between verification and recording:
-                // this process is not the verified child, so do not adopt
-                // it (the monitor would otherwise terminate it on stop).
-                Log($"Not recording desktop instance {processId}: "
-                    + "its start time changed (recycled PID).");
-                handle.Dispose();
-                return default;
+                handle = Process.GetProcessById(processId);
+                DateTime startUtc = handle.StartTime.ToUniversalTime();
+                if (expectedStartTicks != 0 && startUtc.Ticks != expectedStartTicks)
+                {
+                    // The PID was recycled between verification and
+                    // recording: this process is not the verified child,
+                    // so do not adopt it (the monitor would otherwise
+                    // terminate it on stop).
+                    Log($"Not recording desktop instance {processId}: "
+                        + "its start time changed (recycled PID).");
+                    return default;
+                }
+
+                if (nativeStartTicks != 0 && startUtc.Ticks != nativeStartTicks)
+                {
+                    // The child exited and its PID was already recycled
+                    // before the re-open: this handle is a different
+                    // process and must not be retained (it would be a
+                    // termination target). The launcher handle remains
+                    // the identity; losing the redundant Process handle
+                    // costs nothing. (A tick-conversion difference can
+                    // also land here; same safe outcome.)
+                    handle.Dispose();
+                    handle = null;
+                }
+                else
+                {
+                    // Prefer the Process-read ticks: later PID identity
+                    // checks read StartTime the same way, so the
+                    // comparison is apples-to-apples.
+                    startTicks = startUtc.Ticks;
+                    // For an adopted child the process start is its real
+                    // launch time; for a fresh launch it is within a
+                    // second of now.
+                    launchedAtUtc = startUtc;
+                    if (sessionId < 0)
+                    {
+                        sessionId = handle.SessionId;
+                    }
+                }
+            }
+            catch (Exception e) when (e is ArgumentException
+                or InvalidOperationException or Win32Exception)
+            {
+                // Already gone or not inspectable by PID. That no longer
+                // leaves a PID-only ghost record: the launcher handle
+                // (fresh launch) still proves identity/exit, and an
+                // adopted child keeps its verified start ticks, so
+                // pruning and termination can tell a recycled PID from
+                // our child. The re-opened handle is dropped -- its
+                // identity was never verified, so it must not be used
+                // to terminate anything.
+                handle?.Dispose();
+                handle = null;
             }
 
-            startTicks = startUtc.Ticks;
-            // For an adopted child the process start is its real launch
-            // time; for a fresh launch it is within a second of now.
-            launchedAtUtc = startUtc;
-            if (sessionId < 0)
+            lock (LaunchedChildrenLock)
             {
-                sessionId = handle.SessionId;
+                if (LaunchedChildren.TryGetValue(processId, out var replaced))
+                {
+                    DisposeChildHandles(replaced);
+                }
+
+                LaunchedChildren[processId] = new ChildInfo
+                {
+                    StartTicks = startTicks,
+                    SessionId = sessionId,
+                    Desktop = desktop,
+                    LaunchedAtUtc = launchedAtUtc,
+                    Handle = handle,
+                    NativeHandle = nativeHandle,
+                };
+                recorded = true;
+                handle = null;
             }
+
+            return launchedAtUtc;
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception)
+        finally
         {
-            // Already gone or not inspectable; the PID alone still identifies it
-            // for the immediate cleanup path, and pruning drops it once exited
-            // (with an unknown exit time, so no quota refund is granted).
-            handle?.Dispose();
-            handle = null;
+            if (!recorded)
+            {
+                handle?.Dispose();
+                if (nativeHandle != IntPtr.Zero)
+                {
+                    CloseHandle(nativeHandle);
+                }
+            }
+        }
+    }
+
+    // Creation/exit times of a process through a retained native handle,
+    // in UTC. Works after the process exited, as long as the handle is
+    // open. Exit is default while the process is still running.
+    private static bool TryGetProcessTimesUtc(
+        IntPtr processHandle, out DateTime createdUtc, out DateTime exitedUtc)
+    {
+        createdUtc = default;
+        exitedUtc = default;
+        try
+        {
+            if (!GetProcessTimes(
+                    processHandle, out long creation, out long exit, out _, out _)
+                || creation <= 0)
+            {
+                return false;
+            }
+
+            createdUtc = DateTime.FromFileTimeUtc(creation);
+            if (exit > 0)
+            {
+                exitedUtc = DateTime.FromFileTimeUtc(exit);
+            }
+
+            return true;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            createdUtc = default;
+            exitedUtc = default;
+            return false;
+        }
+    }
+
+    // Closes a child record's retained handles exactly once. The fields
+    // are swapped out under the lock first, so a concurrent dispose of
+    // the same record cannot double-close the native handle (whose
+    // value could since have been reused for an unrelated object).
+    // Closing a handle never terminates the child.
+    private static void DisposeChildHandles(ChildInfo child)
+    {
+        if (child == null)
+        {
+            return;
         }
 
+        Process handle;
+        IntPtr nativeHandle;
         lock (LaunchedChildrenLock)
         {
-            if (LaunchedChildren.TryGetValue(processId, out var replaced))
-            {
-                replaced.Handle?.Dispose();
-            }
-
-            LaunchedChildren[processId] = new ChildInfo
-            {
-                StartTicks = startTicks,
-                SessionId = sessionId,
-                Desktop = desktop,
-                LaunchedAtUtc = launchedAtUtc,
-                Handle = handle,
-            };
+            handle = child.Handle;
+            child.Handle = null;
+            nativeHandle = child.NativeHandle;
+            child.NativeHandle = IntPtr.Zero;
         }
 
-        return launchedAtUtc;
+        handle?.Dispose();
+        if (nativeHandle != IntPtr.Zero)
+        {
+            CloseHandle(nativeHandle);
+        }
     }
 
     // Removes a child and disposes its retained handle. Callers that need
@@ -1867,13 +2310,22 @@ internal static class ServiceHost
             }
         }
 
-        removed?.Handle?.Dispose();
+        DisposeChildHandles(removed);
     }
 
-    // The child's real exit time from its retained handle, or default when
-    // it cannot be known (no handle, or the handle cannot report it).
+    // The child's real exit time from its retained handles, or default
+    // when it cannot be known (no handle, or the handle cannot report
+    // it). The launcher handle is tried first: it is the identity that
+    // survives a fast exit before the child could be re-opened by PID.
     private static DateTime TryGetChildExitTimeUtc(ChildInfo child)
     {
+        if (child.NativeHandle != IntPtr.Zero
+            && TryGetProcessTimesUtc(child.NativeHandle, out _, out DateTime exitedUtc)
+            && exitedUtc != default)
+        {
+            return exitedUtc;
+        }
+
         try
         {
             return child.Handle != null && child.Handle.HasExited
@@ -1951,15 +2403,34 @@ internal static class ServiceHost
             }
             finally
             {
-                child.Value.Handle?.Dispose();
+                DisposeChildHandles(child.Value);
             }
         }
     }
 
     private static bool IsChildAlive(int processId, ChildInfo child)
     {
-        // The retained handle refers to the original process object, so a
-        // recycled PID can never look alive through it.
+        // A retained handle refers to the original process object, so a
+        // recycled PID can never look alive through it. The launcher
+        // handle is authoritative for a child we created, including one
+        // that exited before it could be re-opened by PID.
+        if (child.NativeHandle != IntPtr.Zero)
+        {
+            uint wait = WaitForSingleObject(child.NativeHandle, 0);
+            if (wait == WaitTimeout)
+            {
+                return true;
+            }
+
+            if (wait == WaitObject0)
+            {
+                return false;
+            }
+
+            // WAIT_FAILED (handle raced with disposal): fall through to
+            // the PID + start-ticks identity check below.
+        }
+
         if (child.Handle != null)
         {
             try
@@ -1978,6 +2449,15 @@ internal static class ServiceHost
 
     private static bool IsProcessAlive(int processId, long expectedStartTicks = 0)
     {
+        // Without start ticks there is no identity to check a PID
+        // against: whatever now owns the PID cannot be proven to be our
+        // child, so it does not count as alive (the ghost record is
+        // pruned instead of shadowing a recycled PID forever).
+        if (expectedStartTicks == 0)
+        {
+            return false;
+        }
+
         try
         {
             using var process = Process.GetProcessById(processId);
@@ -1987,12 +2467,50 @@ internal static class ServiceHost
             }
 
             // A recycled PID is not our child, however alive it looks.
-            return expectedStartTicks == 0
-                || process.StartTime.ToUniversalTime().Ticks == expectedStartTicks;
+            return process.StartTime.ToUniversalTime().Ticks == expectedStartTicks;
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// PID-based termination identity rule (pure for tests): a process
+    /// may be terminated by PID only when the recorded start ticks are
+    /// known (non-zero) and exactly match the process now owning the
+    /// PID. Unknown ticks (0) refuse the kill outright -- that was the
+    /// fast-exit ghost record whose recycled PID could be terminated
+    /// as SYSTEM. Termination through a retained handle needs no such
+    /// check: the handle itself is the identity.
+    /// </summary>
+    internal static bool MayKillChildByPid(
+        long expectedStartTicks, long actualStartTicks) =>
+        expectedStartTicks != 0 && actualStartTicks == expectedStartTicks;
+
+    /// <summary>
+    /// Exclusion-collection failure rule: collecting the maintenance
+    /// caller exclusions must never abort terminating the launched
+    /// children. If collection itself throws, the stop proceeds with
+    /// an empty exclusion set (and logs why): a SYSTEM desktop
+    /// instance outliving its service is the worse failure, and the
+    /// spared-caller rule is a courtesy to the settings window, not a
+    /// safety boundary. Internal for tests.
+    /// </summary>
+    internal static HashSet<int> ResolveMaintenanceExclusions(
+        Func<HashSet<int>> collect, Action<string> logFailure)
+    {
+        try
+        {
+            return collect?.Invoke() ?? new HashSet<int>();
+        }
+        catch (Exception e)
+        {
+            logFailure?.Invoke(
+                "Collecting maintenance caller exclusions failed; "
+                + "terminating launched children without exclusions: "
+                + e.Message);
+            return new HashSet<int>();
         }
     }
 
@@ -2013,13 +2531,30 @@ internal static class ServiceHost
     /// repaired service's monitor, or exits via its own UseService
     /// watchdog after an uninstall.
     /// </summary>
-    private static HashSet<int> CollectMaintenanceCallerExclusions()
+    private static HashSet<int> CollectMaintenanceCallerExclusions(
+        long deadlineTickMilliseconds)
     {
         var excluded = new HashSet<int>();
         foreach (var process in Process.GetProcessesByName(OwnProcessName))
         {
             using (process)
             {
+                // The stop deadline is shared with the kills/waits and
+                // the checkpoint keeps advancing on this long path, so
+                // a slow scan neither overruns the stop budget nor
+                // looks hung to the SCM. Exclusions collected so far
+                // are kept; the rest of the stop proceeds regardless.
+                AdvanceStopPendingCheckpoint();
+                if (RemainingStopWaitMilliseconds(
+                        deadlineTickMilliseconds, Environment.TickCount64) <= 0)
+                {
+                    Log("Maintenance caller exclusion collection exceeded "
+                        + "the stop deadline; proceeding to terminate "
+                        + "launched children with the exclusions collected "
+                        + "so far.");
+                    return excluded;
+                }
+
                 try
                 {
                     if (process.Id == Environment.ProcessId)
@@ -2066,10 +2601,19 @@ internal static class ServiceHost
     /// <see cref="CollectMaintenanceCallerExclusions"/>), which must
     /// survive to report the result. Children are killed in parallel
     /// (kill all, then wait) so the stop stays well inside the waitHint
-    /// however many desktops were covered.
+    /// however many desktops were covered. One deadline taken at entry
+    /// covers exclusion collection, the kills and the waits, and the
+    /// STOP_PENDING checkpoint advances throughout, so a slow
+    /// collection cannot silently overrun the stop budget or look
+    /// hung to the SCM. A collection failure falls back to an empty
+    /// exclusion set and the children are still terminated (see
+    /// <see cref="ResolveMaintenanceExclusions"/>).
     /// </summary>
     private static void TerminateLaunchedChildren()
     {
+        long deadline = Environment.TickCount64 + 3000;
+        AdvanceStopPendingCheckpoint(force: true);
+
         Dictionary<int, ChildInfo> children;
         lock (LaunchedChildrenLock)
         {
@@ -2082,12 +2626,15 @@ internal static class ServiceHost
             return;
         }
 
-        HashSet<int> excluded = CollectMaintenanceCallerExclusions();
-        var killed = new List<Process>();
+        HashSet<int> excluded = ResolveMaintenanceExclusions(
+            () => CollectMaintenanceCallerExclusions(deadline), Log);
+        var waits = new List<(int ProcessId, IntPtr NativeWait, Process ProcessWait, bool ExitConfirmed)>();
+        var ownedKilled = new List<Process>();
         try
         {
             foreach (var child in children)
             {
+                AdvanceStopPendingCheckpoint();
                 if (ServiceMode.IsExcludedFromSweep(child.Key, excluded))
                 {
                     Log($"Sparing desktop instance {child.Key} on '{child.Value.Desktop}': "
@@ -2095,36 +2642,141 @@ internal static class ServiceHost
                     continue;
                 }
 
-                Process process = KillChildProcess(child.Key, child.Value.StartTicks);
-                if (process != null)
+                bool exitConfirmed = KillRecordedChild(
+                    child.Key, child.Value,
+                    out IntPtr nativeWait, out Process processWait,
+                    out bool processWaitOwned);
+                waits.Add((child.Key, nativeWait, processWait, exitConfirmed));
+                if (processWait != null && processWaitOwned)
                 {
-                    killed.Add(process);
+                    ownedKilled.Add(processWait);
                 }
             }
 
-            foreach (Process process in killed)
+            // Kill-all-then-wait inside the entry deadline. Waits are
+            // sliced so the checkpoint keeps advancing even while a
+            // child takes the whole remaining budget to exit.
+            for (int i = 0; i < waits.Count; i++)
             {
-                try
+                var wait = waits[i];
+                if (wait.ExitConfirmed)
                 {
-                    _ = process.WaitForExit(3000);
+                    continue;
                 }
-                catch (Exception e) when (e is InvalidOperationException or Win32Exception
-                    or NotSupportedException)
+
+                bool confirmed =
+                    (wait.NativeWait != IntPtr.Zero
+                        && WaitForNativeExit(wait.NativeWait, deadline, advanceStopCheckpoint: true))
+                    || (wait.ProcessWait != null
+                        && WaitForProcessExit(wait.ProcessWait, deadline, advanceStopCheckpoint: true))
+                    || (wait.NativeWait != IntPtr.Zero
+                        && WaitForSingleObject(wait.NativeWait, 0) == WaitObject0);
+                waits[i] = (wait.ProcessId, wait.NativeWait, wait.ProcessWait, confirmed);
+            }
+
+            foreach (var wait in waits)
+            {
+                if (!wait.ExitConfirmed)
                 {
-                    // Already exited.
+                    Log($"Desktop instance {wait.ProcessId} did not confirm "
+                        + "exit within the stop deadline; its own periodic "
+                        + "UseService/policy check is the backstop.");
                 }
             }
         }
         finally
         {
-            foreach (Process process in killed)
+            // Only the handles KillChildProcess opened for this stop are
+            // disposed here; retained record handles are disposed with
+            // their records (exactly once, via DisposeChildHandles).
+            foreach (Process process in ownedKilled)
             {
                 process.Dispose();
             }
 
             foreach (var child in children)
             {
-                child.Value.Handle?.Dispose();
+                DisposeChildHandles(child.Value);
+            }
+        }
+    }
+
+    // Bounded wait on a retained native handle, in slices. On the
+    // stop path (<paramref name="advanceStopCheckpoint"/>) the slices
+    // keep the STOP_PENDING checkpoint advancing; on the hung-child
+    // path they must not, or a running service would report
+    // STOP_PENDING mid-operation. True only when the exit is
+    // confirmed inside the deadline.
+    private static bool WaitForNativeExit(
+        IntPtr nativeHandle, long deadline, bool advanceStopCheckpoint = false)
+    {
+        while (true)
+        {
+            uint wait = WaitForSingleObject(nativeHandle, 0);
+            if (wait == WaitObject0)
+            {
+                return true;
+            }
+
+            long remaining = RemainingStopWaitMilliseconds(
+                deadline, Environment.TickCount64);
+            if (wait != WaitTimeout || remaining <= 0)
+            {
+                return false;
+            }
+
+            if (advanceStopCheckpoint)
+            {
+                AdvanceStopPendingCheckpoint();
+            }
+
+            _ = WaitForSingleObject(
+                nativeHandle, (uint)Math.Min(remaining, 500));
+        }
+    }
+
+    // Bounded wait on a Process handle, sliced like WaitForNativeExit.
+    private static bool WaitForProcessExit(
+        Process process, long deadline, bool advanceStopCheckpoint = false)
+    {
+        while (true)
+        {
+            try
+            {
+                if (process.HasExited)
+                {
+                    return true;
+                }
+            }
+            catch (Exception e) when (e is InvalidOperationException
+                or Win32Exception or NotSupportedException)
+            {
+                return false;
+            }
+
+            long remaining = RemainingStopWaitMilliseconds(
+                deadline, Environment.TickCount64);
+            if (remaining <= 0)
+            {
+                return false;
+            }
+
+            if (advanceStopCheckpoint)
+            {
+                AdvanceStopPendingCheckpoint();
+            }
+
+            try
+            {
+                if (process.WaitForExit((int)Math.Min(remaining, 500)))
+                {
+                    return true;
+                }
+            }
+            catch (Exception e) when (e is InvalidOperationException
+                or Win32Exception or NotSupportedException)
+            {
+                return false;
             }
         }
     }
@@ -2172,7 +2824,7 @@ internal static class ServiceHost
                     }
                     catch (Exception e) when (e is InvalidOperationException or Win32Exception)
                     {
-                        // KillChildProcess re-checks identity when ticks are known.
+                        // Unknown ticks refuse the kill (fail closed).
                     }
 
                     Log($"Terminating orphaned desktop instance {process.Id}: {commandLine}");
@@ -2187,9 +2839,219 @@ internal static class ServiceHost
         }
     }
 
+    /// <summary>
+    /// Kill fallback order (pure for tests): when terminating through
+    /// the retained launcher handle fails, fall back to the retained
+    /// Process handle when there is one, else to PID+start-ticks when
+    /// the ticks are known, else to nothing -- an unverifiable PID is
+    /// never terminated. A native kill that succeeded needs no
+    /// fallback; the caller waits on the handle instead.
+    /// </summary>
+    internal static KillFallback NextKillFallback(
+        bool nativeKillFailed, bool hasProcessHandle, bool hasStartTicks) =>
+        !nativeKillFailed
+            ? KillFallback.None
+            : hasProcessHandle
+                ? KillFallback.ProcessHandle
+                : hasStartTicks
+                    ? KillFallback.ProcessId
+                    : KillFallback.None;
+
+    private static bool SafeHasExited(Process process)
+    {
+        try
+        {
+            return process != null && process.HasExited;
+        }
+        catch (Exception e) when (e is InvalidOperationException
+            or Win32Exception or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    // Terminates through a retained Process handle. True when the
+    // child is dealt with (already exited, or Kill was issued);
+    // <paramref name="exitConfirmed"/> only when the exit is already
+    // observable. False means Kill itself failed and the caller may
+    // fall back to PID+start-ticks.
+    private static bool TryTerminateViaProcessHandle(
+        int processId, Process process, out bool exitConfirmed)
+    {
+        exitConfirmed = SafeHasExited(process);
+        if (exitConfirmed)
+        {
+            return true;
+        }
+
+        try
+        {
+            Log($"Terminating desktop instance {processId}.");
+            process.Kill();
+            exitConfirmed = SafeHasExited(process);
+            return true;
+        }
+        catch (Exception e) when (e is InvalidOperationException
+            or Win32Exception or NotSupportedException)
+        {
+            exitConfirmed = SafeHasExited(process);
+            if (!exitConfirmed)
+            {
+                Log($"Cannot terminate desktop instance {processId} through "
+                    + $"its retained handle: {e.Message}");
+            }
+
+            return exitConfirmed;
+        }
+    }
+
+    /// <summary>
+    /// Terminates a recorded child through the strongest identity it
+    /// has: the retained launcher handle first (it can only ever refer
+    /// to the process we created, even if its PID was recycled), then
+    /// the retained Process handle (identity verified when recorded),
+    /// and only then by PID with the start-ticks check -- which refuses
+    /// outright when the ticks are unknown (see
+    /// <see cref="MayKillChildByPid"/>). A failed native termination
+    /// falls back to the Process handle / PID routes instead of giving
+    /// up (see <see cref="NextKillFallback"/>). The return value is
+    /// whether the exit is already confirmed; false means the caller
+    /// must wait on the returned handles and must not treat the child
+    /// as gone (no record removal, no relaunch) until a wait confirms
+    /// it. The wait handles are a native handle borrowed from the
+    /// record (closed by DisposeChildHandles, never by the caller)
+    /// and/or a Process that is either borrowed from the record or
+    /// newly opened and owned by the caller
+    /// (<paramref name="processWaitOwned"/>).
+    /// </summary>
+    private static bool KillRecordedChild(
+        int processId, ChildInfo child,
+        out IntPtr nativeWaitHandle, out Process processWait,
+        out bool processWaitOwned)
+    {
+        nativeWaitHandle = IntPtr.Zero;
+        processWait = null;
+        processWaitOwned = false;
+
+        if (child.NativeHandle != IntPtr.Zero)
+        {
+            nativeWaitHandle = child.NativeHandle;
+            uint wait = WaitForSingleObject(child.NativeHandle, 0);
+            if (wait == WaitObject0)
+            {
+                return true;
+            }
+
+            bool nativeKillFailed = wait != WaitTimeout;
+            if (wait == WaitTimeout)
+            {
+                Log($"Terminating desktop instance {processId}.");
+                if (TerminateProcess(child.NativeHandle, 1))
+                {
+                    return WaitForSingleObject(child.NativeHandle, 0)
+                        == WaitObject0;
+                }
+
+                nativeKillFailed = true;
+                Log($"Cannot terminate desktop instance {processId} through "
+                    + "its launcher handle: "
+                    + new Win32Exception(Marshal.GetLastWin32Error()).Message
+                    + "; falling back.");
+            }
+
+            switch (NextKillFallback(
+                nativeKillFailed, child.Handle != null, child.StartTicks != 0))
+            {
+                case KillFallback.ProcessHandle:
+                    processWait = child.Handle;
+                    if (TryTerminateViaProcessHandle(
+                            processId, child.Handle, out bool handleConfirmed))
+                    {
+                        return handleConfirmed;
+                    }
+
+                    if (child.StartTicks == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case KillFallback.ProcessId:
+                    break;
+                default:
+                    return false;
+            }
+
+            processWait = KillChildProcess(
+                processId, child.StartTicks, out bool pidConfirmed);
+            processWaitOwned = processWait != null;
+            return pidConfirmed;
+        }
+
+        if (child.Handle != null)
+        {
+            processWait = child.Handle;
+            if (TryTerminateViaProcessHandle(
+                    processId, child.Handle, out bool exitConfirmed))
+            {
+                return exitConfirmed;
+            }
+
+            if (child.StartTicks == 0)
+            {
+                return false;
+            }
+
+            processWait = KillChildProcess(
+                processId, child.StartTicks, out bool pidConfirmed);
+            processWaitOwned = processWait != null;
+            return pidConfirmed;
+        }
+
+        processWait = KillChildProcess(
+            processId, child.StartTicks, out bool confirmed);
+        processWaitOwned = processWait != null;
+        return confirmed;
+    }
+
+    // KillRecordedChild plus a bounded wait, for single-child paths
+    // (hung-child recovery). Returns whether the exit was confirmed
+    // inside the wait; the caller removes the record only then and
+    // retains it (blocking relaunch) otherwise.
+    private static bool TerminateRecordedChild(int processId, ChildInfo child)
+    {
+        bool exitConfirmed = KillRecordedChild(
+            processId, child,
+            out IntPtr nativeWait, out Process processWait,
+            out bool processWaitOwned);
+        try
+        {
+            if (exitConfirmed)
+            {
+                return true;
+            }
+
+            long deadline = Environment.TickCount64 + 3000;
+            return (nativeWait != IntPtr.Zero
+                    && WaitForNativeExit(nativeWait, deadline))
+                || (processWait != null
+                    && WaitForProcessExit(processWait, deadline))
+                || (nativeWait != IntPtr.Zero
+                    && WaitForSingleObject(nativeWait, 0) == WaitObject0);
+        }
+        finally
+        {
+            if (processWaitOwned)
+            {
+                processWait.Dispose();
+            }
+        }
+    }
+
     private static void TerminateChildProcess(int processId, long expectedStartTicks)
     {
-        using Process process = KillChildProcess(processId, expectedStartTicks);
+        using Process process = KillChildProcess(
+            processId, expectedStartTicks, out _);
         if (process == null)
         {
             return;
@@ -2208,42 +3070,77 @@ internal static class ServiceHost
     }
 
     /// <summary>
-    /// Kills a child after re-checking its identity, returning the process
-    /// handle for the caller to wait on (null when there is nothing to
-    /// wait for). Splitting kill from wait lets the stop path terminate
-    /// every desktop instance in parallel.
+    /// Kills a child by PID after re-checking its identity, returning
+    /// the process handle for the caller to wait on (null when there is
+    /// nothing to wait for). Unknown start ticks (0) refuse the kill:
+    /// with no identity to check, the PID's current owner cannot be
+    /// proven to be our child, and terminating it as SYSTEM is exactly
+    /// the recycled-PID failure this guards against. Splitting kill
+    /// from wait lets the stop path terminate every desktop instance
+    /// in parallel. <paramref name="exitConfirmed"/> is true only
+    /// when our child is known gone: the PID no longer exists, the
+    /// process already exited, or the PID was recycled (so the
+    /// original exited); a refused or failed kill confirms nothing.
     /// </summary>
-    private static Process KillChildProcess(int processId, long expectedStartTicks)
+    private static Process KillChildProcess(
+        int processId, long expectedStartTicks, out bool exitConfirmed)
     {
+        exitConfirmed = false;
+        if (expectedStartTicks == 0)
+        {
+            Log($"Not terminating process {processId}: its recorded start "
+                + "time is unknown, so its identity cannot be verified.");
+            return null;
+        }
+
         Process process = null;
         try
         {
             process = Process.GetProcessById(processId);
             if (process.HasExited)
             {
+                exitConfirmed = true;
                 process.Dispose();
                 return null;
             }
 
-            if (expectedStartTicks != 0
-                && process.StartTime.ToUniversalTime().Ticks != expectedStartTicks)
+            if (!MayKillChildByPid(
+                    expectedStartTicks,
+                    process.StartTime.ToUniversalTime().Ticks))
             {
-                // The PID was recycled; this is not the instance we launched.
+                // The PID was recycled; the instance we launched is
+                // gone and this process is not ours to terminate.
+                exitConfirmed = true;
                 process.Dispose();
                 return null;
             }
 
             Log($"Terminating desktop instance {processId}.");
             process.Kill();
+            exitConfirmed = SafeHasExited(process);
             return process;
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException
+        catch (ArgumentException)
+        {
+            // No process owns the PID any more: our child exited.
+            exitConfirmed = true;
+            process?.Dispose();
+            return null;
+        }
+        catch (Exception e) when (e is InvalidOperationException
             or Win32Exception or NotSupportedException)
         {
             // Already exited, or cannot be terminated; the child's own periodic
             // UseService/policy check is the backstop.
-            process?.Dispose();
-            return null;
+            exitConfirmed = SafeHasExited(process);
+            if (exitConfirmed)
+            {
+                process?.Dispose();
+                return null;
+            }
+
+            Log($"Cannot terminate desktop instance {processId} by PID: {e.Message}");
+            return process;
         }
     }
 
@@ -2308,14 +3205,26 @@ internal static class ServiceHost
     /// been running, restarts it, so a failed repair does not strand the
     /// sign-in/lock screens with a stopped or half-reconfigured service.
     /// The preferences grant is only revoked when it is new (fresh
-    /// install, or the preferences path changed): revoking a grant the
-    /// restored prior service still needs would break it. Restart is
-    /// only planned when the prior registration is known to be restored
-    /// (or was never changed).
+    /// install, or the preferences path provably changed): revoking a
+    /// grant the restored prior service still needs would break it,
+    /// so an unknown prior preferences path
+    /// (<see cref="PrefsPathChange.Unknown"/>) is treated as same,
+    /// never as changed. Restart is only planned when the prior
+    /// registration is known to be restored (or was never changed).
     /// </summary>
     internal static InstallRollbackSteps PlanInstallRollback(
         bool created, bool configChanged, bool registryWritten, bool flagWritten,
         bool prefsGranted, bool prefsPathChanged, bool wasRunning,
+        bool hasPriorBinaryPath, bool hasPriorDacl) =>
+        PlanInstallRollback(
+            created, configChanged, registryWritten, flagWritten,
+            prefsGranted,
+            prefsPathChanged ? PrefsPathChange.Changed : PrefsPathChange.Same,
+            wasRunning, hasPriorBinaryPath, hasPriorDacl);
+
+    internal static InstallRollbackSteps PlanInstallRollback(
+        bool created, bool configChanged, bool registryWritten, bool flagWritten,
+        bool prefsGranted, PrefsPathChange prefsPathChange, bool wasRunning,
         bool hasPriorBinaryPath, bool hasPriorDacl)
     {
         var steps = InstallRollbackSteps.None;
@@ -2345,7 +3254,7 @@ internal static class ServiceHost
                 steps |= InstallRollbackSteps.RestoreDacl;
             }
 
-            if (prefsGranted && prefsPathChanged)
+            if (prefsGranted && prefsPathChange == PrefsPathChange.Changed)
             {
                 steps |= InstallRollbackSteps.RevokePrefsGrant;
             }
@@ -2367,6 +3276,193 @@ internal static class ServiceHost
         }
 
         return steps;
+    }
+
+    /// <summary>
+    /// Parses a captured prior service binary path as a registration
+    /// this product wrote: a rooted executable path, exactly one
+    /// <c>--service</c>, exactly one <c>--prefs</c> naming a rooted
+    /// preferences file, and nothing else (pure for tests). Anything
+    /// else -- an unquoted path with spaces that splits into fragments,
+    /// a missing/duplicated <c>--prefs</c>, extra arguments, a relative
+    /// path -- does not parse, so capture validation and the
+    /// preferences-change classification fail closed instead of
+    /// guessing from a substring search.
+    /// </summary>
+    internal static bool TryParsePriorServiceBinaryPath(
+        string binaryPath, out string executablePath, out string prefsPath)
+    {
+        executablePath = null;
+        prefsPath = null;
+        if (!ServiceMode.TryParseCommandLineArguments(binaryPath, out var arguments)
+            || arguments.Count is < 3 or > 4
+            || !IsRootedWindowsPath(arguments[0])
+            || !arguments[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool sawService = false;
+        string prefs = null;
+        for (int i = 1; i < arguments.Count; i++)
+        {
+            string argument = arguments[i];
+            if (argument.Equals(
+                    ServiceMode.ServiceArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                if (sawService)
+                {
+                    return false;
+                }
+
+                sawService = true;
+            }
+            else if (argument.Equals(
+                    ServiceMode.PrefsArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                if (prefs != null || i + 1 >= arguments.Count)
+                {
+                    return false;
+                }
+
+                prefs = arguments[++i];
+            }
+            else if (argument.StartsWith(
+                    ServiceMode.PrefsArgument + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                if (prefs != null)
+                {
+                    return false;
+                }
+
+                prefs = argument[(ServiceMode.PrefsArgument.Length + 1)..];
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        if (!sawService || !IsRootedWindowsPath(prefs)
+            || !Path.GetFileName(prefs).Equals(
+                PortableApplication.SettingsFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        executablePath = arguments[0];
+        prefsPath = prefs;
+        return true;
+    }
+
+    private static bool IsRootedWindowsPath(string path) =>
+        !string.IsNullOrWhiteSpace(path)
+        && path.Length >= 3
+        && char.IsAsciiLetter(path[0])
+        && path[1] == ':'
+        && (path[2] == '\\' || path[2] == '/');
+
+    /// <summary>
+    /// Three-state preferences-change classification (pure for
+    /// tests): <see cref="PrefsPathChange.Same"/> /
+    /// <see cref="PrefsPathChange.Changed"/> only when the prior
+    /// registration parses (see
+    /// <see cref="TryParsePriorServiceBinaryPath"/>); anything else is
+    /// <see cref="PrefsPathChange.Unknown"/>, which rollback treats
+    /// as same. Previously a missing/unparseable prior --prefs was
+    /// classified as changed, so rollback revoked the grant and
+    /// cleared the flag the restarted prior service still needed.
+    /// </summary>
+    internal static PrefsPathChange ClassifyPrefsPathChange(
+        string priorBinaryPath, string newPrefsPath)
+    {
+        if (string.IsNullOrWhiteSpace(newPrefsPath)
+            || !TryParsePriorServiceBinaryPath(
+                priorBinaryPath, out _, out string priorPrefsPath))
+        {
+            return PrefsPathChange.Unknown;
+        }
+
+        return ServiceMode.PathsEqual(priorPrefsPath, newPrefsPath)
+            ? PrefsPathChange.Same
+            : PrefsPathChange.Changed;
+    }
+
+    // A captured DACL is restorable only when it has a DACL section
+    // and Windows can convert the SDDL back into a security
+    // descriptor; a non-empty garbage string captured from a failed
+    // query must not count as a complete capture that rollback then
+    // cannot apply.
+    private static bool IsRestorableDaclSddl(string sddl)
+    {
+        if (!ServiceMode.HasDaclSection(sddl))
+        {
+            return false;
+        }
+
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl, 1 /* SDDL_REVISION_1 */, out IntPtr descriptor, out _)
+            || descriptor == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        LocalFree(descriptor);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the prior install state was captured completely enough
+    /// to change anything. A repair/reinstall must capture both the
+    /// prior registration (binary path) and the prior DACL before it
+    /// stops or reconfigures the service: without them a later
+    /// failure cannot be rolled back, the DACL overwrite would
+    /// silently drop the installing user's entry, and the install
+    /// could still report success over a half-changed registration.
+    /// The captures must also be parseable/restorable -- the binary
+    /// path as a service registration with executable and preferences
+    /// (see <see cref="TryParsePriorServiceBinaryPath"/>) and the
+    /// DACL SDDL convertible back into a descriptor -- or rollback
+    /// would restore garbage. A capture failure therefore aborts the
+    /// install before any change. A fresh install has no prior state
+    /// to capture.
+    /// </summary>
+    internal static bool HasCompletePriorInstallCapture(
+        bool created, string priorBinaryPath, string priorDaclSddl) =>
+        created
+        || (TryParsePriorServiceBinaryPath(priorBinaryPath, out _, out _)
+            && IsRestorableDaclSddl(priorDaclSddl));
+
+    /// <summary>
+    /// The UseService value an install rollback must write back, or
+    /// null to leave the flag this install wrote (true) in place (pure
+    /// for tests). A known prior value is restored exactly. An unknown
+    /// prior value (missing/corrupt/locked preferences at capture
+    /// time) is normally undone to false, so a failed install does not
+    /// leave service mode enabled -- except when the prior service was
+    /// running on the same preferences file: rollback restarts that
+    /// service, and writing false would make the restarted monitor
+    /// stop itself and leave the lock screen uncovered, so the true
+    /// this install wrote is kept to match the restart. An unknown
+    /// preferences change is treated as same for the same reason.
+    /// </summary>
+    internal static bool? RollbackUseServiceValue(
+        bool? priorUseService, bool wasRunning, bool prefsPathChanged) =>
+        RollbackUseServiceValue(
+            priorUseService, wasRunning,
+            prefsPathChanged ? PrefsPathChange.Changed : PrefsPathChange.Same);
+
+    internal static bool? RollbackUseServiceValue(
+        bool? priorUseService, bool wasRunning, PrefsPathChange prefsPathChange)
+    {
+        if (priorUseService.HasValue)
+        {
+            return priorUseService.Value;
+        }
+
+        return wasRunning && prefsPathChange != PrefsPathChange.Changed
+            ? null
+            : false;
     }
 
     private static string QueryServiceBinaryPath(IntPtr service)
@@ -2501,9 +3597,41 @@ internal static class ServiceHost
                 bool wasRunning = !created && IsServiceRunning(service);
                 ReadRegistryMirror(out string priorRegistryExe, out string priorRegistryPrefs);
                 bool? priorUseService = PortableSettingsStore.TryReadUseService(prefsPath);
-                string priorPrefsPath = ServiceMode.GetPrefsFromCommandLine(priorBinaryPath);
-                bool prefsPathChanged = priorPrefsPath == null
-                    || !ServiceMode.PathsEqual(priorPrefsPath, prefsPath);
+                // Three-state: an unparseable prior registration is
+                // Unknown, not Changed, and rollback treats it as same
+                // (no grant revoke, no flag clear on a guess). In
+                // practice the capture check below aborts a repair
+                // whose prior registration does not parse, so Unknown
+                // here is the fresh-install case.
+                PrefsPathChange prefsPathChange =
+                    ClassifyPrefsPathChange(priorBinaryPath, prefsPath);
+                if (!created && prefsPathChange == PrefsPathChange.Unknown)
+                {
+                    Log("The prior service registration does not parse as a "
+                        + "registration this product wrote; treating the "
+                        + "preferences path as unchanged for rollback.");
+                }
+
+                if (!HasCompletePriorInstallCapture(
+                        created, priorBinaryPath, priorDaclSddl))
+                {
+                    // Repair/reinstall with an unreadable prior
+                    // registration or DACL: nothing has been changed
+                    // yet (the service was not even stopped), and
+                    // proceeding would overwrite state that a later
+                    // failure could not roll back -- or silently drop
+                    // the installing user's DACL entry while reporting
+                    // success. Abort before any change instead.
+                    Log("Cannot capture a restorable prior service "
+                        + (TryParsePriorServiceBinaryPath(
+                                priorBinaryPath, out _, out _)
+                            ? "security descriptor"
+                            : "registration")
+                        + "; leaving it unchanged and aborting the install "
+                        + "so it can be rolled back safely. Retry the repair, "
+                        + "or uninstall and install again.");
+                    return 1;
+                }
 
                 bool configChanged = created;
                 bool registryWritten = false;
@@ -2514,7 +3642,7 @@ internal static class ServiceHost
                 {
                     var steps = PlanInstallRollback(
                         created, configChanged, registryWritten, flagWritten,
-                        prefsGranted, prefsPathChanged, wasRunning,
+                        prefsGranted, prefsPathChange, wasRunning,
                         priorBinaryPath != null, priorDaclSddl != null);
                     Log($"Service install failed ({reason}); rolling back: {steps}.");
                     try
@@ -2574,8 +3702,17 @@ internal static class ServiceHost
                             // Likewise, only undo the flag value we wrote
                             // (true): a value changed since is someone
                             // else's explicit choice, not ours to revert.
-                            if (PortableSettingsStore.TryReadUseService(prefsPath) == true
-                                && !WriteUseServiceFlag(prefsPath, priorUseService ?? false))
+                            // An unknown prior value is not blindly
+                            // restored to false either: when the prior
+                            // service was running on this preferences
+                            // file, rollback restarts it below, and a
+                            // false flag would make the restarted monitor
+                            // stop itself (see RollbackUseServiceValue).
+                            bool? rollbackFlag = RollbackUseServiceValue(
+                                priorUseService, wasRunning, prefsPathChange);
+                            if (rollbackFlag.HasValue
+                                && PortableSettingsStore.TryReadUseService(prefsPath) == true
+                                && !WriteUseServiceFlag(prefsPath, rollbackFlag.Value))
                             {
                                 Log("Rollback: cannot restore the prior service mode flag.");
                             }
@@ -2856,9 +3993,9 @@ internal static class ServiceHost
         if (resolved == null)
         {
             Log("Could not determine a user SID that may safely be granted "
-                + "service access (existing DACL entry ambiguous, modified "
-                + "for another user, or unreadable); continuing without a "
-                + "per-user service DACL entry.");
+                + "service access (existing DACL entry ambiguous, denied, "
+                + "empty, modified for another user, or unreadable); "
+                + "continuing without a per-user service DACL entry.");
         }
         else if (existing != null)
         {
@@ -3723,11 +4860,20 @@ internal static class ServiceHost
     /// Launches a command as SYSTEM in the given session on a specific desktop by
     /// duplicating the winlogon process token (upstream mechanism). Unicode APIs are
     /// used throughout so portable folders with non-ASCII paths keep working.
+    /// On success <paramref name="childProcessHandle"/> receives the
+    /// PROCESS_INFORMATION.hProcess handle and ownership passes to the
+    /// caller: it is the child's unforgeable identity (creation/exit
+    /// times and termination stay bound to this process object even if
+    /// it exits immediately and its PID is recycled), so it must be
+    /// retained in the child record, not closed here. On failure the
+    /// handle is IntPtr.Zero.
     /// </summary>
     private static bool CreateProcessAsSystemOnDesktop(
-        string commandLine, string desktop, int sessionId, string workingDirectory, out int childProcessId)
+        string commandLine, string desktop, int sessionId, string workingDirectory,
+        out int childProcessId, out IntPtr childProcessHandle)
     {
         childProcessId = 0;
+        childProcessHandle = IntPtr.Zero;
         if (!ServiceMode.TryNormalizeDesktopName(desktop, out desktop))
         {
             Log("Refusing to launch an instance for an invalid desktop name.");
@@ -3820,7 +4966,12 @@ internal static class ServiceHost
             }
 
             childProcessId = (int)processInfo.dwProcessId;
-            CloseHandle(processInfo.hProcess);
+            // Hand hProcess to the caller (see the summary): closing it
+            // here was the fast-exit identity loss -- a child that died
+            // before being re-opened by PID was recorded with unknown
+            // start ticks, and its recycled PID could later be
+            // terminated as if it were our child.
+            childProcessHandle = processInfo.hProcess;
             CloseHandle(processInfo.hThread);
             return true;
         }
@@ -4039,6 +5190,20 @@ internal static class ServiceHost
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
+
+    // FILETIME values ride in longs, as in Launch.cs. Retained child
+    // handles (ChildInfo.NativeHandle) are queried/waited on/terminated
+    // through these so identity never depends on a recyclable PID.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(
+        IntPtr process, out long creationTime, out long exitTime,
+        out long kernelTime, out long userTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
     [DllImport("kernel32.dll")]
     private static extern uint WTSGetActiveConsoleSessionId();

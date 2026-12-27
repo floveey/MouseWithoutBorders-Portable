@@ -999,6 +999,39 @@ internal static partial class Clipboard
     // idle timeouts alone let a peer trickle a byte per window forever.
     internal const long ClipboardFrameDeadlineMilliseconds = 30_000;
 
+    // Idle timeout for the authenticated payload phase that follows a
+    // successful handshake. The handshake shrinks the socket timeouts to
+    // its remaining budget (a slow handshake could leave only a few
+    // seconds), and even a fast handshake left a 30s idle cap on the
+    // payload: on a weak network a large file whose chunks arrive more
+    // than that apart -- or a peer busy preparing/hashing before it
+    // sends -- was cut off mid-transfer and retried into the same wall.
+    // Five minutes of *idle* time still bounds a stalled authenticated
+    // peer (it cannot hold the receive gate forever) without punishing
+    // slow-but-progressing transfers, whose total time is unbounded.
+    internal const int PayloadIdleTimeoutMilliseconds = 300_000;
+
+    /// <summary>
+    /// Restores the payload-phase idle timeouts after a successful
+    /// handshake, replacing whatever remained of the handshake budget.
+    /// Every successful <see cref="ShakeHand"/> goes through here so no
+    /// caller inherits the shrunken handshake timeouts.
+    /// </summary>
+    internal static void RestorePayloadTimeouts(Socket s)
+    {
+        try
+        {
+            s.ReceiveTimeout = PayloadIdleTimeoutMilliseconds;
+            s.SendTimeout = PayloadIdleTimeoutMilliseconds;
+        }
+        catch (Exception e) when (e is SocketException
+            or ObjectDisposedException)
+        {
+            // Socket already gone; the payload read/write that follows
+            // surfaces the failure on its own path.
+        }
+    }
+
     internal static bool ShakeHand(ref string remoteName, Socket s, out Stream enStream, out Stream deStream, ref bool clientPushData, ref ClipboardPostAction postAction) =>
         ShakeHand(
             ref remoteName, s, out enStream, out deStream,
@@ -1084,6 +1117,10 @@ internal static partial class Clipboard
                         postAction = package.PostAction;
                         handShaken = true;
                         Volatile.Write(ref handshakeDone, 1);
+
+                        // Authenticated: the remaining handshake budget
+                        // must not become the payload idle timeout.
+                        RestorePayloadTimeouts(s);
                         Logger.LogDebug($"{nameof(ShakeHand)}: Received: clientPush={clientPushData}, postAction={postAction}.");
                     }
                     else

@@ -785,11 +785,329 @@ namespace MouseWithoutBorders
         internal static void ReleaseHeartbeat(object proxy) =>
             Interlocked.CompareExchange(ref heartbeatProxy, null, proxy);
 
-        // The ping is posted to the helper's UI thread: if that thread is
-        // hung, the queued ping never runs, the server's heartbeat goes
-        // stale, and the supervisor restarts the helper. A background-only
-        // ping would keep succeeding while clipboard sync is dead. At most
-        // one ping is ever queued, so a hung UI does not accumulate posts.
+        // One-probe-at-a-time gate for the heartbeat loop. The gate is
+        // claimed before anything is posted to the UI thread and released
+        // only when the whole probe -- UI callback and RPC -- has
+        // finished (or, on a timeout, when the abandoned half actually
+        // completes), so a hung UI or a hung pipe can never accumulate
+        // queued pings.
+        //
+        // Claims carry a lease, though: a posted UI callback can be
+        // silently dropped (handle recreated/disposed between BeginInvoke
+        // and pumping), in which case the abandoned half never completes
+        // and an unbounded claim would stop heartbeats for the process
+        // lifetime even though the UI recovered. After
+        // HeartbeatGateLeaseMilliseconds a new probe may take the gate
+        // over and post again; the claim id ensures the abandoned half,
+        // if it ever does run, cannot release its successor's claim.
+        // Takeover posts at most one extra callback per lease period, so
+        // a genuinely hung UI still cannot accumulate a queue.
+        internal const int HeartbeatGateLeaseMilliseconds = 15_000;
+
+        internal sealed class HeartbeatPingGate
+        {
+            private readonly object gateLock = new();
+            private long currentClaimId;
+            private long claimExpiryTick;
+            private long nextClaimId;
+
+            internal bool IsClaimed
+            {
+                get
+                {
+                    lock (gateLock)
+                    {
+                        return currentClaimId != 0;
+                    }
+                }
+            }
+
+            internal bool TryClaim() =>
+                TryClaim(
+                    Environment.TickCount64,
+                    HeartbeatGateLeaseMilliseconds,
+                    out _);
+
+            internal bool TryClaim(
+                long nowTick, long leaseMilliseconds, out long claimId)
+            {
+                lock (gateLock)
+                {
+                    if (currentClaimId != 0 && nowTick < claimExpiryTick)
+                    {
+                        claimId = 0;
+                        return false;
+                    }
+
+                    // Free, or the previous claim's lease expired (its
+                    // callback/RPC was dropped or wedged): take over.
+                    claimId = ++nextClaimId;
+                    currentClaimId = claimId;
+                    claimExpiryTick = nowTick + Math.Max(1, leaseMilliseconds);
+                    return true;
+                }
+            }
+
+            // Releases only the caller's own claim; a stale abandoned
+            // half must not free a successor that took over after the
+            // lease expired.
+            internal void Release(long claimId)
+            {
+                lock (gateLock)
+                {
+                    if (claimId != 0 && currentClaimId == claimId)
+                    {
+                        currentClaimId = 0;
+                        claimExpiryTick = 0;
+                    }
+                }
+            }
+
+            internal void Release()
+            {
+                lock (gateLock)
+                {
+                    currentClaimId = 0;
+                    claimExpiryTick = 0;
+                }
+            }
+        }
+
+        internal enum HeartbeatProbeOutcome
+        {
+            // UI answered and the RPC completed.
+            Sent,
+
+            // A previous probe is still in flight; nothing was posted.
+            Skipped,
+
+            // The UI callback did not run within the timeout (hung UI,
+            // or the post was dropped). The gate stays claimed until it
+            // eventually runs or its lease expires, so no further posts
+            // pile up behind it meanwhile; the server-side heartbeat
+            // goes stale and the supervisor restarts the helper if the
+            // UI really is hung.
+            UiTimeout,
+
+            // Superseded by a newer proxy before the RPC was sent.
+            Superseded,
+
+            // Posting to the UI failed because the form is gone/disposed.
+            UiUnavailable,
+
+            // Posting to the UI threw something unexpected. That is a
+            // UI-side failure, not evidence the pipe is dead: the loop
+            // keeps probing instead of stopping permanently.
+            UiPostFailed,
+
+            // The RPC did not complete within its timeout. Distinct
+            // from ChannelDead: one slow/wedged call (busy server,
+            // scheduling stall) must not stop the loop forever; only
+            // MaxConsecutiveHeartbeatRpcTimeouts in a row do.
+            RpcTimeout,
+
+            // The RPC threw: the pipe is gone.
+            ChannelDead,
+        }
+
+        // Consecutive RPC timeouts that declare the channel dead. A
+        // single 5s stall is recoverable; three in a row (with no Sent
+        // between) is a wedged pipe, and by then the supervisor's 20s
+        // stale bound has long since restarted the helper anyway --
+        // stopping just keeps this loop from pinging a corpse if it
+        // has not.
+        internal const int MaxConsecutiveHeartbeatRpcTimeouts = 3;
+
+        /// <summary>
+        /// Loop-stop decision for one probe outcome, keeping the
+        /// consecutive-RPC-timeout count. Sent resets the count;
+        /// Skipped/UiTimeout/UiUnavailable/UiPostFailed/Superseded
+        /// neither count nor reset (a Skipped between timeouts is the
+        /// same wedged RPC still holding the gate, not a recovery);
+        /// ChannelDead stops immediately.
+        /// </summary>
+        internal static bool ShouldStopHeartbeatLoop(
+            HeartbeatProbeOutcome outcome,
+            ref int consecutiveRpcTimeouts)
+        {
+            switch (outcome)
+            {
+                case HeartbeatProbeOutcome.Sent:
+                    consecutiveRpcTimeouts = 0;
+                    return false;
+                case HeartbeatProbeOutcome.RpcTimeout:
+                    consecutiveRpcTimeouts++;
+                    return consecutiveRpcTimeouts
+                        >= MaxConsecutiveHeartbeatRpcTimeouts;
+                case HeartbeatProbeOutcome.ChannelDead:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Bounds for one probe. The supervisor declares the heartbeat
+        // stale after 20s and probes run every
+        // HeartbeatIntervalMilliseconds (5s), so even a probe that uses
+        // both full timeouts lands its heartbeat about 15s after the
+        // previous one, inside the stale bound; the RPC timeout keeps a
+        // wedged pipe from pinning the probe (and its gate) forever.
+        internal const int HeartbeatUiTimeoutMilliseconds = 5_000;
+        internal const int HeartbeatRpcTimeoutMilliseconds = 5_000;
+
+        /// <summary>
+        /// One heartbeat probe, decoupled from the UI thread. Only a
+        /// lightweight liveness callback is posted to the UI thread --
+        /// it just completes a <see cref="TaskCompletionSource{TResult}"/>
+        /// -- so a slow or wedged pipe can no longer block
+        /// WM_CLIPBOARDUPDATE handling there. Once the UI proves it is
+        /// pumping messages, the Heartbeat RPC itself runs on a
+        /// background thread with a timeout. (The StreamJsonRpc proxy is
+        /// thread-safe -- it forwards to the JsonRpc connection, whose
+        /// public surface is safe for concurrent calls -- and the other
+        /// proxy calls already arrive from more than one thread; the
+        /// gate additionally keeps at most one Heartbeat RPC in flight
+        /// at a time, except that an RPC abandoned past the gate lease
+        /// may briefly overlap its successor.)
+        /// </summary>
+        internal static async Task<HeartbeatProbeOutcome> ProbeHeartbeatAsync(
+            HeartbeatPingGate gate,
+            Func<Action, bool> postToUi,
+            Action sendHeartbeat,
+            Func<bool> isCurrent,
+            int uiTimeoutMilliseconds,
+            int rpcTimeoutMilliseconds,
+            long gateLeaseMilliseconds = HeartbeatGateLeaseMilliseconds,
+            Func<long> nowTick = null)
+        {
+            nowTick ??= () => Environment.TickCount64;
+            if (!gate.TryClaim(nowTick(), gateLeaseMilliseconds, out long claimId))
+            {
+                return HeartbeatProbeOutcome.Skipped;
+            }
+
+            // Set when gate ownership is handed to an abandoned half of
+            // the probe (a UI callback or RPC that outlived its timeout):
+            // the finally must not release it early, or the next probe
+            // would post/call concurrently with the abandoned one.
+            bool gateTransferred = false;
+            try
+            {
+                var uiAlive = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                bool posted;
+                try
+                {
+                    posted = postToUi(() => uiAlive.TrySetResult(true));
+                }
+                catch (Exception e) when (e is InvalidOperationException
+                    or ObjectDisposedException)
+                {
+                    return HeartbeatProbeOutcome.UiUnavailable;
+                }
+                catch (Exception)
+                {
+                    // Unexpected post failure: a UI-side problem, not
+                    // proof the pipe is dead. Report it distinctly so
+                    // the loop keeps probing (and the gate is freed by
+                    // the finally) instead of stopping permanently.
+                    return HeartbeatProbeOutcome.UiPostFailed;
+                }
+
+                if (!posted)
+                {
+                    return HeartbeatProbeOutcome.UiUnavailable;
+                }
+
+                Task completed = await Task.WhenAny(
+                    uiAlive.Task, Task.Delay(uiTimeoutMilliseconds))
+                    .ConfigureAwait(false);
+                if (completed != uiAlive.Task)
+                {
+                    // Hung UI (or a dropped post). The queued callback
+                    // owns the gate until it runs or the claim lease
+                    // expires; when it finally does run, it only
+                    // completes the TCS (no stale RPC is sent for this
+                    // probe) and releases its own claim. Until then
+                    // every probe is Skipped, so at most one post per
+                    // lease period is ever queued -- but a dropped
+                    // callback can no longer hold the gate forever.
+                    gateTransferred = true;
+                    _ = uiAlive.Task.ContinueWith(
+                        _ => gate.Release(claimId),
+                        TaskScheduler.Default);
+                    return HeartbeatProbeOutcome.UiTimeout;
+                }
+
+                if (!isCurrent())
+                {
+                    return HeartbeatProbeOutcome.Superseded;
+                }
+
+                Task rpc = Task.Run(sendHeartbeat);
+                completed = await Task.WhenAny(
+                    rpc, Task.Delay(rpcTimeoutMilliseconds))
+                    .ConfigureAwait(false);
+                if (completed != rpc)
+                {
+                    // Slow/wedged pipe. The RPC thread keeps the gate
+                    // until it actually returns or the claim lease
+                    // expires, so no second Heartbeat call overlaps it
+                    // meanwhile; observing the task also keeps its
+                    // eventual fault from going unobserved. This is a
+                    // timeout, not yet a dead channel: the loop counts
+                    // consecutive timeouts and only stops at the limit.
+                    gateTransferred = true;
+                    _ = rpc.ContinueWith(
+                        t =>
+                        {
+                            _ = t.Exception;
+                            gate.Release(claimId);
+                        },
+                        TaskScheduler.Default);
+                    return HeartbeatProbeOutcome.RpcTimeout;
+                }
+
+                try
+                {
+                    await rpc.ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // The RPC itself threw: pipe is gone. The helper's
+                    // other RPC paths own quitting; the loop stops
+                    // pinging a dead channel and releases the latch so a
+                    // later client can restart the heartbeat.
+                    return HeartbeatProbeOutcome.ChannelDead;
+                }
+
+                return HeartbeatProbeOutcome.Sent;
+            }
+            catch (Exception)
+            {
+                // Anything else (isCurrent, TCS plumbing) is not
+                // evidence the pipe is dead either; keep probing.
+                return HeartbeatProbeOutcome.UiPostFailed;
+            }
+            finally
+            {
+                if (!gateTransferred)
+                {
+                    gate.Release(claimId);
+                }
+            }
+        }
+
+        // The liveness callback is posted to the helper's UI thread: if
+        // that thread is hung, the queued callback never runs, no RPC is
+        // sent, the server's heartbeat goes stale, and the supervisor
+        // restarts the helper. A background-only ping would keep
+        // succeeding while clipboard sync is dead. At most one probe is
+        // ever in flight (see HeartbeatPingGate), so a hung UI does not
+        // accumulate posts -- previously pingQueued was cleared at the
+        // start of the UI callback, before the synchronous RPC ran on
+        // the UI thread, which both blocked clipboard updates behind a
+        // slow pipe and let BeginInvoke posts pile up.
         private static void StartHeartbeat(IClipboardHelper proxy)
         {
             if (!TryClaimHeartbeat(proxy))
@@ -799,61 +1117,63 @@ namespace MouseWithoutBorders
 
             _ = Task.Run(async () =>
             {
-                int pingQueued = 0;
-                int stopped = 0;
+                var gate = new HeartbeatPingGate();
+                int consecutiveRpcTimeouts = 0;
                 try
                 {
-                while (Volatile.Read(ref stopped) == 0
-                    && IsCurrentHeartbeat(proxy))
-                {
-                    await Task.Delay(HeartbeatIntervalMilliseconds).ConfigureAwait(false);
-                    FormHelper form = ClipboardMMHelper.HelperForm;
-                    if (form == null || form.IsDisposed || !form.IsHandleCreated)
+                    while (IsCurrentHeartbeat(proxy))
                     {
-                        // UI not hooked yet (startup grace on the server)
-                        // or shutting down.
-                        continue;
-                    }
-
-                    if (Interlocked.Exchange(ref pingQueued, 1) != 0)
-                    {
-                        continue; // Previous ping still queued: UI is hung.
-                    }
-
-                    try
-                    {
-                        form.BeginInvoke(new Action(() =>
+                        await Task.Delay(HeartbeatIntervalMilliseconds)
+                            .ConfigureAwait(false);
+                        FormHelper form = ClipboardMMHelper.HelperForm;
+                        if (form == null || form.IsDisposed
+                            || !form.IsHandleCreated)
                         {
-                            Interlocked.Exchange(ref pingQueued, 0);
-                            if (!IsCurrentHeartbeat(proxy))
-                            {
-                                return; // Superseded by a newer proxy.
-                            }
+                            // UI not hooked yet (startup grace on the
+                            // server) or shutting down.
+                            continue;
+                        }
 
-                            try
-                            {
-                                proxy.Heartbeat();
-                            }
-                            catch (Exception)
-                            {
-                                // Pipe is gone; the helper's other RPC paths
-                                // own quitting. Stop pinging a dead channel
-                                // and release the latch so a later client
-                                // (or this proxy again) can restart the
-                                // heartbeat instead of it staying latched
-                                // off for the process lifetime.
-                                Volatile.Write(ref stopped, 1);
-                                ReleaseHeartbeat(proxy);
-                            }
-                        }));
+                        HeartbeatProbeOutcome outcome =
+                            await ProbeHeartbeatAsync(
+                                gate,
+                                postToUi: callback =>
+                                {
+                                    form.BeginInvoke(callback);
+                                    return true;
+                                },
+                                sendHeartbeat: () => proxy.Heartbeat(),
+                                isCurrent: () => IsCurrentHeartbeat(proxy),
+                                HeartbeatUiTimeoutMilliseconds,
+                                HeartbeatRpcTimeoutMilliseconds)
+                            .ConfigureAwait(false);
+
+                        if (ShouldStopHeartbeatLoop(
+                                outcome, ref consecutiveRpcTimeouts))
+                        {
+                            // Dead channel (RPC threw, or RPC timeouts
+                            // reached the consecutive limit): stop. The
+                            // finally releases the latch (only if still
+                            // ours) so a later client -- or this proxy
+                            // again -- can restart the heartbeat instead
+                            // of it staying latched off for the process
+                            // lifetime. A single RPC timeout no longer
+                            // ends the loop permanently.
+                            return;
+                        }
+
+                        // Sent / Skipped / UiTimeout / Superseded /
+                        // UiUnavailable / UiPostFailed / RpcTimeout
+                        // (below the consecutive limit): keep looping.
+                        // UiUnavailable can be a handle-recreation race between the form
+                        // check and BeginInvoke; the next interval
+                        // re-checks the form, and a permanently disposed
+                        // form is filtered there. Skipped and UiTimeout
+                        // mean a probe is still in flight behind a hung
+                        // UI; the gate prevents any further posts until
+                        // it resolves, and Superseded exits via the loop
+                        // condition.
                     }
-                    catch (Exception e) when (e is InvalidOperationException
-                        or ObjectDisposedException)
-                    {
-                        Interlocked.Exchange(ref pingQueued, 0);
-                        return;
-                    }
-                }
                 }
                 finally
                 {

@@ -1,14 +1,15 @@
 {
-  "tag": "mwb-v1.3.4",
-  "title": "Mouse Without Borders Portable 1.3.4",
+  "tag": "mwb-v1.3.5",
+  "title": "Mouse Without Borders Portable 1.3.5",
   "prerelease": false,
-  "summary": "[Download MouseWithoutBorders.exe for Windows x64](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.4/MouseWithoutBorders.exe) · [SHA-256](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.4/MouseWithoutBorders.exe.sha256)\n\nFourth review round (merged with an external Gemini review): clipboard helper restart loop, service security boundaries, network rate-limit coverage and layout overlaps.",
+  "summary": "[Download MouseWithoutBorders.exe for Windows x64](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.5/MouseWithoutBorders.exe) · [SHA-256](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.5/MouseWithoutBorders.exe.sha256)\n\nFifth review round (merged with Gemini): notification pacing, mutex/peer identity, rate-limit decay, clipboard heartbeat and rollback boundaries. Reviewed again before release.",
   "changes": [
-    "Fixed a clipboard helper restart loop that could permanently kill clipboard sync after a pipe disconnect.",
-    "Service security: DACL fallback no longer grants the wrong principal; desktop coverage now requires a SYSTEM token and matching prefs.",
-    "Network: failed-attempt limiting covers every failure path, absolute handshake/clipboard deadlines stop drip-feeding, accept loop recovers, helper heartbeat.",
-    "Usability: forced notifications work with Settings closed, close-cancel no longer disables Close or opens a second window, pairing guide overlaps fixed, copy-key button themed.",
-    "Self-review pass with ~50 new regression tests."
+    "Key-mismatch notifications are capped with backoff and pause on click instead of repeating every 5 minutes forever.",
+    "Single-instance and peer identity hardened against spoofing that could suppress the sign-in screen instance.",
+    "Rate limiting now decays (sliding window, separate buckets, previously-authenticated bypass); inbound wrong-key attempts no longer block outbound reconnects.",
+    "Clipboard: handshake timeout restored after authentication; heartbeat no longer blocks the helper UI thread.",
+    "Service install rollback aborts before mutating when capture fails; DACL evidence rules tightened; ghost child PID reuse cannot be killed.",
+    "Pre-release review pass fixed additional issues; ~37 new regression tests."
   ],
   "testing": [
     "Finish transfers and exit MWB from the tray on both PCs. For portable copies, replace just the EXE and keep your preferences; for an installed copy, run the download from another folder and choose **Install for me** with your existing installation folder. Update both PCs to 1.3.0 and confirm **Settings → About** shows **1.3.0**.",

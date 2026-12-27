@@ -147,19 +147,64 @@ namespace MouseWithoutBorders.Class
         }
     }
 
+    /// <summary>Which inbound socket a failure arrived on.</summary>
+    internal enum FailedAttemptBucket
+    {
+        Message,
+        Clipboard,
+    }
+
     /// <summary>
     /// Counts invalid-handshake attempts per remote IP (not per endpoint:
     /// rotating source ports must not reset the count), with a hard cap on
-    /// tracked addresses and expiry, so a flood from many addresses cannot
-    /// grow the table without bound. Counting alone does not slow an
-    /// attacker down, so it also rate-limits: once an address reaches
-    /// <see cref="RateLimitThreshold"/> failures, new unauthenticated
-    /// connections from it are refused for <see cref="RateLimitCooldown"/>
-    /// after the last failure (refused connections record nothing, so the
-    /// cooldown is not extended by hammering; the next attempt after it
-    /// either authenticates -- clearing the entry -- or fails and starts a
-    /// fresh cooldown, i.e. about one guess per minute). Pure/lock-guarded
-    /// so it is unit-testable.
+    /// tracked addresses, so a flood from many addresses cannot grow the
+    /// table without bound. Counting alone does not slow an attacker down,
+    /// so it also rate-limits: once an address reaches
+    /// <see cref="RateLimitThreshold"/> failures inside the sliding
+    /// <see cref="FailureWindowMilliseconds"/> window, new unauthenticated
+    /// connections from it are refused for
+    /// <see cref="RateLimitCooldown"/> after the last failure (refused
+    /// connections record nothing, so the cooldown is not extended by
+    /// hammering).
+    ///
+    /// The count is a sliding window, not a lifetime total: failures older
+    /// than the window decay away even if newer failures keep arriving, so
+    /// occasional legitimate failures spread over hours never accumulate
+    /// into a lockout, and an attacker refreshing the cooldown with a
+    /// single failure per minute cannot maintain it indefinitely -- the
+    /// original burst ages out of the window.
+    ///
+    /// Message-socket and clipboard-socket failures are bucketed
+    /// separately: a desktop switch commonly drops both sockets at once,
+    /// and clipboard connections are made far more often than message
+    /// connections, so counting them together double-counted one event
+    /// and let clipboard churn lock out the message socket (and vice
+    /// versa). Each bucket rate-limits only its own socket; an attacker
+    /// guessing on both ports is still bounded per bucket.
+    ///
+    /// Shared-egress defence: an address whose *message* socket has
+    /// authenticated recently
+    /// (<see cref="AuthenticatedBypassLifetimeMilliseconds"/>) may still
+    /// be admitted while rate-limited, up to
+    /// <see cref="AuthenticatedBypassMaxAdmissions"/> admissions per
+    /// bucket per
+    /// <see cref="AuthenticatedBypassWindowMilliseconds"/>. The quota is
+    /// bucketed like the failures: clipboard churn (which authenticates
+    /// far more often, and is admitted on the strength of an already
+    /// trusted main connection) must neither spend the message socket's
+    /// admissions nor re-arm/reset the quota -- only a message-socket
+    /// authentication arms the bypass, a clipboard authentication clears
+    /// at most the clipboard failure bucket, and re-authenticating inside
+    /// the quota window never refunds admissions already consumed in it
+    /// (otherwise reconnect churn would make the quota meaningless).
+    /// Without it, an
+    /// attacker behind the same NAT/VPN egress as a legitimate peer could
+    /// keep that peer locked out forever. The bypass only admits the
+    /// connection to the handshake -- it still has to prove the key, and
+    /// failures admitted through it still count -- and the quota bounds
+    /// how fast anyone sharing the address can guess through it, so a
+    /// reassigned address inherits at most a couple of guesses a minute.
+    /// Pure/lock-guarded so it is unit-testable.
     /// </summary>
     internal static class FailedAttemptTracker
     {
@@ -168,13 +213,63 @@ namespace MouseWithoutBorders.Class
         internal const int RateLimitThreshold = 10;
         internal static readonly TimeSpan RateLimitCooldown = TimeSpan.FromSeconds(60);
         internal const long RateLimitCooldownMilliseconds = 60_000;
-        private const long EntryLifetimeMilliseconds = 10 * 60_000;
 
-        // Last-seen stamps are monotonic ticks (Environment.TickCount64 in
+        // Sliding window the threshold applies to. Long enough that a
+        // burst of guessing trips it, short enough that spread-out
+        // legitimate failures (sleep/wake, desktop switches) decay.
+        internal const long FailureWindowMilliseconds = 5 * 60_000;
+
+        // Previously-authenticated bypass: how long an authentication
+        // stays trusted for admission purposes, and the admission quota
+        // while rate-limited. The lifetime covers sleep/weekend gaps
+        // between reconnects; the quota is what bounds guessing through
+        // a shared or reassigned address.
+        internal const long AuthenticatedBypassLifetimeMilliseconds = 72L * 60 * 60_000;
+        internal const long AuthenticatedBypassWindowMilliseconds = 60_000;
+        internal const int AuthenticatedBypassMaxAdmissions = 2;
+
+        // Timestamps kept per bucket. Well above the threshold (the
+        // returned count and the log throttle use it) but bounded: once
+        // rate-limited, admissions are refused, so only concurrent
+        // in-flight handshakes and bypass admissions can add more.
+        private const int MaxStoredFailuresPerBucket = 128;
+
+        private sealed class Entry
+        {
+            internal readonly List<long> MessageFailures = new();
+            internal readonly List<long> ClipboardFailures = new();
+
+            internal List<long> Failures(FailedAttemptBucket bucket) =>
+                bucket == FailedAttemptBucket.Clipboard
+                    ? ClipboardFailures
+                    : MessageFailures;
+
+            internal long LastSeenTick =>
+                Math.Max(
+                    MessageFailures.Count > 0 ? MessageFailures[^1] : long.MinValue,
+                    ClipboardFailures.Count > 0 ? ClipboardFailures[^1] : long.MinValue);
+        }
+
+        private sealed class AuthenticatedEntry
+        {
+            // Last *message-socket* authentication; clipboard
+            // authentications never refresh this (see MarkAuthenticated).
+            internal long LastAuthenticatedTick;
+            internal readonly List<long> MessageBypassAdmissions = new();
+            internal readonly List<long> ClipboardBypassAdmissions = new();
+
+            internal List<long> BypassAdmissions(FailedAttemptBucket bucket) =>
+                bucket == FailedAttemptBucket.Clipboard
+                    ? ClipboardBypassAdmissions
+                    : MessageBypassAdmissions;
+        }
+
+        // Stamps are monotonic ticks (Environment.TickCount64 in
         // production): a wall-clock jump must not extend or erase a
         // cooldown. The DateTime overloads below only convert to the same
         // millisecond scale for callers/tests that already have a UTC time.
-        private static readonly Dictionary<string, (int Count, long LastSeenTick)> Entries = new();
+        private static readonly Dictionary<string, Entry> Entries = new();
+        private static readonly Dictionary<string, AuthenticatedEntry> Authenticated = new();
         private static readonly object EntriesLock = new();
 
         internal static int TrackedCount
@@ -193,6 +288,7 @@ namespace MouseWithoutBorders.Class
             lock (EntriesLock)
             {
                 Entries.Clear();
+                Authenticated.Clear();
             }
         }
 
@@ -250,9 +346,19 @@ namespace MouseWithoutBorders.Class
         }
 
         internal static int Record(string remoteEndPoint, DateTime utcNow) =>
-            Record(remoteEndPoint, utcNow.Ticks / TimeSpan.TicksPerMillisecond);
+            Record(remoteEndPoint, FailedAttemptBucket.Message,
+                utcNow.Ticks / TimeSpan.TicksPerMillisecond);
 
-        internal static int Record(string remoteEndPoint, long nowTick)
+        internal static int Record(string remoteEndPoint, long nowTick) =>
+            Record(remoteEndPoint, FailedAttemptBucket.Message, nowTick);
+
+        /// <summary>
+        /// Records one failure in <paramref name="bucket"/> and returns
+        /// how many failures that bucket now holds inside the sliding
+        /// window (the count the rate limit and log throttle use).
+        /// </summary>
+        internal static int Record(
+            string remoteEndPoint, FailedAttemptBucket bucket, long nowTick)
         {
             string ip = NormalizeIp(remoteEndPoint);
             if (ip.Length == 0)
@@ -263,31 +369,51 @@ namespace MouseWithoutBorders.Class
             lock (EntriesLock)
             {
                 PruneExpired(nowTick);
-                if (Entries.TryGetValue(ip, out var entry))
+                if (!Entries.TryGetValue(ip, out Entry entry))
                 {
-                    int count = Math.Min(entry.Count + 1, MaxCount);
-                    Entries[ip] = (count, nowTick);
-                    return count;
+                    if (Entries.Count >= MaxEntries)
+                    {
+                        EvictOldest();
+                    }
+
+                    entry = new Entry();
+                    Entries[ip] = entry;
                 }
 
-                if (Entries.Count >= MaxEntries)
+                List<long> failures = entry.Failures(bucket);
+                failures.Add(nowTick);
+
+                // Concurrent failures can reach the lock slightly out of
+                // tick order; keep the list sorted so the last element
+                // is the most recent failure (cooldown/eviction use it).
+                if (failures.Count > 1
+                    && failures[^1] < failures[^2])
                 {
-                    EvictOldest();
+                    failures.Sort();
                 }
 
-                Entries[ip] = (1, nowTick);
-                return 1;
+                PruneWindow(failures, nowTick);
+                return Math.Min(failures.Count, MaxCount);
             }
         }
 
         /// <summary>
-        /// True when new unauthenticated connections from this address must
-        /// be refused outright (see class summary).
+        /// True when new unauthenticated connections from this address on
+        /// this bucket's socket must be refused outright (see class
+        /// summary). This is the pure check; admission goes through
+        /// <see cref="TryConsumeAuthenticatedBypass"/> for the
+        /// previously-authenticated exception so the quota is consumed
+        /// exactly once, at admit time.
         /// </summary>
         internal static bool IsRateLimited(string remoteEndPoint, DateTime utcNow) =>
-            IsRateLimited(remoteEndPoint, utcNow.Ticks / TimeSpan.TicksPerMillisecond);
+            IsRateLimited(remoteEndPoint, FailedAttemptBucket.Message,
+                utcNow.Ticks / TimeSpan.TicksPerMillisecond);
 
-        internal static bool IsRateLimited(string remoteEndPoint, long nowTick)
+        internal static bool IsRateLimited(string remoteEndPoint, long nowTick) =>
+            IsRateLimited(remoteEndPoint, FailedAttemptBucket.Message, nowTick);
+
+        internal static bool IsRateLimited(
+            string remoteEndPoint, FailedAttemptBucket bucket, long nowTick)
         {
             string ip = NormalizeIp(remoteEndPoint);
             if (ip.Length == 0)
@@ -298,16 +424,23 @@ namespace MouseWithoutBorders.Class
             lock (EntriesLock)
             {
                 PruneExpired(nowTick);
-                return Entries.TryGetValue(ip, out var entry)
-                    && entry.Count >= RateLimitThreshold
-                    && nowTick - entry.LastSeenTick < RateLimitCooldownMilliseconds;
+                if (!Entries.TryGetValue(ip, out Entry entry))
+                {
+                    return false;
+                }
+
+                List<long> failures = entry.Failures(bucket);
+                PruneWindow(failures, nowTick);
+                return failures.Count >= RateLimitThreshold
+                    && nowTick - failures[^1] < RateLimitCooldownMilliseconds;
             }
         }
 
         /// <summary>
-        /// A successful authentication clears the address's failures, so a
-        /// peer that fixed its security key is not kept out by old attempts
-        /// (beyond at most one cooldown already in progress).
+        /// A successful authentication clears the address's failures (both
+        /// buckets), so a peer that fixed its security key is not kept out
+        /// by old attempts (beyond at most one cooldown already in
+        /// progress).
         /// </summary>
         internal static void Clear(string remoteEndPoint)
         {
@@ -323,12 +456,196 @@ namespace MouseWithoutBorders.Class
             }
         }
 
+        /// <summary>
+        /// Records a successful message-socket authentication from this
+        /// address. See the bucketed overload.
+        /// </summary>
+        internal static void MarkAuthenticated(string remoteEndPoint, long nowTick) =>
+            MarkAuthenticated(remoteEndPoint, FailedAttemptBucket.Message, nowTick);
+
+        /// <summary>
+        /// Records a successful authentication from this address. Only
+        /// call this after the peer has proved the key; it is the binding
+        /// that keeps the bypass from being claimable by an address that
+        /// merely failed a lot.
+        ///
+        /// Bucket rules, so frequent clipboard authentications cannot
+        /// hollow out the rate limit or the bypass quota:
+        /// * Message socket: clears both failure buckets and (re)arms
+        ///   the bypass. Admissions already consumed inside the current
+        ///   quota window are NOT refunded -- a peer (or a shared-egress
+        ///   attacker riding its reconnect churn) re-authenticating every
+        ///   few seconds must not mint a fresh quota each time. Only
+        ///   admissions that have aged out of the window, or a previous
+        ///   authentication that had itself expired, start clean.
+        /// * Clipboard socket: clears at most the clipboard failure
+        ///   bucket. It neither arms/refreshes the bypass nor touches
+        ///   either bucket's consumed quota, and it leaves message
+        ///   failures standing.
+        /// </summary>
+        internal static void MarkAuthenticated(
+            string remoteEndPoint, FailedAttemptBucket bucket, long nowTick)
+        {
+            string ip = NormalizeIp(remoteEndPoint);
+            if (ip.Length == 0)
+            {
+                return;
+            }
+
+            lock (EntriesLock)
+            {
+                if (bucket == FailedAttemptBucket.Clipboard)
+                {
+                    if (Entries.TryGetValue(ip, out Entry failures))
+                    {
+                        failures.ClipboardFailures.Clear();
+                        if (failures.MessageFailures.Count == 0)
+                        {
+                            Entries.Remove(ip);
+                        }
+                    }
+
+                    return;
+                }
+
+                Entries.Remove(ip);
+                PruneAuthenticated(nowTick);
+                if (!Authenticated.TryGetValue(ip, out AuthenticatedEntry entry))
+                {
+                    if (Authenticated.Count >= MaxEntries)
+                    {
+                        EvictOldestAuthenticated();
+                    }
+
+                    entry = new AuthenticatedEntry();
+                    Authenticated[ip] = entry;
+                }
+
+                entry.LastAuthenticatedTick = nowTick;
+
+                // Keep admissions consumed inside the current window
+                // (both buckets): re-authentication is not a quota
+                // refund. PruneAuthenticated above already dropped an
+                // entry whose previous authentication had expired, so a
+                // genuinely fresh arm starts with empty lists.
+                PruneBypassWindow(entry.MessageBypassAdmissions, nowTick);
+                PruneBypassWindow(entry.ClipboardBypassAdmissions, nowTick);
+            }
+        }
+
+        /// <summary>
+        /// Peek for the cheap pre-admission check: true when this address
+        /// authenticated recently enough and still has bypass quota, so
+        /// the connection should not be refused before the real admission
+        /// check consumes a slot. Consumes nothing.
+        /// </summary>
+        internal static bool HasAuthenticatedBypass(string remoteEndPoint, long nowTick) =>
+            HasAuthenticatedBypass(
+                remoteEndPoint, FailedAttemptBucket.Message, nowTick);
+
+        internal static bool HasAuthenticatedBypass(
+            string remoteEndPoint, FailedAttemptBucket bucket, long nowTick)
+        {
+            string ip = NormalizeIp(remoteEndPoint);
+            if (ip.Length == 0)
+            {
+                return false;
+            }
+
+            lock (EntriesLock)
+            {
+                return TryGetBypassEntry(ip, nowTick, out AuthenticatedEntry entry)
+                    && entry.BypassAdmissions(bucket).Count
+                        < AuthenticatedBypassMaxAdmissions;
+            }
+        }
+
+        /// <summary>
+        /// Atomically consumes one bypass admission for a rate-limited
+        /// address that authenticated recently. False when the address
+        /// never authenticated, its authentication is too old, or the
+        /// quota for the current window is exhausted -- in every case the
+        /// caller refuses the connection as usual.
+        /// </summary>
+        internal static bool TryConsumeAuthenticatedBypass(
+            string remoteEndPoint, long nowTick) =>
+            TryConsumeAuthenticatedBypass(
+                remoteEndPoint, FailedAttemptBucket.Message, nowTick);
+
+        internal static bool TryConsumeAuthenticatedBypass(
+            string remoteEndPoint, FailedAttemptBucket bucket, long nowTick)
+        {
+            string ip = NormalizeIp(remoteEndPoint);
+            if (ip.Length == 0)
+            {
+                return false;
+            }
+
+            lock (EntriesLock)
+            {
+                List<long> admissions = null;
+                if (!TryGetBypassEntry(ip, nowTick, out AuthenticatedEntry entry)
+                    || (admissions = entry.BypassAdmissions(bucket)).Count
+                        >= AuthenticatedBypassMaxAdmissions)
+                {
+                    return false;
+                }
+
+                admissions.Add(nowTick);
+                return true;
+            }
+        }
+
+        // Caller holds EntriesLock. Prunes the quota window and reports
+        // the entry only while the authentication is still fresh.
+        private static bool TryGetBypassEntry(
+            string ip, long nowTick, out AuthenticatedEntry entry)
+        {
+            if (!Authenticated.TryGetValue(ip, out entry))
+            {
+                return false;
+            }
+
+            if (nowTick - entry.LastAuthenticatedTick
+                > AuthenticatedBypassLifetimeMilliseconds)
+            {
+                Authenticated.Remove(ip);
+                entry = null;
+                return false;
+            }
+
+            PruneBypassWindow(entry.MessageBypassAdmissions, nowTick);
+            PruneBypassWindow(entry.ClipboardBypassAdmissions, nowTick);
+            return true;
+        }
+
+        // Caller holds EntriesLock.
+        private static void PruneBypassWindow(List<long> admissions, long nowTick) =>
+            admissions.RemoveAll(
+                tick => nowTick - tick >= AuthenticatedBypassWindowMilliseconds);
+
+        // Drops failures that have aged out of the sliding window and
+        // caps what is stored. Caller holds EntriesLock.
+        private static void PruneWindow(List<long> failures, long nowTick)
+        {
+            failures.RemoveAll(
+                tick => nowTick - tick >= FailureWindowMilliseconds);
+            if (failures.Count > MaxStoredFailuresPerBucket)
+            {
+                failures.RemoveRange(
+                    0, failures.Count - MaxStoredFailuresPerBucket);
+            }
+        }
+
         private static void PruneExpired(long nowTick)
         {
             List<string> expired = null;
             foreach (var pair in Entries)
             {
-                if (nowTick - pair.Value.LastSeenTick > EntryLifetimeMilliseconds)
+                PruneWindow(pair.Value.MessageFailures, nowTick);
+                PruneWindow(pair.Value.ClipboardFailures, nowTick);
+                if (pair.Value.MessageFailures.Count == 0
+                    && pair.Value.ClipboardFailures.Count == 0)
                 {
                     (expired ??= new List<string>()).Add(pair.Key);
                 }
@@ -339,6 +656,27 @@ namespace MouseWithoutBorders.Class
                 foreach (string ip in expired)
                 {
                     Entries.Remove(ip);
+                }
+            }
+        }
+
+        private static void PruneAuthenticated(long nowTick)
+        {
+            List<string> expired = null;
+            foreach (var pair in Authenticated)
+            {
+                if (nowTick - pair.Value.LastAuthenticatedTick
+                    > AuthenticatedBypassLifetimeMilliseconds)
+                {
+                    (expired ??= new List<string>()).Add(pair.Key);
+                }
+            }
+
+            if (expired != null)
+            {
+                foreach (string ip in expired)
+                {
+                    Authenticated.Remove(ip);
                 }
             }
         }
@@ -359,6 +697,25 @@ namespace MouseWithoutBorders.Class
             if (oldestIp != null)
             {
                 Entries.Remove(oldestIp);
+            }
+        }
+
+        private static void EvictOldestAuthenticated()
+        {
+            string oldestIp = null;
+            long oldest = long.MaxValue;
+            foreach (var pair in Authenticated)
+            {
+                if (pair.Value.LastAuthenticatedTick < oldest)
+                {
+                    oldest = pair.Value.LastAuthenticatedTick;
+                    oldestIp = pair.Key;
+                }
+            }
+
+            if (oldestIp != null)
+            {
+                Authenticated.Remove(oldestIp);
             }
         }
     }
@@ -650,8 +1007,284 @@ namespace MouseWithoutBorders.Class
         private TcpServer skClipboardServer;
         private TcpServer skMessageServer;
         internal object TcpSocketsLock = new();
-        internal static bool InvalidKeyFound;
-        internal static bool InvalidKeyFoundOnClientSocket;
+
+        // Key-mismatch state, split in two on purpose:
+        //
+        // * InvalidKeyFound is the notification latch (tray warning in
+        //   frmScreen, setup status). Any invalid-key socket sets it; a
+        //   successful authentication or an explicit user reset (key
+        //   change, reconnect, setup) clears it. Its semantics are
+        //   unchanged.
+        // * The outbound block is separate and much narrower: only a
+        //   failed *outbound* (client) socket blocks further outbound
+        //   attempts, only to that machine, and only for
+        //   InvalidKeyOutboundBlockMilliseconds. Previously the single
+        //   latch blocked all outbound reconnects indefinitely, so one
+        //   inbound wrong-key/garbage connection -- or a peer that later
+        //   fixed its key while inbound was firewalled -- left this
+        //   machine never dialling out again until a manual reset. An
+        //   inbound failure now never blocks outbound at all (the
+        //   outbound attempt either succeeds, clearing the latch, or
+        //   fails as a client socket and starts the timed block), and
+        //   the timed block still paces retries to a genuinely
+        //   mismatched peer to about one attempt a minute so this
+        //   machine does not trip the peer's own rate limiter.
+        internal const long InvalidKeyOutboundBlockMilliseconds = 60_000;
+
+        private static readonly object InvalidKeyLock = new();
+        private static bool invalidKeyFound;
+        private static bool invalidKeyFoundOnClientSocket;
+        private static string invalidKeyClientMachineName = string.Empty;
+
+        // Monotonic episode counter: incremented on every
+        // NoteInvalidKey (and on a direct InvalidKeyFound = true), never
+        // reset. Lets a caller that decided the latch looks stale from
+        // evidence sampled earlier clear it only if no newer invalid-key
+        // episode landed meanwhile (see TryClearInvalidKeyFound).
+        private static long invalidKeyGeneration;
+
+        // Monotonic tick of the most recent NoteInvalidKey; 0 = none yet.
+        private static long lastInvalidKeyTick;
+
+        // Machine name (case-insensitive) -> monotonic tick the outbound
+        // block expires. The empty key is a global block, used only when
+        // a client socket somehow has no machine name.
+        private static readonly Dictionary<string, long> InvalidKeyOutboundBlocks =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        internal static bool InvalidKeyFound
+        {
+            get
+            {
+                lock (InvalidKeyLock)
+                {
+                    return invalidKeyFound;
+                }
+            }
+
+            set
+            {
+                lock (InvalidKeyLock)
+                {
+                    invalidKeyFound = value;
+                    if (value)
+                    {
+                        // A direct raise is a new episode for
+                        // compare-and-clear purposes, like NoteInvalidKey.
+                        invalidKeyGeneration++;
+                        lastInvalidKeyTick = Environment.TickCount64;
+                    }
+                    else
+                    {
+                        // Explicit reset (key change / user reconnect /
+                        // setup): every outbound block goes too, so the
+                        // retry the user just asked for is not delayed by
+                        // a block from before the fix.
+                        invalidKeyFoundOnClientSocket = false;
+                        invalidKeyClientMachineName = string.Empty;
+                        InvalidKeyOutboundBlocks.Clear();
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Current invalid-key episode generation. Sample this BEFORE
+        /// reading whatever evidence a stale-clear decision rests on,
+        /// then pass it to <see cref="TryClearInvalidKeyFound"/>.
+        /// </summary>
+        public static long InvalidKeyGeneration
+        {
+            get
+            {
+                lock (InvalidKeyLock)
+                {
+                    return invalidKeyGeneration;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Monotonic tick (Environment.TickCount64 scale) of the most
+        /// recent invalid-key note; 0 when none has been recorded.
+        /// </summary>
+        public static long LastInvalidKeyTick
+        {
+            get
+            {
+                lock (InvalidKeyLock)
+                {
+                    return lastInvalidKeyTick;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Compare-and-clear for stale-latch expiry: clears the
+        /// notification latch, the client-socket flag and every outbound
+        /// block (exactly like assigning InvalidKeyFound = false) only
+        /// when the latch is still raised AND no invalid-key episode has
+        /// been noted since <paramref name="expectedGeneration"/> was
+        /// sampled. Returns false -- clearing nothing -- when a newer
+        /// episode landed after the caller's evidence was read, so a
+        /// fresh mismatch is never wiped by a decision made on stale
+        /// evidence.
+        /// </summary>
+        public static bool TryClearInvalidKeyFound(long expectedGeneration)
+        {
+            lock (InvalidKeyLock)
+            {
+                if (!invalidKeyFound
+                    || invalidKeyGeneration != expectedGeneration)
+                {
+                    return false;
+                }
+
+                invalidKeyFound = false;
+                invalidKeyFoundOnClientSocket = false;
+                invalidKeyClientMachineName = string.Empty;
+                InvalidKeyOutboundBlocks.Clear();
+                return true;
+            }
+        }
+
+        internal static bool InvalidKeyFoundOnClientSocket
+        {
+            get
+            {
+                lock (InvalidKeyLock)
+                {
+                    return invalidKeyFoundOnClientSocket;
+                }
+            }
+
+            set
+            {
+                lock (InvalidKeyLock)
+                {
+                    invalidKeyFoundOnClientSocket = value;
+                    if (!value)
+                    {
+                        invalidKeyClientMachineName = string.Empty;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Records an invalid-key socket. Always raises the notification
+        /// latch; only a client (outbound) socket also blocks outbound
+        /// retries, per machine and for a bounded time.
+        /// </summary>
+        internal static void NoteInvalidKey(
+            bool isClient, string machineName, long nowTick)
+        {
+            lock (InvalidKeyLock)
+            {
+                invalidKeyFound = true;
+                invalidKeyGeneration++;
+                lastInvalidKeyTick = nowTick;
+                if (!isClient)
+                {
+                    return;
+                }
+
+                invalidKeyFoundOnClientSocket = true;
+                invalidKeyClientMachineName = machineName ?? string.Empty;
+                PruneInvalidKeyBlocks(nowTick);
+                if (InvalidKeyOutboundBlocks.Count >= 16
+                    && !InvalidKeyOutboundBlocks.ContainsKey(
+                        invalidKeyClientMachineName))
+                {
+                    // Bounded even if names are somehow attacker-chosen:
+                    // drop the block expiring soonest.
+                    string soonest = null;
+                    long soonestExpiry = long.MaxValue;
+                    foreach (var pair in InvalidKeyOutboundBlocks)
+                    {
+                        if (pair.Value < soonestExpiry)
+                        {
+                            soonestExpiry = pair.Value;
+                            soonest = pair.Key;
+                        }
+                    }
+
+                    if (soonest != null)
+                    {
+                        InvalidKeyOutboundBlocks.Remove(soonest);
+                    }
+                }
+
+                InvalidKeyOutboundBlocks[invalidKeyClientMachineName] =
+                    nowTick + InvalidKeyOutboundBlockMilliseconds;
+            }
+        }
+
+        /// <summary>
+        /// True while outbound attempts to <paramref name="machineName"/>
+        /// are paced by a recent outbound invalid-key failure. Inbound
+        /// failures never make this true, and it always expires.
+        /// </summary>
+        internal static bool IsOutboundBlockedByInvalidKey(
+            string machineName, long nowTick)
+        {
+            lock (InvalidKeyLock)
+            {
+                PruneInvalidKeyBlocks(nowTick);
+                return InvalidKeyOutboundBlocks.ContainsKey(string.Empty)
+                    || (!string.IsNullOrEmpty(machineName)
+                        && InvalidKeyOutboundBlocks.ContainsKey(machineName));
+            }
+        }
+
+        /// <summary>
+        /// A machine authenticated: clear the notification latch and that
+        /// machine's outbound block. Other machines' blocks stay -- one
+        /// peer reconnecting (desktop switch) must not un-pace retries
+        /// to a different, still-mismatched peer.
+        /// </summary>
+        internal static void NoteInvalidKeyResolved(string machineName)
+        {
+            lock (InvalidKeyLock)
+            {
+                invalidKeyFound = false;
+                if (!string.IsNullOrEmpty(machineName))
+                {
+                    InvalidKeyOutboundBlocks.Remove(machineName);
+                }
+
+                InvalidKeyOutboundBlocks.Remove(string.Empty);
+                if (string.IsNullOrEmpty(invalidKeyClientMachineName)
+                    || string.Equals(
+                        invalidKeyClientMachineName, machineName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    invalidKeyFoundOnClientSocket = false;
+                    invalidKeyClientMachineName = string.Empty;
+                }
+            }
+        }
+
+        // Caller holds InvalidKeyLock.
+        private static void PruneInvalidKeyBlocks(long nowTick)
+        {
+            List<string> expired = null;
+            foreach (var pair in InvalidKeyOutboundBlocks)
+            {
+                if (nowTick >= pair.Value)
+                {
+                    (expired ??= new List<string>()).Add(pair.Key);
+                }
+            }
+
+            if (expired != null)
+            {
+                foreach (string name in expired)
+                {
+                    InvalidKeyOutboundBlocks.Remove(name);
+                }
+            }
+        }
 
         internal const int CONNECT_TIMEOUT = 60000;
 
@@ -675,7 +1308,9 @@ namespace MouseWithoutBorders.Class
         // flood cannot flood the log either.
         private static int unauthenticatedRejections;
 
-        internal static bool TryAdmitUnauthenticated(Socket socket, out IDisposable lease)
+        internal static bool TryAdmitUnauthenticated(
+            Socket socket, out IDisposable lease,
+            FailedAttemptBucket bucket = FailedAttemptBucket.Message)
         {
             lease = null;
             string remoteEndPoint;
@@ -689,15 +1324,28 @@ namespace MouseWithoutBorders.Class
                 return false;
             }
 
-            if (FailedAttemptTracker.IsRateLimited(remoteEndPoint, Environment.TickCount64))
-            {
-                LogUnauthenticatedRejection(remoteEndPoint, "rate-limited after repeated invalid handshakes");
-                return false;
-            }
-
+            // Gate first: a bypass slot must not be burned by a
+            // connection the concurrency gate then refuses. Acquiring
+            // and immediately releasing for a rate-limited address holds
+            // no slot beyond this synchronous check.
             if (!UnauthenticatedConnectionGate.TryAcquire(remoteEndPoint, out lease))
             {
                 LogUnauthenticatedRejection(remoteEndPoint, "too many concurrent unauthenticated connections");
+                return false;
+            }
+
+            long nowTick = Environment.TickCount64;
+            if (FailedAttemptTracker.IsRateLimited(remoteEndPoint, bucket, nowTick)
+                && !FailedAttemptTracker.TryConsumeAuthenticatedBypass(
+                    remoteEndPoint, bucket, nowTick))
+            {
+                // Rate-limited, and either this address never
+                // authenticated recently or its bypass quota is spent.
+                // The quota is consumed here, exactly once, so the cheap
+                // pre-check cannot burn it.
+                lease.Dispose();
+                lease = null;
+                LogUnauthenticatedRejection(remoteEndPoint, "rate-limited after repeated invalid handshakes");
                 return false;
             }
 
@@ -707,12 +1355,22 @@ namespace MouseWithoutBorders.Class
         // Cheap pre-check used before the reverse-DNS lookup: a rate-limited
         // address is refused immediately, without a lookup or a gate slot.
         // TryAdmitUnauthenticated re-checks when the slot is taken.
-        internal static bool IsRateLimitedRemote(Socket socket)
+        internal static bool IsRateLimitedRemote(
+            Socket socket,
+            FailedAttemptBucket bucket = FailedAttemptBucket.Message)
         {
             try
             {
                 string remoteEndPoint = socket.RemoteEndPoint?.ToString() ?? string.Empty;
-                return FailedAttemptTracker.IsRateLimited(remoteEndPoint, Environment.TickCount64);
+                long nowTick = Environment.TickCount64;
+
+                // Peek only: a previously-authenticated address with
+                // quota left passes the pre-check, and
+                // TryAdmitUnauthenticated consumes the slot atomically.
+                return FailedAttemptTracker.IsRateLimited(
+                        remoteEndPoint, bucket, nowTick)
+                    && !FailedAttemptTracker.HasAuthenticatedBypass(
+                        remoteEndPoint, bucket, nowTick);
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException
                 or InvalidOperationException)
@@ -741,8 +1399,16 @@ namespace MouseWithoutBorders.Class
                 return 0;
             }
 
+            // Clipboard failures bucket separately from message failures
+            // (see FailedAttemptTracker): one desktop switch dropping
+            // both sockets must not double-count toward either limit.
+            FailedAttemptBucket bucket =
+                kind == UnauthenticatedFailureKind.ClipboardHandshake
+                    ? FailedAttemptBucket.Clipboard
+                    : FailedAttemptBucket.Message;
             int failedAttempts = FailedAttemptTracker.Record(
-                remoteEndPoint, nowTick == 0 ? Environment.TickCount64 : nowTick);
+                remoteEndPoint, bucket,
+                nowTick == 0 ? Environment.TickCount64 : nowTick);
             if (UnauthenticatedFailurePolicy.ShouldLogConnectionLimit(failedAttempts))
             {
                 Logger.Log($"Too many invalid connection attempts from "
@@ -1496,15 +2162,28 @@ namespace MouseWithoutBorders.Class
             t.Start();
         }
 
-        private bool StillMissing(string name) => ReferenceEquals(Common.Sk, this) && !InvalidKeyFound &&
+        // Only this machine's timed outbound invalid-key block paces the
+        // retry; the notification latch (which an inbound garbage
+        // connection can set) must not stop outbound reconnects.
+        private bool StillMissing(string name) => ReferenceEquals(Common.Sk, this) &&
+            !IsOutboundBlockedByInvalidKey(name, Environment.TickCount64) &&
             MachineStuff.InMachineMatrix(name) && !string.Equals(name, Common.MachineName, StringComparison.OrdinalIgnoreCase) &&
             !Hub.Active.Any(l => l.Alive && string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase));
 
         internal void RetryLostPeers()
         {
-            if (InvalidKeyFound || !ReferenceEquals(Common.Sk, this)) return;
+            if (!ReferenceEquals(Common.Sk, this)) return;
             foreach (string name in Hub.Retries.Due(Environment.TickCount64))
             {
+                // Paced by the timed invalid-key block: keep the retry
+                // (Due already rescheduled it) instead of forgetting the
+                // peer, so it is dialled again once the block expires.
+                if (IsOutboundBlockedByInvalidKey(
+                        name, Environment.TickCount64))
+                {
+                    continue;
+                }
+
                 if (!StillMissing(name))
                 {
                     Hub.Retries.Forget(name);
@@ -1526,11 +2205,6 @@ namespace MouseWithoutBorders.Class
 
         internal void UpdateTCPClients()
         {
-            if (InvalidKeyFound)
-            {
-                return;
-            }
-
             Logger.LogDebug("!!!!! UpdateTCPClients !!!!!");
 
             try
@@ -1552,6 +2226,18 @@ namespace MouseWithoutBorders.Class
                             if (found)
                             {
                                 Logger.LogDebug(machineName + " is already connected! ^^^^^^^^^^^^^^^^^^^^^");
+                                continue;
+                            }
+
+                            // Per-machine pacing only: a mismatched peer
+                            // must not stop dialling the others, and the
+                            // block expires so a peer that fixed its key
+                            // is retried without a manual reset.
+                            if (IsOutboundBlockedByInvalidKey(
+                                    machineName, Environment.TickCount64))
+                            {
+                                Logger.LogDebug(machineName
+                                    + " outbound retry paced after invalid key.");
                                 continue;
                             }
 
@@ -1619,13 +2305,131 @@ namespace MouseWithoutBorders.Class
             }
         }
 
+        /// <summary>
+        /// One outbound handshake at a time per machine. StartNewTcpClient
+        /// dials every resolved address in parallel (TCP connect carries
+        /// no key material, so that stays parallel), but the handshake
+        /// itself -- the part that presents the key -- is claimed here:
+        /// without it, N addresses all handshake concurrently with a
+        /// wrong key before the first failure can set the outbound
+        /// block, burning the peer's rate-limit budget N at a time.
+        /// Waiters re-check the invalid-key block and the
+        /// already-connected state while waiting, so a holder that
+        /// authenticated or proved the key wrong releases them without
+        /// another handshake. Claims carry a lease so a wedged holder
+        /// cannot block dialling forever, and a claim id so a holder
+        /// whose lease was taken over cannot release its successor.
+        /// </summary>
+        internal static class OutboundHandshakeGate
+        {
+            // Above the 30s handshake deadline: a live handshake always
+            // resolves (auth, invalid key, watchdog) inside the lease,
+            // and a connected holder's waiters exit via the
+            // already-connected check long before it expires.
+            internal const long LeaseMilliseconds = 45_000;
+
+            private static readonly object GateLock = new();
+            private static readonly Dictionary<string, (long Id, long ExpiryTick)>
+                Claims = new(StringComparer.OrdinalIgnoreCase);
+            private static long nextClaimId;
+
+            internal static bool TryClaim(
+                string machineName, long nowTick, out long claimId)
+            {
+                claimId = 0;
+                if (string.IsNullOrEmpty(machineName))
+                {
+                    return true;
+                }
+
+                lock (GateLock)
+                {
+                    if (Claims.TryGetValue(machineName, out var claim)
+                        && nowTick < claim.ExpiryTick)
+                    {
+                        return false;
+                    }
+
+                    if (Claims.Count >= 64)
+                    {
+                        // Names come from the machine matrix, but stay
+                        // bounded even if that ever changes.
+                        var expired = new List<string>();
+                        foreach (var pair in Claims)
+                        {
+                            if (nowTick >= pair.Value.ExpiryTick)
+                            {
+                                expired.Add(pair.Key);
+                            }
+                        }
+
+                        foreach (string name in expired)
+                        {
+                            Claims.Remove(name);
+                        }
+                    }
+
+                    claimId = ++nextClaimId;
+                    Claims[machineName] = (claimId, nowTick + LeaseMilliseconds);
+                    return true;
+                }
+            }
+
+            internal static void Release(string machineName, long claimId)
+            {
+                if (string.IsNullOrEmpty(machineName) || claimId == 0)
+                {
+                    return;
+                }
+
+                lock (GateLock)
+                {
+                    if (Claims.TryGetValue(machineName, out var claim)
+                        && claim.Id == claimId)
+                    {
+                        Claims.Remove(machineName);
+                    }
+                }
+            }
+
+            internal static void ResetForTests()
+            {
+                lock (GateLock)
+                {
+                    Claims.Clear();
+                }
+            }
+        }
+
         internal void StartNewTcpClient(string machineName, bool recovering = false)
         {
+            if (IsOutboundBlockedByInvalidKey(
+                    machineName, Environment.TickCount64))
+            {
+                Logger.LogDebug(machineName
+                    + " outbound attempt paced after invalid key.");
+                return;
+            }
+
             void ClientThread(object obj)
             {
                 // SuppressFlow fixes an issue on service mode, where the helper process can't get enough permissions to be started again.
                 // More details can be found on: https://github.com/microsoft/PowerToys/pull/36892
                 using var asyncFlowControl = ExecutionContext.SuppressFlow();
+
+                // The entry check in StartNewTcpClient is not enough:
+                // this thread may start (and DNS may take) long after
+                // it, and a parallel attempt may have proved the key
+                // wrong meanwhile. Re-check before dialling anything,
+                // and again before spawning each per-address thread
+                // below.
+                if (IsOutboundBlockedByInvalidKey(
+                        machineName, Environment.TickCount64))
+                {
+                    Logger.LogDebug(machineName
+                        + " outbound attempt paced after invalid key.");
+                    return;
+                }
 
                 IPHostEntry host;
                 bool useName2IP = false;
@@ -1652,6 +2456,14 @@ namespace MouseWithoutBorders.Class
 
                     foreach (IPAddress vip in validatedAddresses)
                     {
+                        if (IsOutboundBlockedByInvalidKey(
+                                machineName, Environment.TickCount64))
+                        {
+                            Logger.LogDebug(machineName
+                                + " outbound attempt paced after invalid key.");
+                            break;
+                        }
+
                         StartNewTcpClientThread(machineName, vip, recovering);
                     }
 
@@ -1751,6 +2563,17 @@ namespace MouseWithoutBorders.Class
 
                     foreach (IPAddress ip in validatedAddresses)
                     {
+                        // DNS/reverse lookups above can take seconds; a
+                        // parallel attempt may have set the block since
+                        // the entry check.
+                        if (IsOutboundBlockedByInvalidKey(
+                                machineName, Environment.TickCount64))
+                        {
+                            Logger.LogDebug(machineName
+                                + " outbound attempt paced after invalid key.");
+                            break;
+                        }
+
                         StartNewTcpClientThread(machineName, ip, recovering);
                     }
                 }
@@ -1816,6 +2639,18 @@ namespace MouseWithoutBorders.Class
                 try
                 {
                     if (recovering && !StillMissing(machineName)) return;
+
+                    // Non-recovering attempts are not covered by
+                    // StillMissing: never dial a machine whose key a
+                    // parallel attempt just proved wrong.
+                    if (IsOutboundBlockedByInvalidKey(
+                            machineName, Environment.TickCount64))
+                    {
+                        Logger.LogDebug(machineName
+                            + " outbound attempt paced after invalid key.");
+                        return;
+                    }
+
                     tcpClient = new TcpClient(AddressFamily.InterNetworkV6);
                     tcpClient.Client.DualMode = true;
 
@@ -1846,6 +2681,19 @@ namespace MouseWithoutBorders.Class
                     {
                         if (recovering && !StillMissing(machineName))
                         {
+                            UpdateTcpSockets(tcp, SocketStatus.NA);
+                            return;
+                        }
+
+                        // The connect retry loop can run for
+                        // CONNECT_TIMEOUT/2; stop hammering as soon as
+                        // a parallel address proves the key wrong
+                        // instead of only checking at entry.
+                        if (IsOutboundBlockedByInvalidKey(
+                                machineName, Environment.TickCount64))
+                        {
+                            Logger.LogDebug(machineName
+                                + " outbound retry paced after invalid key.");
                             UpdateTcpSockets(tcp, SocketStatus.NA);
                             return;
                         }
@@ -1896,7 +2744,63 @@ namespace MouseWithoutBorders.Class
                         UpdateTcpSockets(tcp, SocketStatus.NA);
                         return;
                     }
-                    MainTCPRoutine(tcp, machineName, true);
+
+                    // Serialize the key-presenting handshake per machine
+                    // (see OutboundHandshakeGate): other addresses wait
+                    // here, re-checking the block/connected state, so a
+                    // wrong key is presented once, not once per address
+                    // concurrently.
+                    long handshakeClaim = 0;
+                    long claimDeadline =
+                        Environment.TickCount64 + CONNECT_TIMEOUT / 2;
+                    while (true)
+                    {
+                        if (IsOutboundBlockedByInvalidKey(
+                                machineName, Environment.TickCount64)
+                            || Common.IsConnectedByAClientSocketTo(machineName))
+                        {
+                            UpdateTcpSockets(tcp, SocketStatus.NA);
+                            return;
+                        }
+
+                        if (OutboundHandshakeGate.TryClaim(
+                                machineName, Environment.TickCount64,
+                                out handshakeClaim))
+                        {
+                            break;
+                        }
+
+                        if (Environment.TickCount64 >= claimDeadline)
+                        {
+                            Logger.LogDebug(machineName
+                                + " outbound handshake claim timed out.");
+                            UpdateTcpSockets(tcp, SocketStatus.NA);
+                            return;
+                        }
+
+                        Thread.Sleep(200);
+                    }
+
+                    try
+                    {
+                        // The block may have landed between the claim
+                        // and here (a reverse/inbound episode does not
+                        // block, but a just-finished parallel client
+                        // handshake does).
+                        if (IsOutboundBlockedByInvalidKey(
+                                machineName, Environment.TickCount64))
+                        {
+                            UpdateTcpSockets(tcp, SocketStatus.NA);
+                            return;
+                        }
+
+                        MainTCPRoutine(tcp, machineName, true);
+                    }
+                    finally
+                    {
+                        OutboundHandshakeGate.Release(
+                            machineName, handshakeClaim);
+                    }
                 }
                 catch (ObjectDisposedException e)
                 {
@@ -2235,8 +3139,9 @@ namespace MouseWithoutBorders.Class
                                     try { currentSocket.ReceiveTimeout = 0; }
                                     catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
                                     unauthenticatedLease?.Dispose();
-                                    FailedAttemptTracker.Clear(remoteEndPoint);
-                                    InvalidKeyFound = false;
+                                    FailedAttemptTracker.MarkAuthenticated(
+                                        remoteEndPoint, Environment.TickCount64);
+                                    NoteInvalidKeyResolved(remoteMachine);
                                     currentTcp.MachineId = (uint)remoteID;
                                     currentTcp.Status = SocketStatus.Connected;
                                     UpdateTcpSockets(currentTcp, SocketStatus.Connected);
@@ -2443,10 +3348,12 @@ namespace MouseWithoutBorders.Class
                 }
 
                 // Same unauthenticated admission as the message socket:
-                // rate limit + shared concurrency gate, before spawning a
-                // task. The clipboard handshake itself has an absolute
-                // deadline (Clipboard.ShakeHand).
-                if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+                // rate limit (clipboard bucket, so clipboard churn cannot
+                // lock out the message socket) + shared concurrency gate,
+                // before spawning a task. The clipboard handshake itself
+                // has an absolute deadline (Clipboard.ShakeHand).
+                if (!TryAdmitUnauthenticated(
+                        s, out IDisposable lease, FailedAttemptBucket.Clipboard))
                 {
                     try { s.Close(); } catch (Exception) { /* Already gone. */ }
                     continue;
@@ -2483,6 +3390,7 @@ namespace MouseWithoutBorders.Class
             using IDisposable leaseGuard = unauthenticatedLease;
             string acceptedEndPoint = string.Empty;
             bool handShaken = false;
+            bool failureRecorded = false;
             try
             {
                 string remoteEndPoint = s.RemoteEndPoint.ToString();
@@ -2498,13 +3406,14 @@ namespace MouseWithoutBorders.Class
 
                 if (!handShaken)
                 {
-                    // Clipboard handshake failures count toward the same
-                    // rate limit as message-socket failures; otherwise the
+                    // Clipboard handshake failures count toward the
+                    // clipboard bucket of the rate limit; otherwise the
                     // clipboard port is an uncounted guessing oracle. The
                     // exception is a header that decrypted with the shared
                     // key but arrived while no trusted main connection to
                     // that machine is active: counting it locked out a
                     // legitimate peer whose main socket was reconnecting.
+                    failureRecorded = true;
                     _ = RecordUnauthenticatedFailure(
                         acceptedEndPoint,
                         noTrustedMainConnection
@@ -2517,7 +3426,13 @@ namespace MouseWithoutBorders.Class
                 else
                 {
                     unauthenticatedLease?.Dispose();
-                    FailedAttemptTracker.Clear(acceptedEndPoint);
+                    // Clipboard bucket: clears at most clipboard failures;
+                    // it must not arm/refresh the bypass or refund quota
+                    // (clipboard connections authenticate far more often
+                    // than the main socket).
+                    FailedAttemptTracker.MarkAuthenticated(
+                        acceptedEndPoint, FailedAttemptBucket.Clipboard,
+                        Environment.TickCount64);
                     Logger.LogDebug($"{nameof(SendOrReceiveClipboardData)}: Clipboard connection accepted: " + remoteEndPoint);
                     Common.SetToggleIcon(new int[Common.TOGGLE_ICONS_SIZE] { Common.ICON_SMALL_CLIPBOARD, -1, -1, -1 });
                 }
@@ -2541,7 +3456,10 @@ namespace MouseWithoutBorders.Class
             }
             catch (Exception e)
             {
-                if (!handShaken)
+                // Exactly one count per connection: if the failure above
+                // was already recorded and only the close threw, the
+                // catch must not count the same attempt twice.
+                if (!handShaken && !failureRecorded)
                 {
                     _ = RecordUnauthenticatedFailure(
                         acceptedEndPoint, UnauthenticatedFailureKind.ClipboardHandshake);
@@ -2598,7 +3516,7 @@ namespace MouseWithoutBorders.Class
                     FileTransferEngine.ChunkSize, FileOptions.SequentialScan);
                 transfer = new FileTransferSession(fileName, source.Length, sending: true, s) { Peer = peer };
                 FileTransferForm.ShowTransfer(transfer);
-                s.SendTimeout = 30000;
+                s.SendTimeout = Clipboard.PayloadIdleTimeoutMilliseconds;
                 s.SendBufferSize = FileTransferEngine.ChunkSize;
                 byte[] header = TransferHeader.EncodeFile(source.Length, fileName);
                 ecStream.Write(header, 0, header.Length);
@@ -2753,11 +3671,15 @@ namespace MouseWithoutBorders.Class
         {
             if (status == SocketStatus.InvalidKey)
             {
-                InvalidKeyFound = true;
+                // Notification latch always; outbound block only for a
+                // client socket, per machine and timed (see
+                // NoteInvalidKey). Unrelated socket updates must not
+                // clear InvalidKeyFoundOnClientSocket -- the setup flow
+                // polls it while other sockets churn.
+                NoteInvalidKey(
+                    tcp.IsClient, tcp.MachineName, Environment.TickCount64);
                 Hub.ReportFailure(tcp.MachineName, ConnectionActivity.KeyMismatch);
             }
-
-            InvalidKeyFoundOnClientSocket = tcp.IsClient && InvalidKeyFound;
 
             try
             {

@@ -15,6 +15,9 @@ namespace MouseWithoutBorders;
 
 internal partial class FrmMatrix
 {
+    // Alt+D, never Alt+1: digits belong to the tab mnemonics.
+    internal const string NumberSwitchCaption = "1-4 (&D)";
+
     private Label receivingFolderPath;
     private CheckBox automaticTransferClose;
     private CheckBox installationStartup;
@@ -386,13 +389,16 @@ internal partial class FrmMatrix
             var shortcuts = new SettingsStack(compact: true);
             labelSwitchBetweenMachine.Text = "Switch PCs, Ctrl+Alt:"; labelSwitchBetweenMachine.AutoSize = true; labelSwitchBetweenMachine.ResetFont();
             // Short range captions instead of "&F1, F2, F3, F4" /
-            // "&1, 2, 3, 4": with the long forms the master switch and
-            // the switch-PC row cannot share one line at 200% text
+            // "1, 2, 3, 4 (&D)": with the long forms the master switch
+            // and the switch-PC row cannot share one line at 200% text
             // scaling, and the extra row is what pushed Other Options
             // past the working-area-clamped page height. The tooltip
-            // still spells out the exact keys. Mnemonics are kept.
+            // still spells out the exact keys. The number radio's
+            // mnemonic is D (for digits), not 1: Alt+1..Alt+9 are the
+            // tab mnemonics, and the tab handler ate Alt+1 before the
+            // radio ever saw it.
             radioButtonF1.Text = "&F1-F4";
-            radioButtonNum.Text = "&1-4";
+            radioButtonNum.Text = NumberSwitchCaption;
             foreach (var control in new Control[] { labelSwitchBetweenMachine, radioButtonF1, radioButtonNum, radioButtonDisable })
             {
                 control.ResetFont();

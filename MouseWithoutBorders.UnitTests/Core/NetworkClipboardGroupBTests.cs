@@ -78,12 +78,14 @@ public sealed class NetworkClipboardGroupBTests
         {
             long now = 10_000_000;
             string endpoint = "192.0.2.44:51000";
+            // Message-bucket kinds only: ClipboardHandshake failures count in
+            // their own bucket since 1.3.5 (desktop switching must not
+            // double-count), covered by Review135GroupBTests.
             var kinds = new[]
             {
                 UnauthenticatedFailureKind.InvalidKey,
                 UnauthenticatedFailureKind.Timeout,
                 UnauthenticatedFailureKind.Error,
-                UnauthenticatedFailureKind.ClipboardHandshake,
                 UnauthenticatedFailureKind.UnexpectedPackage,
                 UnauthenticatedFailureKind.ConnectionFailed,
             };

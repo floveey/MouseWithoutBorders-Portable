@@ -1,4 +1,4 @@
-// Copyright (c) Microsoft Corporation
+﻿// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -242,10 +242,32 @@ namespace MouseWithoutBorders
         private bool HasUnsavedIpMappings =>
             IpMappingsEdited(ipMappingsSnapshot, textBoxMachineName2IP.Text, textBoxMachineName2IP.Enabled);
 
+        // Matrix/key/row-mode edits only, deliberately excluding IP
+        // mappings: the two are protected independently when a remote
+        // settings change arrives (see HelperTimer_Tick). Folding IP
+        // mappings in here made an IP-only edit look like a layout/key
+        // edit, so the remote layout/key was "preserved" from the stale
+        // local UI and Apply later overwrote the newer remote values.
+        internal static bool MatrixOrKeyEdited(string appliedSnapshot, string currentState) =>
+            appliedSnapshot != null &&
+            !string.Equals(appliedSnapshot, currentState, StringComparison.Ordinal);
+
+        internal static bool PreserveLocalMatrixEdits(
+            bool formShown, string appliedSnapshot, string currentState) =>
+            formShown && MatrixOrKeyEdited(appliedSnapshot, currentState);
+
+        // Everything the close confirmation and dirty marker care
+        // about, IP mappings included.
+        internal static bool AnyUnsavedEdits(
+            bool formShown, string appliedSnapshot, string currentState, bool ipMappingsEdited) =>
+            formShown && (MatrixOrKeyEdited(appliedSnapshot, currentState) || ipMappingsEdited);
+
+        private bool HasUnsavedMatrixOrKeyChanges =>
+            PreserveLocalMatrixEdits(formShown, appliedStateSnapshot, CurrentEditableState());
+
         private bool HasUnsavedChanges =>
-            formShown && ((appliedStateSnapshot != null &&
-            !string.Equals(appliedStateSnapshot, CurrentEditableState(), StringComparison.Ordinal)) ||
-            HasUnsavedIpMappings);
+            AnyUnsavedEdits(
+                formShown, appliedStateSnapshot, CurrentEditableState(), HasUnsavedIpMappings);
 
         private void CaptureAppliedState() => appliedStateSnapshot = CurrentEditableState();
 
@@ -816,7 +838,11 @@ namespace MouseWithoutBorders
             if (Setting.Values.Changed)
             {
                 Setting.Values.Changed = false;
-                bool preserveLocalEdits = HasUnsavedChanges;
+                // Only unapplied matrix/key/row-mode edits are preserved
+                // against the remote change; an IP-mapping edit alone
+                // must not block the remote layout/key (the IP editor
+                // is protected separately below).
+                bool preserveLocalEdits = HasUnsavedMatrixOrKeyChanges;
                 var localTiles = preserveLocalEdits ? CaptureTiles() : null;
                 bool localTwoRow = checkBoxTwoRow.Checked;
                 matrixOneRow = Setting.Values.MatrixOneRow;

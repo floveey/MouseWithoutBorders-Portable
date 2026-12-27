@@ -943,35 +943,165 @@ namespace MouseWithoutBorders
         private readonly NotificationGate notificationGate = new();
         private Timer forcedNotificationRestoreTimer;
         private bool pendingBalloonOpensSettings;
+        private bool pendingBalloonIsKeyMismatch;
         private readonly KeyMismatchReminder keyMismatchReminder = new();
         private bool trayShowsKeyMismatch;
 
-        // Repeats a forced warning while its cause persists, instead of
-        // the old one-shot latch that never showed it again after a
-        // missed balloon. Clearing the cause re-arms it immediately.
+        // Bounded forced warning for a key mismatch. The first balloon
+        // is always forced (pairing is blocked and must not fail
+        // silently), but a mismatch that nobody can fix right now - the
+        // peer is off, pairing is deliberately deferred, or a stray LAN
+        // machine keeps trying a wrong key - must not balloon every
+        // five minutes forever (288 a day). Policy:
+        //   * at most MaxNotifications balloons in any rolling
+        //     NotificationWindow, however often the flag flaps as a
+        //     good peer reconnects and clears it between bad attempts;
+        //     after that only the tray marker remains;
+        //   * repeats back off (5 min, then 15 min + jitter) and never
+        //     come closer than MinInterval, even across episodes;
+        //   * clicking the balloon acknowledges it and pauses balloons
+        //     for AcknowledgePause (the tray marker stays);
+        //   * while Settings is open the user is already where the key
+        //     is fixed, so no balloon and no budget is spent - closing
+        //     Settings with the mismatch still present notifies then;
+        //   * an episode whose newest invalid-key evidence is
+        //     StaleEvidence old (peer shut down / stopped trying) is
+        //     expired by the caller, clearing the flag and the marker.
         internal sealed class KeyMismatchReminder
         {
             internal const long RepeatIntervalMilliseconds = 5 * 60 * 1000;
-            private long? lastNotifiedAt;
+            internal const long SecondRepeatIntervalMilliseconds = 15 * 60 * 1000;
+            internal const long MinIntervalMilliseconds = 60 * 1000;
+            internal const long JitterMaxMilliseconds = 60 * 1000;
+            internal const int MaxNotifications = 3;
+            internal const long NotificationWindowMilliseconds = 6 * 60 * 60 * 1000;
+            internal const long AcknowledgePauseMilliseconds = 4 * 60 * 60 * 1000;
+            internal const long StaleEvidenceMilliseconds = 4 * 60 * 60 * 1000;
+            // A socket born this recently may be a handshake that has
+            // not been judged invalid yet; never expire under it.
+            internal const long RecentSocketGraceMilliseconds = 2 * 60 * 1000;
 
-            internal bool ShouldNotify(bool keyMismatch, long nowMilliseconds)
+            private readonly System.Collections.Generic.List<long> notifiedAt = new();
+            private long? episodeFirstSeenAt;
+            private long nextDueAt;
+            private long acknowledgedUntil;
+
+            // Deterministic jitter (same episode, same schedule on
+            // every tick) so a fleet of machines that mismatched at
+            // once does not re-balloon in lockstep.
+            internal static long JitterMilliseconds(long episodeFirstSeenAt, int notificationIndex)
+            {
+                long hash = episodeFirstSeenAt * 31 + notificationIndex * 2654435761L;
+                hash ^= hash >> 16;
+                return (hash & long.MaxValue) % (JitterMaxMilliseconds + 1);
+            }
+
+            // Whether the mismatch flag is stale: first seen long ago,
+            // no invalid-key socket that young, and no socket at all
+            // young enough to be an unjudged handshake. Fresh attempts
+            // (a peer still retrying) keep the evidence young and the
+            // flag - and tray marker - truthful; the balloon cap, not
+            // expiry, is what silences those.
+            internal static bool IsStaleEvidence(
+                long episodeFirstSeenAt,
+                long? newestInvalidKeySocketAt,
+                long? newestSocketAt,
+                long nowMilliseconds) =>
+                nowMilliseconds - episodeFirstSeenAt >= StaleEvidenceMilliseconds &&
+                (!newestInvalidKeySocketAt.HasValue ||
+                    nowMilliseconds - newestInvalidKeySocketAt.Value >= StaleEvidenceMilliseconds) &&
+                (!newestSocketAt.HasValue ||
+                    nowMilliseconds - newestSocketAt.Value >= RecentSocketGraceMilliseconds);
+
+            // Records the episode start (also while Settings suppresses
+            // the balloon) and reports whether the flag has expired.
+            // Returns the effective mismatch: false when expired, so
+            // the caller can clear the global flag and tray marker.
+            internal bool Observe(
+                bool keyMismatch,
+                long nowMilliseconds,
+                long? newestInvalidKeySocketAt,
+                long? newestSocketAt)
             {
                 if (!keyMismatch)
                 {
-                    lastNotifiedAt = null;
+                    episodeFirstSeenAt = null;
+                    nextDueAt = 0;
                     return false;
                 }
 
-                if (lastNotifiedAt.HasValue &&
-                    nowMilliseconds - lastNotifiedAt.Value < RepeatIntervalMilliseconds)
+                episodeFirstSeenAt ??= nowMilliseconds;
+                if (!IsStaleEvidence(
+                        episodeFirstSeenAt.Value,
+                        newestInvalidKeySocketAt,
+                        newestSocketAt,
+                        nowMilliseconds))
+                {
+                    return true;
+                }
+
+                episodeFirstSeenAt = null;
+                nextDueAt = 0;
+                return false;
+            }
+
+            internal void Acknowledge(long nowMilliseconds) =>
+                acknowledgedUntil = Math.Max(
+                    acknowledgedUntil, nowMilliseconds + AcknowledgePauseMilliseconds);
+
+            internal bool ShouldNotify(bool keyMismatch, long nowMilliseconds) =>
+                ShouldNotify(keyMismatch, nowMilliseconds, settingsVisible: false);
+
+            internal bool ShouldNotify(
+                bool keyMismatch, long nowMilliseconds, bool settingsVisible)
+            {
+                if (!keyMismatch)
+                {
+                    episodeFirstSeenAt = null;
+                    nextDueAt = 0;
+                    return false;
+                }
+
+                episodeFirstSeenAt ??= nowMilliseconds;
+                PruneWindow(nowMilliseconds);
+                if (settingsVisible ||
+                    nowMilliseconds < acknowledgedUntil ||
+                    notifiedAt.Count >= MaxNotifications)
                 {
                     return false;
                 }
 
-                lastNotifiedAt = nowMilliseconds;
+                if (notifiedAt.Count > 0)
+                {
+                    long last = notifiedAt[^1];
+                    if (nowMilliseconds - last < MinIntervalMilliseconds ||
+                        nowMilliseconds < nextDueAt)
+                    {
+                        return false;
+                    }
+                }
+
+                notifiedAt.Add(nowMilliseconds);
+                // First repeat after the plain interval (a missed first
+                // balloon is retried promptly); the last one backs off
+                // further and is jittered.
+                nextDueAt = nowMilliseconds + (notifiedAt.Count <= 1
+                    ? RepeatIntervalMilliseconds
+                    : SecondRepeatIntervalMilliseconds +
+                        JitterMilliseconds(episodeFirstSeenAt.Value, notifiedAt.Count));
                 return true;
             }
+
+            private void PruneWindow(long nowMilliseconds) =>
+                notifiedAt.RemoveAll(
+                    at => nowMilliseconds - at >= NotificationWindowMilliseconds);
         }
+
+        // Settings counts as visible only when the user can actually
+        // see and use it; a minimized window must not mute the warning.
+        internal static bool SettingsSuppressesKeyMismatchBalloon(
+            bool settingsExists, bool settingsVisible, bool settingsMinimized) =>
+            settingsExists && settingsVisible && !settingsMinimized;
 
         // The tray hover text distinguishes a key mismatch from a plain
         // disconnect, within the shell's 127-character limit and without
@@ -997,7 +1127,16 @@ namespace MouseWithoutBorders
 
             if (text.Length + marker.Length > 127)
             {
-                text = text[..(127 - marker.Length)];
+                // Reserve one character for the ellipsis so a cut peer
+                // name reads as truncated, and never split a surrogate
+                // pair (a lone half renders as a replacement glyph).
+                int keep = 127 - marker.Length - 1;
+                if (keep > 0 && char.IsHighSurrogate(text[keep - 1]))
+                {
+                    keep--;
+                }
+
+                text = text[..keep] + "\u2026";
             }
 
             return text + marker;
@@ -1013,8 +1152,39 @@ namespace MouseWithoutBorders
         // helper timer.
         private void CheckKeyMismatchNotification()
         {
+            long now = Environment.TickCount64;
             bool keyMismatch = SocketStuff.InvalidKeyFound &&
                 !Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop;
+            if (keyMismatch)
+            {
+                // Expire a flag nobody has refreshed for hours (peer
+                // shut down, pairing deferred, one stray attempt):
+                // without this the tray marker - and, before the cap,
+                // the balloon - outlived the cause indefinitely. A
+                // trusted reconnect or applying a new key clears the
+                // flag immediately, long before this timeout. Sample
+                // the invalid-key generation before the evidence: a
+                // fresh NoteInvalidKey landing after the evidence was
+                // read bumps the generation, so the compare-and-clear
+                // below fails instead of wiping the new episode's flag
+                // (and its tray marker) on stale evidence.
+                long invalidKeyGeneration = SocketStuff.InvalidKeyGeneration;
+                (long? newestInvalid, long? newestAny) = KeyMismatchEvidence();
+                if (!keyMismatchReminder.Observe(keyMismatch, now, newestInvalid, newestAny) &&
+                    SocketStuff.TryClearInvalidKeyFound(invalidKeyGeneration))
+                {
+                    keyMismatch = false;
+                }
+
+                // If the clear lost the race, keyMismatch stays true:
+                // the tray marker is kept and the next tick re-evaluates
+                // against the fresh evidence.
+            }
+            else
+            {
+                keyMismatchReminder.Observe(false, now, null, null);
+            }
+
             if (keyMismatch != trayShowsKeyMismatch)
             {
                 trayShowsKeyMismatch = keyMismatch;
@@ -1033,7 +1203,12 @@ namespace MouseWithoutBorders
                 SetTrayIconText(TrayTextWithKeyMismatch(NotifyIcon.Text, keyMismatch: true));
             }
 
-            if (!keyMismatchReminder.ShouldNotify(keyMismatch, Environment.TickCount64))
+            FrmMatrix settings = Common.MatrixForm;
+            bool settingsVisible = SettingsSuppressesKeyMismatchBalloon(
+                settings != null && !settings.IsDisposed,
+                settings?.Visible ?? false,
+                settings?.WindowState == FormWindowState.Minimized);
+            if (!keyMismatchReminder.ShouldNotify(keyMismatch, now, settingsVisible))
             {
                 return;
             }
@@ -1042,14 +1217,56 @@ namespace MouseWithoutBorders
             // even when background notifications are off (their
             // default); otherwise first pairing fails silently apart
             // from the tray/tile status. Clicking the balloon opens
-            // Settings (see NotifyIcon_BalloonTipClicked).
-            Common.ShowToolTip(
+            // Settings and pauses further balloons (see
+            // NotifyIcon_BalloonTipClicked). Called directly, not via
+            // Common.ShowToolTip, so the click can be told apart from
+            // other forced balloons; this already runs on the UI thread.
+            ShowToolTip(
                 UiLanguage.Format("Security Keys not matched.\r\nVerify that you entered the same key in all machines.\r\nAnd make sure you run the same version of {0} in all machines.\r\n{1}\r\nThis version: {2}",
                     Application.ProductName, KeyNotMatchedMachines(), FrmAbout.AssemblyVersion),
                 20000,
                 ToolTipIcon.Warning,
-                showBalloonTip: true,
-                forceShow: true);
+                forceShow: true,
+                isKeyMismatch: true);
+        }
+
+        // Newest socket birth times (TickCount64) as mismatch evidence:
+        // the newest invalid-key socket, and the newest socket of any
+        // kind (a just-born one may be an unjudged handshake).
+        private static (long? NewestInvalid, long? NewestAny) KeyMismatchEvidence()
+        {
+            long? newestInvalid = null;
+            long? newestAny = null;
+            SocketStuff sk = Common.Sk;
+            if (sk != null)
+            {
+                lock (sk.TcpSocketsLock)
+                {
+                    if (sk.TcpSockets != null)
+                    {
+                        foreach (TcpSk t in sk.TcpSockets)
+                        {
+                            if (t == null)
+                            {
+                                continue;
+                            }
+
+                            if (!newestAny.HasValue || t.BirthTime > newestAny.Value)
+                            {
+                                newestAny = t.BirthTime;
+                            }
+
+                            if (t.Status == SocketStatus.InvalidKey &&
+                                (!newestInvalid.HasValue || t.BirthTime > newestInvalid.Value))
+                            {
+                                newestInvalid = t.BirthTime;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return (newestInvalid, newestAny);
         }
 
         private static string KeyNotMatchedMachines()
@@ -1085,6 +1302,14 @@ namespace MouseWithoutBorders
             }
 
             pendingBalloonOpensSettings = false;
+            if (pendingBalloonIsKeyMismatch)
+            {
+                // The user has seen it and is opening Settings to fix
+                // it (or to defer pairing): pause repeat balloons.
+                // The tray marker remains until the cause clears.
+                pendingBalloonIsKeyMismatch = false;
+                keyMismatchReminder.Acknowledge(Environment.TickCount64);
+            }
             if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
             {
                 MachineStuff.ShowMachineMatrix();
@@ -1094,6 +1319,7 @@ namespace MouseWithoutBorders
         private void NotifyIcon_BalloonTipClosed(object sender, EventArgs e)
         {
             pendingBalloonOpensSettings = false;
+            pendingBalloonIsKeyMismatch = false;
             // The balloon is gone; a tray icon shown only to anchor it
             // does not need to linger for the rest of the timeout.
             RestoreForcedNotificationTrayIcon();
@@ -1127,7 +1353,7 @@ namespace MouseWithoutBorders
         // requested display time instead of clamping it to 5 seconds.
         // Callers reach this through Common.ShowToolTip(..., forceShow),
         // which must forward the flag here.
-        internal void ShowToolTip(string txt, int timeOutInMilliseconds, ToolTipIcon icon, bool forceShow = false)
+        internal void ShowToolTip(string txt, int timeOutInMilliseconds, ToolTipIcon icon, bool forceShow = false, bool isKeyMismatch = false)
         {
             if (Disposing || IsDisposed || Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop)
                 return;
@@ -1137,6 +1363,9 @@ namespace MouseWithoutBorders
 
             int timeout = ClampNotificationTimeout(forceShow, timeOutInMilliseconds);
             pendingBalloonOpensSettings = forceShow;
+            // Any new balloon supersedes the previous prompt, so a
+            // click is never attributed to the wrong warning.
+            pendingBalloonIsKeyMismatch = forceShow && isKeyMismatch;
             if (forceShow && (!NotifyIcon.Visible || forcedNotificationRestoreTimer != null))
             {
                 // A forced warning still needs a tray icon to anchor to.

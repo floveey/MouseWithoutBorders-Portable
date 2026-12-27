@@ -236,7 +236,7 @@
   "Hide the pointer on this PC while controlling another.": "控制另一台电脑时，隐藏这台电脑上的指针。",
   "Hit this hotkey twice to lock all machines.": "连续按两次此快捷键可锁定所有电脑。",
   "Hold Ctrl": "按住 Ctrl",
-  "Hold Ctrl+Alt and the chosen function key or number to switch directly to a PC.": "按住 Ctrl+Alt 和所选功能键或数字键，直接切换到对应电脑。",
+  "Hold Ctrl+Alt and the chosen function key (F1-F4) or number (1-4) to switch directly to a PC.": "按住 Ctrl+Alt 和所选功能键（F1-F4）或数字键（1-4），直接切换到对应电脑。",
   "Hold Shift": "按住 Shift",
   "How would you like to run it?": "你想如何运行它？",
   "IP Mappings": "IP 映射",
@@ -787,5 +787,6 @@
   "The dump file could not be created. Details were written to the log.\r\n\r\n{0}": "无法创建日志文件。详情已写入日志。\r\n\r\n{0}",
   "Service mode is on, but the service is not running. It starts with Windows and when this app starts; if it still does not run, check Settings > Installation.": "服务模式已开启，但服务当前未运行。服务会随 Windows 启动，也会在此程序启动时启动；若仍未运行，请检查“设置 > 安装”。",
   "&F1-F4": "&F1-F4",
-  "&1-4": "&1-4"
+  "1-4 (&D)": "1-4 (&D)",
+  "1, 2, 3, 4 (&D)": "1, 2, 3, 4 (&D)"
 }
