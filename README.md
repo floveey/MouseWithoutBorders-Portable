@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe"><strong>Download MouseWithoutBorders.exe for Windows x64</strong></a><br>
-  Version 1.3.0 · One EXE · .NET 10 included<br>
+  Version 1.3.1 · One EXE · .NET 10 included<br>
   <a href="#getting-started">Setup</a> ·
   <a href="#everyday-use">Everyday use</a> ·
   <a href="#updating">Updating</a> ·
@@ -142,3 +142,11 @@ Truong Do created Mouse Without Borders. Microsoft and the PowerToys contributor
 [Project history](docs/README.md) · [Development](docs/DEVELOPMENT.md) · [Windows builds](https://github.com/floveey/MouseWithoutBorders-Portable/actions/workflows/build.yml) · [Upstream changes](docs/UPSTREAM_SYNC.md) · [AI assistance](docs/AI_ASSISTANCE.md)
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
+
+## Code signing policy
+
+Releases are built in public GitHub Actions from tagged commits in this repository. This project has applied for free code signing through the SignPath Foundation open-source program; until a signed release is published, the EXE remains unsigned and Windows may show a SmartScreen prompt.
+
+Team roles: `floveey` is the author, reviewer and approver for this project. External pull requests are reviewed by the maintainer before merging, and every signing request requires manual approval by the approver.
+
+Privacy: this program transfers keyboard, mouse, clipboard and file data only between computers that the user has paired with a shared security key. It does not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. There is no telemetry.
