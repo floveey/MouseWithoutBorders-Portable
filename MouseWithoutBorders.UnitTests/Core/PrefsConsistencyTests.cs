@@ -223,9 +223,13 @@ public sealed class PrefsConsistencyTests
     [TestMethod]
     public void TryParseUseServiceSharesMonitorSemantics()
     {
-        // Missing field/object: the default (disabled), not "unavailable".
-        Assert.AreEqual(false, PortableSettingsStore.TryParseUseService("{}"));
-        Assert.AreEqual(false, PortableSettingsStore.TryParseUseService("{\"properties\":{}}"));
+        // Missing field/object: unavailable (null), never an explicit off --
+        // the one shared semantics with the service monitor, so a partial
+        // or older preferences file cannot stop the service.
+        Assert.IsNull(PortableSettingsStore.TryParseUseService("{}"));
+        Assert.IsNull(PortableSettingsStore.TryParseUseService("{\"properties\":{}}"));
+        Assert.IsNull(PortableSettingsStore.TryParseUseService(
+            "{\"properties\":null}"));
 
         // Case-insensitive at every level, plain or wrapped boolean.
         Assert.AreEqual(true, PortableSettingsStore.TryParseUseService(
@@ -238,6 +242,13 @@ public sealed class PrefsConsistencyTests
         // Duplicate keys: last wins, matching the deserializer.
         Assert.AreEqual(false, PortableSettingsStore.TryParseUseService(
             "{\"properties\":{\"UseService\":true,\"useservice\":false}}"));
+
+        // Stringified booleans are accepted (plain and wrapped), matching
+        // the main deserializer; other strings are unavailable.
+        Assert.AreEqual(true, PortableSettingsStore.TryParseUseService(
+            "{\"properties\":{\"UseService\":\"true\"}}"));
+        Assert.AreEqual(false, PortableSettingsStore.TryParseUseService(
+            "{\"properties\":{\"UseService\":{\"value\":\"False\"}}}"));
 
         // Uninterpretable documents are unavailable, never an explicit off.
         Assert.IsNull(PortableSettingsStore.TryParseUseService("broken {"));

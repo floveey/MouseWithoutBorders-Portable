@@ -30,9 +30,54 @@ internal static class PortableClipboardProcess
 
     internal static int RetrySeconds(int attempts) => 1 << Math.Clamp(attempts - 1, 0, 5);
 
+    // A live helper whose pipe never connected, or disconnected and stayed
+    // disconnected, cannot sync the clipboard. Give a fresh helper time to
+    // start and connect (its connect timeout alone is 10s), and a dropped
+    // pipe a shorter window to reconnect on its own, then restart it
+    // instead of leaving sync silently dead for the session.
+    internal const long PipeConnectGraceMilliseconds = 20000;
+    internal const long PipeReconnectGraceMilliseconds = 10000;
+
+    internal static bool IsPipeStale(
+        bool childAlive,
+        long childStartedTick,
+        bool pipeConnected,
+        long pipeDisconnectedTick,
+        long nowTick)
+    {
+        if (!childAlive || pipeConnected)
+        {
+            return false;
+        }
+
+        if (pipeDisconnectedTick > 0)
+        {
+            return nowTick - pipeDisconnectedTick >= PipeReconnectGraceMilliseconds;
+        }
+
+        return childStartedTick > 0
+            && nowTick - childStartedTick >= PipeConnectGraceMilliseconds;
+    }
+
+    private static bool PipeStaleLocked(long now) =>
+        child != null && !child.HasExited && IsPipeStale(
+            childAlive: true,
+            childStartedTick: started,
+            pipeConnected: IpcHelper.PipeConnected,
+            pipeDisconnectedTick: IpcHelper.PipeDisconnectedTick,
+            nowTick: now);
+
     internal static bool NeedsLaunch
     {
-        get { lock (Sync) return (child == null || child.HasExited) && Environment.TickCount64 >= nextLaunch; }
+        get
+        {
+            lock (Sync)
+            {
+                long now = Environment.TickCount64;
+                return ((child == null || child.HasExited) || PipeStaleLocked(now))
+                    && now >= nextLaunch;
+            }
+        }
     }
 
     internal static bool StartIfNeeded()
@@ -40,6 +85,40 @@ internal static class PortableClipboardProcess
         lock (Sync)
         {
             long now = Environment.TickCount64;
+            if (child != null && !child.HasExited && PipeStaleLocked(now))
+            {
+                // Alive but unreachable over the pipe: terminate and let
+                // the backoff below schedule a fresh helper. Verify the
+                // PID still belongs to the child we launched first.
+                Logger.Log("Clipboard helper is running but its pipe is disconnected; restarting it.");
+                Common.ShowToolTip(
+                    UiLanguage.Text("Clipboard sharing could not start. Mouse Without Borders will retry."),
+                    5000, System.Windows.Forms.ToolTipIcon.Error);
+                long expectedStartTicks = childStartTicks;
+                long actualStartTicks = TryGetStartTicks(child);
+                if (expectedStartTicks <= 0 || actualStartTicks <= 0
+                    || IsSameProcessInstance(expectedStartTicks, actualStartTicks))
+                {
+                    try { child.Kill(); }
+                    catch (Exception e) when (e is InvalidOperationException
+                        or System.ComponentModel.Win32Exception)
+                    {
+                        Logger.Log("Stale clipboard helper could not be terminated: " + e.Message);
+                    }
+                }
+                else
+                {
+                    Logger.Log("Clipboard helper PID was reused; not terminating the unrelated process.");
+                }
+
+                child.Dispose();
+                child = null;
+                childStartTicks = 0;
+                if (now - started >= 30000) failures = 0;
+                nextLaunch = now + RetrySeconds(++failures) * 1000;
+                return false;
+            }
+
             if (child != null)
             {
                 if (!child.HasExited) return false;
@@ -344,7 +423,7 @@ internal static class PortableClipboardProcess
             try
             {
                 child.Refresh();
-                return $"Clipboard helper: {child.PrivateMemorySize64 / 1024 / 1024:N0} MB private, {child.HandleCount} handles, CPU {child.TotalProcessorTime}";
+                return $"Clipboard helper: {child.PrivateMemorySize64 / 1024 / 1024:N0} MB private, {child.HandleCount} handles, CPU {child.TotalProcessorTime}, pipe {(IpcHelper.PipeConnected ? "connected" : "disconnected")}";
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
             {

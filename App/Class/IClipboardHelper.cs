@@ -167,13 +167,37 @@ namespace MouseWithoutBorders
 
         public void PublishCopy(ByteArrayOrString data, uint sequence)
         {
-            if (!Clipboard.IsOurWrite(sequence)) _ = Clipboard.CheckClipboardEx(data);
+            // One bad copy must not fault the RPC channel and kill the
+            // helper (which would drop clipboard sync until relaunch).
+            try
+            {
+                if (!Clipboard.IsOurWrite(sequence)) _ = Clipboard.CheckClipboardEx(data);
+            }
+            catch (Exception e)
+            {
+#if PORTABLE_SINGLE_FILE
+                _ = PortableApplication.ReportBackgroundException("ClipboardHelper.PublishCopy", e);
+#else
+                Logger.Log(e);
+#endif
+            }
         }
 
         public void InvalidateCopy(uint sequence)
         {
-            if (sequence == Clipboard.GetClipboardSequenceNumber() && !Clipboard.IsOurWrite(sequence))
-                Clipboard.ClearOldOffer();
+            try
+            {
+                if (sequence == Clipboard.GetClipboardSequenceNumber() && !Clipboard.IsOurWrite(sequence))
+                    Clipboard.ClearOldOffer();
+            }
+            catch (Exception e)
+            {
+#if PORTABLE_SINGLE_FILE
+                _ = PortableApplication.ReportBackgroundException("ClipboardHelper.InvalidateCopy", e);
+#else
+                Logger.Log(e);
+#endif
+            }
         }
     }
 #endif
@@ -286,31 +310,57 @@ namespace MouseWithoutBorders
             }
         }
 
-        public static T StartIpcServer(string pipeName, CancellationToken cancellationToken)
+        // Returns the accept-loop task so callers can tell a dead loop from
+        // a live one and restart it; previously the task was discarded and
+        // a faulted loop left clipboard sync silently dead. The optional
+        // callbacks report pipe connection state for health checks.
+        public static Task StartIpcServer(
+            string pipeName,
+            CancellationToken cancellationToken,
+            Action onConnected = null,
+            Action onDisconnected = null)
         {
-            _ = Task.Run(async () =>
+            return Task.Run(async () =>
             {
                 while (!cancellationToken.IsCancellationRequested)
                 {
+                    bool connected = false;
                     try
                     {
                         using var server = CreateServer(pipeName);
                         await server.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
                         VerifyClientSid(server);
                         LocalSelection.VerifyClient(server, typeof(T) == typeof(ClipboardHelper));
+                        connected = true;
+                        onConnected?.Invoke();
                         using var rpc = JsonRpc.Attach(server, new T());
                         await rpc.Completion.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        Logger.Log("Local IPC disconnected: client closed the pipe.");
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
                     catch (Exception e)
                     {
                         Logger.Log("Local IPC disconnected: " + e.Message);
+                    }
+                    finally
+                    {
+                        if (connected)
+                        {
+                            try { onDisconnected?.Invoke(); }
+                            catch { /* Health reporting must not kill the loop. */ }
+                        }
+                    }
+
+                    try
+                    {
                         await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
                     }
                 }
             }, cancellationToken);
-
-            return default(T);
         }
     }
 
@@ -338,6 +388,37 @@ namespace MouseWithoutBorders
         }
 
 #if !MM_HELPER
+        // Pipe health, read by the helper supervisor: a helper process that
+        // is alive but whose pipe disconnected (or never connected) cannot
+        // sync the clipboard, and nothing else would notice until the user
+        // copies something. Tick values are Environment.TickCount64.
+        private static int pipeConnected;
+        private static long pipeConnectedTick;
+        private static long pipeDisconnectedTick;
+
+        internal static bool PipeConnected => Volatile.Read(ref pipeConnected) != 0;
+
+        internal static long PipeConnectedTick => Volatile.Read(ref pipeConnectedTick);
+
+        // When the pipe last went from connected to disconnected, or 0 if
+        // it has not disconnected since the server (re)started.
+        internal static long PipeDisconnectedTick => Volatile.Read(ref pipeDisconnectedTick);
+
+        private static void OnPipeConnected()
+        {
+            Volatile.Write(ref pipeConnectedTick, Environment.TickCount64);
+            Volatile.Write(ref pipeDisconnectedTick, 0);
+            Volatile.Write(ref pipeConnected, 1);
+            Logger.LogDebug("Clipboard helper pipe connected.");
+        }
+
+        private static void OnPipeDisconnected()
+        {
+            Volatile.Write(ref pipeConnected, 0);
+            Volatile.Write(ref pipeDisconnectedTick, Environment.TickCount64);
+            Logger.Log("Clipboard helper pipe disconnected; clipboard sync is paused until the helper reconnects.");
+        }
+
         private static void CleanupStream()
         {
             if (_serverTaskCancellationSource != null)
@@ -346,9 +427,21 @@ namespace MouseWithoutBorders
                 _serverTaskCancellationSource.Dispose();
                 _serverTaskCancellationSource = null;
             }
+
+            _serverTask = null;
+            Volatile.Write(ref pipeConnected, 0);
+            Volatile.Write(ref pipeDisconnectedTick, 0);
+            IpcChannelHelper.IpcChannelCreated = false;
         }
 
         private static CancellationTokenSource _serverTaskCancellationSource;
+        private static Task _serverTask;
+
+        // True when the accept loop is running. A completed loop (fault or
+        // cancellation outside cleanup) is restarted by CreateIpcServer
+        // instead of leaving clipboard sync dead for the process lifetime.
+        internal static bool IpcServerRunning =>
+            _serverTask is { IsCompleted: false };
 
         internal static void CreateIpcServer(bool cleanup)
         {
@@ -360,11 +453,20 @@ namespace MouseWithoutBorders
                     return;
                 }
 
-                if (_serverTaskCancellationSource != null) return;
+                if (IpcServerRunning) return;
+                if (_serverTask != null)
+                {
+                    Logger.Log("Clipboard IPC server loop had stopped; restarting it.");
+                    CleanupStream();
+                }
+
                 _serverTaskCancellationSource = new CancellationTokenSource();
                 CancellationToken cancellationToken = _serverTaskCancellationSource.Token;
+                Volatile.Write(ref pipeConnected, 0);
+                Volatile.Write(ref pipeDisconnectedTick, 0);
 
-                IpcChannel<ClipboardHelper>.StartIpcServer(CurrentPipeName, cancellationToken);
+                _serverTask = IpcChannel<ClipboardHelper>.StartIpcServer(
+                    CurrentPipeName, cancellationToken, OnPipeConnected, OnPipeDisconnected);
                 IpcChannelHelper.IpcChannelCreated = true;
             }
             catch (Exception e)

@@ -33,6 +33,27 @@ namespace MouseWithoutBorders
         {
             InitializeComponent();
             textBoxName.TextChanged += (_, _) => UpdateStatusPresentation();
+            // Keyboard feedback in the name editor: Enter confirms and
+            // moves to the enable checkbox, Escape restores the name as
+            // it was when the editor gained focus.
+            string nameOnFocus = null;
+            textBoxName.GotFocus += (_, _) => nameOnFocus = textBoxName.Text;
+            textBoxName.KeyDown += (_, args) =>
+            {
+                if (args.KeyCode == Keys.Enter)
+                {
+                    args.Handled = args.SuppressKeyPress = true;
+                    nameOnFocus = textBoxName.Text;
+                    _ = checkBoxEnabled.Focus();
+                }
+                else if (args.KeyCode == Keys.Escape && nameOnFocus != null)
+                {
+                    args.Handled = args.SuppressKeyPress = true;
+                    textBoxName.Text = nameOnFocus;
+                    textBoxName.SelectAll();
+                }
+            };
+            textBoxName.AccessibleDescription = Class.UiLanguage.Text("Enter the Windows name of this computer. Press Enter to confirm, Escape to undo typing.");
             Visible = false;
             MachineEnabled = false;
         }
@@ -133,30 +154,52 @@ namespace MouseWithoutBorders
             UiLanguage.Apply(checkBoxEnabled);
             toolTipHelp.SetToolTip(pictureBoxLogo,
                 Class.UiLanguage.Text("Drag to match machine physical layout. Check the checkbox to enter machine name."));
-            textBoxName.AccessibleName = Class.UiLanguage.Text("Computer name");
-            checkBoxEnabled.AccessibleName = Class.UiLanguage.Text("Enable computer");
+            // Accessible names include the machine and its status; they
+            // are rebuilt with the status presentation below.
+            textBoxName.AccessibleDescription = Class.UiLanguage.Text("Enter the Windows name of this computer. Press Enter to confirm, Escape to undo typing.");
             Invalidate(invalidateChildren: true);
         }
 
+        // Status colors meet 4.5:1 on the light tile background (the
+        // previous green, 34/139/72, was about 4.0:1). In high contrast
+        // the system text color wins over every hard-coded color.
+        private static Color StatusColor(Color normal) =>
+            SystemInformation.HighContrast ? SystemColors.WindowText : normal;
+
         private void SetStatusPresentation(string firstLine, string secondLine, Color color)
         {
-            labelStatusClient.Text = Class.UiLanguage.Text(firstLine);
+            string status = Class.UiLanguage.Text(firstLine);
+            labelStatusClient.Text = status;
             labelStatusServer.Text = Class.UiLanguage.Text(secondLine);
-            labelStatusClient.ForeColor = color;
-            labelStatusServer.ForeColor = color;
+            labelStatusClient.ForeColor = StatusColor(color);
+            labelStatusServer.ForeColor = StatusColor(color);
+
+            // Screen readers get the machine and its state, not just a
+            // generic "Computer name" shared by all four tiles. The
+            // status dot is visual only, so it is not read out.
+            string spokenStatus = status.StartsWith("● ", StringComparison.Ordinal) ? status[2..] : status;
+            string name = MachineName.Trim();
+            AccessibleName = Class.UiLanguage.Format("{0}: {1}",
+                name.Length == 0 ? Class.UiLanguage.Text("Empty computer slot") : name, spokenStatus);
+            AccessibleDescription = spokenStatus;
+            labelStatusClient.AccessibleName = spokenStatus;
+            textBoxName.AccessibleName = Class.UiLanguage.Format("Computer name ({0})", spokenStatus);
+            checkBoxEnabled.AccessibleName = name.Length == 0
+                ? Class.UiLanguage.Text("Enable computer")
+                : Class.UiLanguage.Format("Enable {0}", name);
         }
 
         private void UpdateStatusPresentation()
         {
             if (localhost)
             {
-                SetStatusPresentation("This computer", string.Empty, Color.FromArgb(34, 139, 72));
+                SetStatusPresentation("● This computer", string.Empty, Color.FromArgb(34, 107, 62));
                 return;
             }
 
             if (!MachineEnabled || string.IsNullOrWhiteSpace(MachineName))
             {
-                SetStatusPresentation("Not configured", string.Empty, Color.DimGray);
+                SetStatusPresentation("● Not configured", string.Empty, Color.DimGray);
                 return;
             }
 
@@ -168,14 +211,14 @@ namespace MouseWithoutBorders
 
             if (statusClient == SocketStatus.Connected || statusServer == SocketStatus.Connected)
             {
-                SetStatusPresentation("● Connected", string.Empty, Color.FromArgb(34, 139, 72));
+                SetStatusPresentation("● Connected", string.Empty, Color.FromArgb(34, 107, 62));
                 return;
             }
 
             if (statusClient is SocketStatus.Resolving or SocketStatus.Connecting or SocketStatus.Handshaking ||
                 statusServer is SocketStatus.Resolving or SocketStatus.Connecting or SocketStatus.Handshaking)
             {
-                SetStatusPresentation("Connecting…", string.Empty, Color.FromArgb(0, 102, 180));
+                SetStatusPresentation("● Connecting…", string.Empty, Color.FromArgb(0, 102, 180));
                 return;
             }
 
@@ -194,13 +237,13 @@ namespace MouseWithoutBorders
 
             if (statusClient == SocketStatus.ForceClosed || statusServer == SocketStatus.ForceClosed)
             {
-                SetStatusPresentation("Disconnected", string.Empty, Color.DimGray);
+                SetStatusPresentation("● Disconnected", string.Empty, Color.DimGray);
                 return;
             }
 
             // One phrase, not two fragments: fragment translation produced
             // "等待 连接" and never matched the combined-status shortening.
-            SetStatusPresentation("Waiting…", string.Empty, Color.DimGray);
+            SetStatusPresentation("● Waiting…", string.Empty, Color.DimGray);
         }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]

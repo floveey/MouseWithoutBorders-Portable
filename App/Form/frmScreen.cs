@@ -932,14 +932,49 @@ namespace MouseWithoutBorders
         }
 
         private readonly NotificationGate notificationGate = new();
+        private Timer forcedNotificationRestoreTimer;
 
-        internal void ShowToolTip(string txt, int timeOutInMilliseconds, ToolTipIcon icon)
+        // forceShow is for failures the user must see even with background
+        // notifications off (the default): a security-key mismatch or a
+        // service that failed to start. It bypasses the notification
+        // switch and the gate's 5-second rate clamp, and keeps the
+        // requested display time instead of clamping it to 5 seconds.
+        // Callers reach this through Common.ShowToolTip(..., forceShow),
+        // which must forward the flag here.
+        internal void ShowToolTip(string txt, int timeOutInMilliseconds, ToolTipIcon icon, bool forceShow = false)
         {
-            if (Disposing || IsDisposed || Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop ||
-                !NotifyIcon.Visible || !notificationGate.Allow(Setting.Values.ShowClipNetStatus, txt, Environment.TickCount64))
+            if (Disposing || IsDisposed || Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop)
+                return;
+            if (!forceShow &&
+                (!NotifyIcon.Visible || !notificationGate.Allow(Setting.Values.ShowClipNetStatus, txt, Environment.TickCount64)))
                 return;
 
-            NotifyIcon.ShowBalloonTip(Math.Clamp(timeOutInMilliseconds, 1000, 5000), Application.ProductName, txt, icon);
+            int timeout = forceShow
+                ? Math.Clamp(timeOutInMilliseconds, 1000, 30000)
+                : Math.Clamp(timeOutInMilliseconds, 1000, 5000);
+            if (!NotifyIcon.Visible)
+            {
+                // A forced warning still needs a tray icon to anchor to.
+                // Show it only for the balloon, then restore the user's
+                // tray visibility choice.
+                NotifyIcon.Visible = true;
+                forcedNotificationRestoreTimer?.Stop();
+                forcedNotificationRestoreTimer?.Dispose();
+                forcedNotificationRestoreTimer = new Timer { Interval = timeout };
+                forcedNotificationRestoreTimer.Tick += (_, _) =>
+                {
+                    forcedNotificationRestoreTimer.Stop();
+                    forcedNotificationRestoreTimer.Dispose();
+                    forcedNotificationRestoreTimer = null;
+                    if (!IsDisposed && !Disposing)
+                    {
+                        NotifyIcon.Visible = Setting.Values.ShowOriginalUI;
+                    }
+                };
+                forcedNotificationRestoreTimer.Start();
+            }
+
+            NotifyIcon.ShowBalloonTip(timeout, Application.ProductName, txt, icon);
         }
 
         private void MenuSendScreenCaptureClick(object sender, EventArgs e)

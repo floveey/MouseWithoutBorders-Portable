@@ -109,8 +109,7 @@ internal partial class FrmMatrix
             AccessibleDescription = UiLanguage.Text("Drag monitors to arrange computers. Use arrow keys to select a monitor and Control plus arrow keys to move it. Escape cancels a drag.");
             foreach (var machine in order)
             {
-                machine.NameEditor.AccessibleName = UiLanguage.Text("Computer name");
-                machine.EnabledBox.AccessibleName = UiLanguage.Text("Enable computer");
+                machine.RefreshLanguage();
             }
 
             if (!dragging)

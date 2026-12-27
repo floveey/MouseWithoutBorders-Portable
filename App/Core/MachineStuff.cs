@@ -1078,26 +1078,216 @@ internal static class MachineStuff
         Common.UpdateMultipleModeIconAndMenu();
     }
 
-    internal static bool CheckSecondInstance(bool sendMessage = false)
-    {
-        int h;
+    // Single-instance guard: a named mutex scoped to desktop + session,
+    // held for the process lifetime. This replaces the old window-title
+    // probe (FindWindow by caption), which any window could spoof or
+    // squat, which broke when the title changed for a restart handover,
+    // and which could not see an instance whose form had not appeared yet.
+    private static Mutex oneInstanceMutex;
+    private static bool oneInstanceMutexHeld;
 
-        if ((h = NativeMethods.FindWindow(null, Setting.Values.MyID)) > 0)
+    internal const int OneInstanceWaitMilliseconds = 3000;
+
+    internal static string OneInstanceMutexName(string desktop, int sessionId) =>
+        $@"Global\{Application.ProductName}-{FrmAbout.AssemblyVersion}-"
+        + (string.IsNullOrWhiteSpace(desktop) ? "default" : desktop.Trim())
+        + $"-{sessionId}-mutex";
+
+    // The service-mode handover poll (interactive copy waiting for the
+    // service-launched instance to appear) must only probe: claiming the
+    // mutex there would make the service instance see a "second instance"
+    // and exit, and the poller would never observe it. A service-launched
+    // instance carries a desktop argument and claims like a normal copy.
+    internal static bool IsProbeOnlyInstanceCheck(bool sendMessage, bool hasDesktopArgument) =>
+        !sendMessage && !hasDesktopArgument;
+
+    internal static bool HasDesktopArgument(string[] args) =>
+        args != null && args.Length > 1 && !string.IsNullOrWhiteSpace(args[1])
+        && !args[1].Trim().StartsWith("--", StringComparison.Ordinal);
+
+    // Helper/service/maintenance invocations share the executable and
+    // session but are not desktop instances.
+    internal static bool IsAuxiliaryInvocation(string[] arguments)
+    {
+        if (arguments == null) return false;
+        foreach (string argument in arguments)
         {
-            return true;
+            if (argument == null) continue;
+            string value = argument.Trim();
+            if (value.Equals("--mwb-clipboard-helper", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--service", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--install-service", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--uninstall-service", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--start-service", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--stop-service", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("--service-status", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
         return false;
+    }
+
+    internal static bool CheckSecondInstance(bool sendMessage = false)
+    {
+        try
+        {
+            if (oneInstanceMutexHeld)
+            {
+                return false;
+            }
+
+            string desktop = WinAPI.GetMyDesktop();
+            string mutexName = OneInstanceMutexName(desktop, Process.GetCurrentProcess().SessionId);
+            bool probeOnly = IsProbeOnlyInstanceCheck(
+                sendMessage, HasDesktopArgument(Environment.GetCommandLineArgs()));
+
+            Mutex mutex;
+            if (probeOnly)
+            {
+                // Never create the name while probing: creating and briefly
+                // holding it could make the instance we are waiting for
+                // conclude that it is the second instance and exit.
+                if (!Mutex.TryOpenExisting(mutexName, out mutex))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                mutex = Common.CreateGlobalMutex(mutexName, out _);
+                if (mutex == null)
+                {
+                    // Name squatted with a restrictive ACL: fall back to
+                    // verifying an actual peer process, not a window title.
+                    return HasPeerInstanceOnDesktop(desktop);
+                }
+            }
+
+            bool acquired;
+            try
+            {
+                // A claiming instance waits briefly so a restart handover
+                // (old process started the replacement, then exits) can
+                // release the mutex instead of the replacement exiting.
+                acquired = mutex.WaitOne(probeOnly ? 0 : OneInstanceWaitMilliseconds);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            catch (Exception e) when (e is ObjectDisposedException
+                or UnauthorizedAccessException or System.IO.IOException)
+            {
+                Logger.Log("Single-instance mutex could not be waited on: " + e.Message);
+                mutex.Dispose();
+                return HasPeerInstanceOnDesktop(desktop);
+            }
+
+            if (acquired)
+            {
+                if (probeOnly)
+                {
+                    mutex.ReleaseMutex();
+                    mutex.Dispose();
+                    return false;
+                }
+
+                oneInstanceMutex = mutex;
+                oneInstanceMutexHeld = true;
+                return false;
+            }
+
+            // Held by somebody. That is a genuine second instance only when
+            // a peer copy is actually running on this desktop, or the owner
+            // is trusted (SYSTEM/administrator/this user). A squatter
+            // holding the name must not make this instance exit.
+            bool peerRunning = HasPeerInstanceOnDesktop(desktop);
+            bool ownerTrusted = Common.IsTrustedNamedObjectOwner(
+                Common.GetWaitHandleOwner(mutex));
+            mutex.Dispose();
+            if (peerRunning || ownerTrusted)
+            {
+                return true;
+            }
+
+            Logger.Log($"Single-instance mutex {mutexName} is held by an untrusted owner "
+                + "with no peer instance running; treating it as squatted and continuing.");
+            return false;
+        }
+        catch (Exception e)
+        {
+            // The check itself failing must not kill a legitimate instance;
+            // AssertOneInstancePerDesktopSession re-checks once the form
+            // exists.
+            Logger.Log(e);
+            return false;
+        }
     }
 
 #pragma warning disable SA1307 // Accessible fields should begin with upper-case letter
     internal static EventWaitHandle oneInstanceCheck;
 #pragma warning restore SA1307
 
+    // Release both guards before starting a replacement process (restart
+    // handover), so the replacement is not mistaken for a second instance.
+    // Never throws. Mutex ownership is thread-affine: when called from a
+    // thread other than the one that claimed it, ReleaseMutex throws and
+    // the handle close plus the replacement's wait cover the handover
+    // until this process exits.
+    internal static void ReleaseOneInstanceGuard()
+    {
+        try
+        {
+            oneInstanceCheck?.Close();
+        }
+        catch (Exception e) when (e is ObjectDisposedException or System.IO.IOException)
+        {
+            Logger.Log("Single-instance event close failed: " + e.Message);
+        }
+
+        oneInstanceCheck = null;
+
+        Mutex mutex = oneInstanceMutex;
+        oneInstanceMutex = null;
+        bool held = oneInstanceMutexHeld;
+        oneInstanceMutexHeld = false;
+        if (mutex == null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (held)
+            {
+                mutex.ReleaseMutex();
+            }
+        }
+        catch (ApplicationException e)
+        {
+            Logger.Log("Single-instance mutex released by process exit instead: " + e.Message);
+        }
+        finally
+        {
+            mutex.Dispose();
+        }
+    }
+
     internal static void AssertOneInstancePerDesktopSession()
     {
+        // Claim (or re-claim after a failed restart handover) the mutex
+        // first; a genuine holder means this copy must not run.
+        if (!oneInstanceMutexHeld && CheckSecondInstance(true))
+        {
+            Logger.TelemetryLogTrace("Second instance found (mutex).", SeverityLevel.Warning, true);
+            Process.GetCurrentProcess().KillProcess(true);
+            return;
+        }
+
         string desktop = WinAPI.GetMyDesktop();
-        string eventName = $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-{desktop}-{Common.CurrentProcess.SessionId}";
+        string eventName = $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-{desktop}-{Process.GetCurrentProcess().SessionId}";
         oneInstanceCheck = Common.CreateGlobalEvent(eventName, out bool created);
 
         if (created)
@@ -1115,7 +1305,7 @@ internal static class MachineStuff
         if (HasPeerInstanceOnDesktop(desktop))
         {
             Logger.TelemetryLogTrace($"Second instance found: {eventName}.", SeverityLevel.Warning, true);
-            Common.CurrentProcess.KillProcess(true);
+            Process.GetCurrentProcess().KillProcess(true);
             return;
         }
 
@@ -1130,14 +1320,14 @@ internal static class MachineStuff
     {
         try
         {
-            int sessionId = Common.CurrentProcess.SessionId;
+            int sessionId = Process.GetCurrentProcess().SessionId;
             foreach (var process in Process.GetProcessesByName(Common.BinaryName))
             {
                 using (process)
                 {
                     try
                     {
-                        if (process.Id == Common.CurrentProcess.Id
+                        if (process.Id == Environment.ProcessId
                             || process.SessionId != sessionId)
                         {
                             continue;
@@ -1146,7 +1336,8 @@ internal static class MachineStuff
                         string commandLine = ServiceHost.TryGetProcessCommandLine(process.Id);
                         if (commandLine == null
                             || !ServiceMode.TryParseCommandLineArguments(commandLine, out var arguments)
-                            || !ServiceMode.PathsEqual(arguments[0], Application.ExecutablePath))
+                            || !ServiceMode.PathsEqual(arguments[0], Application.ExecutablePath)
+                            || IsAuxiliaryInvocation(arguments.ToArray()))
                         {
                             continue;
                         }

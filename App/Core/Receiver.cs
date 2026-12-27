@@ -355,7 +355,11 @@ internal static class Receiver
                         }
                         catch (Exception e)
                         {
+#if PORTABLE_SINGLE_FILE
+                            _ = PortableApplication.ReportBackgroundException("ClipboardAsk", e);
+#else
                             Logger.Log(e);
+#endif
                         }
                     });
                 }
@@ -391,10 +395,20 @@ internal static class Receiver
 
                 if (tcp != null)
                 {
+                    // Synchronous by design: this thread is the only reader
+                    // of the peer's decrypted stream, and interleaved input
+                    // packets are dispatched from inside the receive loop.
+                    // ReceiveClipboardDataUsingTCP bounds the wait with
+                    // socket receive timeouts, so a peer that stops sending
+                    // mid-message cannot block this thread indefinitely.
                     Clipboard.ReceiveClipboardDataUsingTCP(
                         package,
                         package.Type == PackageType.ClipboardImage,
                         tcp);
+                }
+                else
+                {
+                    Logger.Log("Inline clipboard data arrived without a connection; dropping it.");
                 }
 
                 break;

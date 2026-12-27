@@ -491,4 +491,330 @@ public sealed class ServiceModeTests
             "{\"desktop\":\"winsta0\\\\winlogon\"}", out _));
     }
 
+    [TestMethod]
+    public void MaintenanceUserSidFallsBackToSessionUserForSystemSettingsWindow()
+    {
+        const string user = "S-1-5-21-1000-2000-3000-1001";
+        const string other = "S-1-5-21-1000-2000-3000-1002";
+
+        // Normal interactive settings window: its own SID.
+        Assert.AreEqual(user, ServiceMode.ChooseMaintenanceUserSid(user, other));
+        // SYSTEM settings window (service-launched instance): the session
+        // user's SID instead of S-1-5-18, which used to fail install.
+        Assert.AreEqual(user, ServiceMode.ChooseMaintenanceUserSid("S-1-5-18", user));
+        Assert.AreEqual(user, ServiceMode.ChooseMaintenanceUserSid(null, user));
+        // Neither usable: empty, and the elevated side preserves the
+        // existing DACL entry instead of failing.
+        Assert.AreEqual(string.Empty, ServiceMode.ChooseMaintenanceUserSid("S-1-5-18", null));
+        Assert.AreEqual(string.Empty, ServiceMode.ChooseMaintenanceUserSid("S-1-1-0", "S-1-5-32-544"));
+    }
+
+    [TestMethod]
+    public void ExistingDaclUserEntryIsPreservedForRepair()
+    {
+        const string user = "S-1-5-21-1000-2000-3000-1001";
+        string descriptor = ServiceMode.BuildSecurityDescriptor(user);
+
+        Assert.AreEqual(user, ServiceMode.ExtractUserSidFromSecurityDescriptor(descriptor));
+        // No per-user entry: nothing to preserve.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            ServiceMode.BuildSecurityDescriptor(null)));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(null));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(string.Empty));
+        // A valid user SID without start/stop rights is only a fallback;
+        // the RPWP entry wins when both exist.
+        const string other = "S-1-5-21-1000-2000-3000-1002";
+        string mixed = "D:(A;;CCLCSWLOCRRC;;;" + other + ")(A;;RPWPDTLO;;;" + user + ")";
+        Assert.AreEqual(user, ServiceMode.ExtractUserSidFromSecurityDescriptor(mixed));
+    }
+
+    [TestMethod]
+    public void MaintenanceCallerIsParsedForMonitorStopExclusion()
+    {
+        string quotedExe = "\"" + Exe + "\"";
+        string repair = quotedExe + " --install-service --prefs \"" + Prefs
+            + "\" --user-sid S-1-5-18 --caller-pid 4242 --caller-start-ticks 123456789";
+        Assert.IsTrue(ServiceMode.TryParseMaintenanceCaller(
+            repair, Exe, out int callerPid, out long callerTicks));
+        Assert.AreEqual(4242, callerPid);
+        Assert.AreEqual(123456789L, callerTicks);
+
+        string uninstall = quotedExe + " --uninstall-service --caller-pid=777";
+        Assert.IsTrue(ServiceMode.TryParseMaintenanceCaller(
+            uninstall, Exe, out callerPid, out callerTicks));
+        Assert.AreEqual(777, callerPid);
+        Assert.AreEqual(0L, callerTicks);
+
+        // Not a maintenance invocation / not this executable: no exclusion.
+        Assert.IsFalse(ServiceMode.TryParseMaintenanceCaller(
+            quotedExe + " default --prefs \"" + Prefs + "\" --caller-pid 4242",
+            Exe, out callerPid, out _));
+        Assert.AreEqual(0, callerPid);
+        Assert.IsFalse(ServiceMode.TryParseMaintenanceCaller(
+            repair, @"C:\Other\MouseWithoutBorders.exe", out _, out _));
+        Assert.IsFalse(ServiceMode.TryParseMaintenanceCaller(null, Exe, out _, out _));
+    }
+
+    [TestMethod]
+    public void InteractiveCopyCommandLineIsNotAServiceChild()
+    {
+        string quotedExe = "\"" + Exe + "\"";
+        Assert.IsTrue(ServiceMode.IsInteractiveCopyCommandLine(quotedExe, Exe, Prefs));
+        Assert.IsTrue(ServiceMode.IsInteractiveCopyCommandLine(
+            quotedExe + " --prefs \"" + Prefs + "\"", Exe, Prefs));
+
+        // Service-launched, service host, maintenance and helper copies are
+        // not the interactive copy covering the default desktop.
+        Assert.IsFalse(ServiceMode.IsInteractiveCopyCommandLine(
+            ServiceMode.BuildChildCommandLine(Exe, "default", Prefs), Exe, Prefs));
+        Assert.IsFalse(ServiceMode.IsInteractiveCopyCommandLine(
+            quotedExe + " --service --prefs \"" + Prefs + "\"", Exe, Prefs));
+        Assert.IsFalse(ServiceMode.IsInteractiveCopyCommandLine(
+            quotedExe + " --install-service --prefs \"" + Prefs + "\"", Exe, Prefs));
+        // Another portable copy / another preferences file.
+        Assert.IsFalse(ServiceMode.IsInteractiveCopyCommandLine(
+            quotedExe, @"C:\Other\MouseWithoutBorders.exe", Prefs));
+        Assert.IsFalse(ServiceMode.IsInteractiveCopyCommandLine(
+            quotedExe + " --prefs \"C:\\Users\\Other\\MouseWithoutBorders.prefs.json\"",
+            Exe, Prefs));
+        Assert.IsFalse(ServiceMode.IsInteractiveCopyCommandLine(null, Exe, Prefs));
+    }
+
+    [TestMethod]
+    public void LaunchQuotaIgnoresCoexistenceAndNeverStrandsWinlogon()
+    {
+        var now = new DateTime(2026, 12, 27, 12, 0, 0, DateTimeKind.Utc);
+
+        // No counted launches (coexistence/transient failures never count):
+        // allowed, subject only to attempt spacing.
+        Assert.IsTrue(ServiceHost.ShouldAllowLaunch(
+            Array.Empty<DateTime>(), default, now, "default"));
+        Assert.IsFalse(ServiceHost.ShouldAllowLaunch(
+            Array.Empty<DateTime>(), now.AddSeconds(-5), now, "default"));
+
+        // Quota exhausted on default: refused.
+        var five = new[]
+        {
+            now.AddMinutes(-4), now.AddMinutes(-3), now.AddMinutes(-2),
+            now.AddSeconds(-90), now.AddSeconds(-30),
+        };
+        Assert.IsFalse(ServiceHost.ShouldAllowLaunch(five, now.AddSeconds(-30), now, "default"));
+
+        // Winlogon is never stranded for the whole quota window: one launch
+        // per minute is still allowed, but not sooner.
+        Assert.IsFalse(ServiceHost.ShouldAllowLaunch(five, now.AddSeconds(-30), now, "winlogon"));
+        var fiveOlder = new[]
+        {
+            now.AddMinutes(-4), now.AddMinutes(-3), now.AddMinutes(-2),
+            now.AddSeconds(-120), now.AddSeconds(-61),
+        };
+        Assert.IsTrue(ServiceHost.ShouldAllowLaunch(fiveOlder, now.AddSeconds(-61), now, "winlogon"));
+
+        // Old launches fall out of the window.
+        Assert.IsTrue(ServiceHost.ShouldAllowLaunch(
+            new[] { now.AddMinutes(-6), now.AddMinutes(-6), now.AddMinutes(-6),
+                    now.AddMinutes(-6), now.AddMinutes(-6) },
+            default, now, "default"));
+
+        // Refund rule: healthy lifetime or coexistence is not a crash loop.
+        Assert.IsTrue(ServiceHost.ShouldRefundLaunch(now.AddMinutes(-2), now, false));
+        Assert.IsFalse(ServiceHost.ShouldRefundLaunch(now.AddSeconds(-10), now, false));
+        Assert.IsTrue(ServiceHost.ShouldRefundLaunch(now.AddSeconds(-10), now, true));
+    }
+
+    [TestMethod]
+    public void HungChildNeedsSustainedUnresponsivenessAfterStartupGrace()
+    {
+        var now = new DateTime(2026, 12, 27, 12, 0, 0, DateTimeKind.Utc);
+        DateTime launched = now.AddMinutes(-10);
+
+        Assert.IsFalse(ServiceHost.ShouldTerminateHungChild(launched, default, 0, now));
+        // One observation, however old its timestamp (sleep/resume), is not enough.
+        Assert.IsFalse(ServiceHost.ShouldTerminateHungChild(
+            launched, now.AddMinutes(-5), 1, now));
+        Assert.IsFalse(ServiceHost.ShouldTerminateHungChild(
+            launched, now.AddSeconds(-70), 2, now));
+        // Sustained across polls for over a minute: hung.
+        Assert.IsTrue(ServiceHost.ShouldTerminateHungChild(
+            launched, now.AddSeconds(-70), 3, now));
+        Assert.IsFalse(ServiceHost.ShouldTerminateHungChild(
+            launched, now.AddSeconds(-30), 5, now));
+        // Startup grace: a just-launched child is never judged hung.
+        Assert.IsFalse(ServiceHost.ShouldTerminateHungChild(
+            now.AddSeconds(-30), now.AddSeconds(-70), 5, now));
+    }
+
+    [TestMethod]
+    public void PrefsAccessFilesIncludeLockFile()
+    {
+        string[] files = ServiceHost.PrefsAccessFiles(Prefs);
+        CollectionAssert.AreEqual(
+            new[] { Prefs, Prefs + ".bak", Prefs + ".lock" }, files);
+        Assert.AreEqual(
+            Prefs + ".lock", PortableSettingsStore.GetLockPath(Prefs));
+    }
+
+    [TestMethod]
+    public void UseServiceParsingIsOneSharedImplementation()
+    {
+        // Every document shape must mean the same to the settings side
+        // (PortableSettingsStore) and the monitor (ServiceHost): missing
+        // field is unavailable/keep-running, stringified booleans accepted.
+        (string Json, bool? Expected)[] cases =
+        {
+            ("{\"properties\":{\"UseService\":true}}", true),
+            ("{\"properties\":{\"UseService\":false}}", false),
+            ("{\"properties\":{\"UseService\":\"true\"}}", true),
+            ("{\"properties\":{\"UseService\":{\"value\":\"false\"}}} ", false),
+            ("{\"PROPERTIES\":{\"useservice\":{\"VALUE\":true}}}", true),
+            ("{\"properties\":{}}", null),
+            ("{}", null),
+            ("{\"properties\":{\"UseService\":\"yes\"}}", null),
+            ("{\"properties\":{\"UseService\":1}}", null),
+            ("not json", null),
+        };
+
+        string directory = Path.Combine(Path.GetTempPath(), "mwb-service-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "MouseWithoutBorders.prefs.json");
+            foreach (var (json, expected) in cases)
+            {
+                Assert.AreEqual(expected, PortableSettingsStore.TryParseUseService(json), json);
+                File.WriteAllText(path, json);
+                UseServiceState state = ServiceHost.ReadUseServiceState(path);
+                Assert.AreEqual(
+                    expected == true ? UseServiceState.Enabled
+                        : expected == false ? UseServiceState.Disabled
+                        : UseServiceState.Unavailable,
+                    state, json);
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task WriteUseServiceFlagWaitsForCrossProcessLock()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "mwb-service-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "MouseWithoutBorders.prefs.json");
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":false}}");
+
+            // Another preferences writer holds the .lock: the elevated flag
+            // write must wait for the same lock, not write unlocked.
+            using var held = new FileStream(
+                path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            var write = Task.Run(() => ServiceHost.WriteUseServiceFlag(path, enabled: true));
+            await Task.Delay(300);
+            Assert.IsFalse(write.IsCompleted);
+
+            held.Dispose();
+            Assert.IsTrue(await write.WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void FailedAttemptsRateLimitAndClearOnSuccess()
+    {
+        FailedAttemptTracker.ResetForTests();
+        try
+        {
+            var now = new DateTime(2026, 12, 27, 0, 0, 0, DateTimeKind.Utc);
+            for (int i = 0; i < FailedAttemptTracker.RateLimitThreshold - 1; i++)
+            {
+                FailedAttemptTracker.Record("192.0.2.7:1000", now);
+            }
+
+            Assert.IsFalse(FailedAttemptTracker.IsRateLimited("192.0.2.7:2000", now));
+
+            FailedAttemptTracker.Record("192.0.2.7:1000", now);
+            // At the threshold the address is refused, whatever source port.
+            Assert.IsTrue(FailedAttemptTracker.IsRateLimited("192.0.2.7:2000", now));
+            Assert.IsTrue(FailedAttemptTracker.IsRateLimited(
+                "192.0.2.7:2000", now + FailedAttemptTracker.RateLimitCooldown - TimeSpan.FromSeconds(1)));
+            // Cooldown expires (refused connections record nothing).
+            Assert.IsFalse(FailedAttemptTracker.IsRateLimited(
+                "192.0.2.7:2000", now + FailedAttemptTracker.RateLimitCooldown + TimeSpan.FromSeconds(1)));
+            // Other addresses are unaffected.
+            Assert.IsFalse(FailedAttemptTracker.IsRateLimited("192.0.2.8:2000", now));
+
+            // Successful authentication clears the failures.
+            FailedAttemptTracker.Clear("192.0.2.7:3000");
+            Assert.IsFalse(FailedAttemptTracker.IsRateLimited("192.0.2.7:2000", now));
+            Assert.AreEqual(1, FailedAttemptTracker.Record("192.0.2.7:1000", now));
+        }
+        finally
+        {
+            FailedAttemptTracker.ResetForTests();
+        }
+    }
+
+    [TestMethod]
+    public void UnauthenticatedGateCapsGlobalAndPerIpConcurrency()
+    {
+        UnauthenticatedConnectionGate.ResetForTests();
+        var leases = new List<IDisposable>();
+        try
+        {
+            // Per-IP cap.
+            for (int i = 0; i < UnauthenticatedConnectionGate.MaxPerIp; i++)
+            {
+                Assert.IsTrue(UnauthenticatedConnectionGate.TryAcquire(
+                    "192.0.2.1:" + (1000 + i), out IDisposable lease));
+                leases.Add(lease);
+            }
+
+            Assert.IsFalse(UnauthenticatedConnectionGate.TryAcquire(
+                "192.0.2.1:9999", out IDisposable refused));
+            Assert.IsNull(refused);
+
+            // Releasing one (authentication) frees exactly one slot;
+            // double disposal does not free another.
+            leases[0].Dispose();
+            leases[0].Dispose();
+            Assert.AreEqual(
+                UnauthenticatedConnectionGate.MaxPerIp - 1,
+                UnauthenticatedConnectionGate.GlobalCount);
+            Assert.IsTrue(UnauthenticatedConnectionGate.TryAcquire(
+                "192.0.2.1:9999", out IDisposable reacquired));
+            leases.Add(reacquired);
+
+            // Global cap across addresses.
+            int ip = 2;
+            while (UnauthenticatedConnectionGate.GlobalCount
+                < UnauthenticatedConnectionGate.MaxGlobal)
+            {
+                Assert.IsTrue(UnauthenticatedConnectionGate.TryAcquire(
+                    "192.0.2." + ip++ + ":1000", out IDisposable lease));
+                leases.Add(lease);
+            }
+
+            Assert.IsFalse(UnauthenticatedConnectionGate.TryAcquire(
+                "198.51.100.1:1000", out _));
+        }
+        finally
+        {
+            foreach (IDisposable lease in leases)
+            {
+                lease.Dispose();
+            }
+
+            UnauthenticatedConnectionGate.ResetForTests();
+        }
+
+        Assert.AreEqual(0, UnauthenticatedConnectionGate.GlobalCount);
+    }
+
 }

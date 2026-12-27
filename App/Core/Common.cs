@@ -403,18 +403,37 @@ internal static class Common
         Logger.LogDebug("SOCKET MUTEX RELEASED.");
     }
 
-    internal static void AcquireSocketMutex()
+    /// <summary>True while this process holds <see cref="SocketMutex"/>.</summary>
+    internal static bool SocketMutexHeld => Volatile.Read(ref socketMutexHoldCount) > 0;
+
+    internal const int SocketMutexWaitTimeoutMilliseconds = 60000;
+
+    /// <summary>
+    /// Waits for the cross-desktop socket mutex. Returns true only when
+    /// this process actually owns it afterwards. A timeout (another
+    /// desktop instance still owns it, or the name is squatted and held)
+    /// is reported and returns false instead of being recorded as
+    /// ownership: callers can then decide not to bind sockets, and the
+    /// matching release stays a no-op rather than throwing or releasing
+    /// somebody else's hold. Never throws for a disposed/squatted mutex.
+    /// </summary>
+    internal static bool AcquireSocketMutex() =>
+        AcquireSocketMutex(SocketMutexWaitTimeoutMilliseconds);
+
+    internal static bool AcquireSocketMutex(int waitTimeoutMilliseconds)
     {
         if (SocketMutex == null)
         {
             Logger.LogDebug("SOCKET MUTEX NULL.");
-            return;
+            return false;
         }
 
         Logger.LogDebug("SOCKET MUTEX BEGIN WAIT.");
-        int waitTimeout = 60000; // TcpListener.Stop may take very long to complete for some reason.
+        // TcpListener.Stop may take very long to complete for some reason.
+        int waitTimeout = Math.Max(0, waitTimeoutMilliseconds);
         bool acquired = false;
         bool abandoned = false;
+        string waitError = null;
         bool acquireMutex = ExecuteAndTrace(
             "Waiting for sockets to close",
             () =>
@@ -429,6 +448,13 @@ internal static class Common
                     acquired = true;
                     abandoned = true;
                 }
+                catch (Exception e) when (e is ObjectDisposedException
+                    or UnauthorizedAccessException or IOException)
+                {
+                    // Squatted/disposed handle: continue unguarded rather
+                    // than dying inside the socket constructor.
+                    waitError = e.Message;
+                }
             },
             TimeSpan.FromSeconds(5));
 
@@ -440,11 +466,17 @@ internal static class Common
                 Logger.Log("Socket mutex was abandoned by its previous owner; ownership taken.");
             }
         }
+        else if (waitError != null)
+        {
+            Logger.TelemetryLogTrace(
+                $"Socket mutex could not be waited on ({waitError}); continuing without owning it.",
+                SeverityLevel.Warning);
+        }
         else
         {
             // Timed out: another desktop instance (or a squatter holding the
             // name) still owns it. Proceeding as if we owned it corrupts the
-            // release accounting; log loudly and continue unguarded.
+            // release accounting; log loudly and report not-held.
             Process[] ps = Process.GetProcessesByName(Common.BinaryName);
             Logger.TelemetryLogTrace($"Socket mutex wait timed out after {waitTimeout} ms; continuing without owning it. Active: {WinAPI.IsMyDesktopActive()}, Sid/Console: {Process.GetCurrentProcess().SessionId}/{NativeMethods.WTSGetActiveConsoleSessionId()}, Desktop/Input: {WinAPI.GetMyDesktop()}/{WinAPI.GetInputDesktop()}, count: {ps?.Length}.", SeverityLevel.Warning);
         }
@@ -455,6 +487,7 @@ internal static class Common
         }
 
         Logger.LogDebug("SOCKET MUTEX ENDED.");
+        return acquired;
     }
 
     internal static bool BlockingUI { get; private set; }
@@ -477,6 +510,8 @@ internal static class Common
             new Thread(
                 () =>
             {
+              try
+              {
                 for (int i = 0; i < timeout.TotalSeconds; i++)
                 {
                     Thread.Sleep(1000);
@@ -490,11 +525,32 @@ internal static class Common
                 Logger.TelemetryLogTrace($"[{actionName}] took more than {(long)timeout.TotalSeconds}, restarting the process.", SeverityLevel.Warning, true);
 
                 string desktop = WinAPI.GetMyDesktop();
-                MachineStuff.oneInstanceCheck?.Close();
-                _ = Process.Start(Application.ExecutablePath, desktop);
+                // Free the single-instance guard before starting the
+                // replacement, or it would see this process as the running
+                // instance and exit. Preserve --prefs so the replacement
+                // loads the same preferences (service mode registers a
+                // path that may not be beside the executable).
+                MachineStuff.ReleaseOneInstanceGuard();
+#if PORTABLE_SINGLE_FILE
+                string restartArguments = PortableApplication.RestartArguments(desktop);
+#else
+                string restartArguments = desktop;
+#endif
+                _ = Process.Start(Application.ExecutablePath, restartArguments);
                 Logger.LogDebug($"Started on desktop {desktop}");
 
                 Process.GetCurrentProcess().KillProcess(true);
+              }
+              catch (Exception e)
+              {
+                  // A failed restart must not take the process down with
+                  // no replacement running; log and keep this instance.
+#if PORTABLE_SINGLE_FILE
+                  _ = PortableApplication.ReportBackgroundException("ExecuteAndTrace watchdog", e);
+#else
+                  Logger.Log(e);
+#endif
+              }
             },
                 $"{actionName} watchdog").Start();
         }
@@ -892,7 +948,7 @@ internal static class Common
         if (!showBalloonTip || (!forceShow && !Setting.Values.ShowClipNetStatus) || RunOnLogonDesktop || RunOnScrSaverDesktop)
             return;
         tip = UiLanguage.Text(tip);
-        DoSomethingInUIThread(() => MainForm?.ShowToolTip(tip, timeOutInMilliseconds, icon));
+        DoSomethingInUIThread(() => MainForm?.ShowToolTip(tip, timeOutInMilliseconds, icon, forceShow));
     }
 
     private static FrmMessage topMostMessageForm;

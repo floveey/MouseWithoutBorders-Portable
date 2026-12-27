@@ -80,6 +80,49 @@ public sealed class UiGroupDTests
     }
 
     [TestMethod]
+    public void PairingGuideSitsBelowKeyRowWithBottomClearance()
+    {
+        // Below whichever of the key box / New Key button ends lower,
+        // never pinned to the group bottom where large text overlaps it.
+        Assert.AreEqual(46, FrmMatrix.PairingGuideTop(textBoxBottom: 39, buttonBottom: 42));
+        Assert.AreEqual(64, FrmMatrix.PairingGuideTop(textBoxBottom: 60, buttonBottom: 42));
+        // Required group height leaves exactly 6px under the guide.
+        Assert.AreEqual(69, FrmMatrix.PairingGuideRequiredHeight(guideTop: 46, guideHeight: 17));
+    }
+
+    [TestMethod]
+    public void UiTokensAreTheSharedScale()
+    {
+        Assert.AreEqual(12, UiTokens.PageMargin);
+        Assert.AreEqual(8, UiTokens.CardRadius);
+        Assert.AreEqual(6, UiTokens.ButtonRadius);
+        Assert.AreEqual(4, UiTokens.BoxRadius);
+        Assert.IsTrue(UiTokens.ButtonHeight is >= 28 and <= 32);
+        Assert.IsTrue(UiTokens.SmallButtonHeight is >= 28 and <= 32);
+
+        using var english = UiTokens.DefaultFont(chinese: false);
+        Assert.IsTrue(english.SizeInPoints >= 9f);
+        // A larger size (text scaling) is preserved, never shrunk to 9.
+        using var scaled = UiTokens.DefaultFont(chinese: true, minimumSize: 18f);
+        Assert.AreEqual(18f, scaled.SizeInPoints, 0.01f);
+
+        using var path = UiTokens.RoundedPath(new Rectangle(0, 0, 88, 30), UiTokens.ButtonRadius);
+        Assert.AreEqual(new RectangleF(0, 0, 88, 30), path.GetBounds());
+    }
+
+    [TestMethod]
+    public void FileTransfersButtonRightEdgeUsesPageMargin()
+    {
+        var bar = new Rectangle(0, 0, 640, 36);
+        var bounds = FrmMatrix.FileTransfersButtonBounds(
+            clientWidth: 640, bar, selectorRight: 152, selectorHeight: 28,
+            textSize: new Size(90, 15), gap: UiTokens.PageMargin);
+        Assert.AreEqual(640 - UiTokens.PageMargin, bounds.Right);
+        Assert.AreEqual(28, bounds.Height);
+        Assert.IsTrue(bounds.Left > 152);
+    }
+
+    [TestMethod]
     public void DiagnosticsReadmeIsBilingual()
     {
         string manifest = DiagnosticExport.BuildManifest();

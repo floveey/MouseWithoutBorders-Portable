@@ -59,7 +59,7 @@ namespace MouseWithoutBorders
             textBoxContributors.Text += "\r\n* Loren Ponten\t\t- Surface Hub";
             textBoxContributors.Text += "\r\n* Paul Schmitt\t\t- WWL";
 
-            textBoxContributors.Text += "\r\n\r\n* And many other Users!";
+            textBoxContributors.Text += MouseWithoutBorders.Class.UiLanguage.Text("\r\n\r\n* And many other Users!");
 
 #if PORTABLE_SINGLE_FILE
             ApplyPortableAboutContent();

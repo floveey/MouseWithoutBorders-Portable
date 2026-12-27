@@ -151,12 +151,22 @@ namespace MouseWithoutBorders.Class
     /// Counts invalid-handshake attempts per remote IP (not per endpoint:
     /// rotating source ports must not reset the count), with a hard cap on
     /// tracked addresses and expiry, so a flood from many addresses cannot
-    /// grow the table without bound. Pure/lock-guarded so it is unit-testable.
+    /// grow the table without bound. Counting alone does not slow an
+    /// attacker down, so it also rate-limits: once an address reaches
+    /// <see cref="RateLimitThreshold"/> failures, new unauthenticated
+    /// connections from it are refused for <see cref="RateLimitCooldown"/>
+    /// after the last failure (refused connections record nothing, so the
+    /// cooldown is not extended by hammering; the next attempt after it
+    /// either authenticates -- clearing the entry -- or fails and starts a
+    /// fresh cooldown, i.e. about one guess per minute). Pure/lock-guarded
+    /// so it is unit-testable.
     /// </summary>
     internal static class FailedAttemptTracker
     {
         internal const int MaxEntries = 256;
         internal const int MaxCount = 1000;
+        internal const int RateLimitThreshold = 10;
+        internal static readonly TimeSpan RateLimitCooldown = TimeSpan.FromSeconds(60);
         private static readonly TimeSpan EntryLifetime = TimeSpan.FromMinutes(10);
         private static readonly Dictionary<string, (int Count, DateTime LastSeenUtc)> Entries = new();
         private static readonly object EntriesLock = new();
@@ -232,6 +242,46 @@ namespace MouseWithoutBorders.Class
             }
         }
 
+        /// <summary>
+        /// True when new unauthenticated connections from this address must
+        /// be refused outright (see class summary).
+        /// </summary>
+        internal static bool IsRateLimited(string remoteEndPoint, DateTime utcNow)
+        {
+            string ip = NormalizeIp(remoteEndPoint);
+            if (ip.Length == 0)
+            {
+                return false;
+            }
+
+            lock (EntriesLock)
+            {
+                PruneExpired(utcNow);
+                return Entries.TryGetValue(ip, out var entry)
+                    && entry.Count >= RateLimitThreshold
+                    && utcNow - entry.LastSeenUtc < RateLimitCooldown;
+            }
+        }
+
+        /// <summary>
+        /// A successful authentication clears the address's failures, so a
+        /// peer that fixed its security key is not kept out by old attempts
+        /// (beyond at most one cooldown already in progress).
+        /// </summary>
+        internal static void Clear(string remoteEndPoint)
+        {
+            string ip = NormalizeIp(remoteEndPoint);
+            if (ip.Length == 0)
+            {
+                return;
+            }
+
+            lock (EntriesLock)
+            {
+                Entries.Remove(ip);
+            }
+        }
+
         private static void PruneExpired(DateTime utcNow)
         {
             List<string> expired = null;
@@ -272,6 +322,111 @@ namespace MouseWithoutBorders.Class
         }
     }
 
+    /// <summary>
+    /// Bounds concurrent unauthenticated inbound connections (message and
+    /// clipboard sockets share the budget): at most
+    /// <see cref="MaxGlobal"/> in total and <see cref="MaxPerIp"/> per
+    /// remote IP. Without it, a flood of connections that never complete
+    /// the handshake each pin a thread/socket until the receive timeout,
+    /// and the accept loop spawns unbounded tasks. A lease is held from
+    /// accept until the peer authenticates (or the connection ends), then
+    /// disposed exactly once. Pure/lock-guarded so it is unit-testable.
+    /// </summary>
+    internal static class UnauthenticatedConnectionGate
+    {
+        internal const int MaxGlobal = 16;
+        internal const int MaxPerIp = 4;
+
+        private static readonly Dictionary<string, int> PerIp = new();
+        private static readonly object GateLock = new();
+        private static int _global;
+
+        internal static int GlobalCount
+        {
+            get
+            {
+                lock (GateLock)
+                {
+                    return _global;
+                }
+            }
+        }
+
+        internal static void ResetForTests()
+        {
+            lock (GateLock)
+            {
+                PerIp.Clear();
+                _global = 0;
+            }
+        }
+
+        internal static bool TryAcquire(string remoteEndPoint, out IDisposable lease)
+        {
+            lease = null;
+            string ip = FailedAttemptTracker.NormalizeIp(remoteEndPoint);
+            lock (GateLock)
+            {
+                if (_global >= MaxGlobal)
+                {
+                    return false;
+                }
+
+                if (ip.Length > 0
+                    && PerIp.TryGetValue(ip, out int count)
+                    && count >= MaxPerIp)
+                {
+                    return false;
+                }
+
+                _global++;
+                if (ip.Length > 0)
+                {
+                    PerIp[ip] = PerIp.TryGetValue(ip, out int existing) ? existing + 1 : 1;
+                }
+
+                lease = new Lease(ip);
+                return true;
+            }
+        }
+
+        private sealed class Lease : IDisposable
+        {
+            private string _ip;
+
+            internal Lease(string ip) => _ip = ip;
+
+            public void Dispose()
+            {
+                string ip = Interlocked.Exchange(ref _ip, null);
+                if (ip == null)
+                {
+                    return;
+                }
+
+                lock (GateLock)
+                {
+                    if (_global > 0)
+                    {
+                        _global--;
+                    }
+
+                    if (ip.Length > 0 && PerIp.TryGetValue(ip, out int count))
+                    {
+                        if (count <= 1)
+                        {
+                            PerIp.Remove(ip);
+                        }
+                        else
+                        {
+                            PerIp[ip] = count - 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     internal class SocketStuff
     {
         private readonly int bASE_PORT;
@@ -295,6 +450,52 @@ namespace MouseWithoutBorders.Class
             get;
 
             // set { tcpPort = value; }
+        }
+
+        // Unauthenticated inbound admission (rate limit + concurrency gate),
+        // checked at accept time before any DNS lookup or task/thread is
+        // spawned for the connection. Rejections are logged throttled so a
+        // flood cannot flood the log either.
+        private static int unauthenticatedRejections;
+
+        internal static bool TryAdmitUnauthenticated(Socket socket, out IDisposable lease)
+        {
+            lease = null;
+            string remoteEndPoint;
+            try
+            {
+                remoteEndPoint = socket.RemoteEndPoint?.ToString() ?? string.Empty;
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException
+                or InvalidOperationException)
+            {
+                return false;
+            }
+
+            if (FailedAttemptTracker.IsRateLimited(remoteEndPoint, DateTime.UtcNow))
+            {
+                LogUnauthenticatedRejection(remoteEndPoint, "rate-limited after repeated invalid handshakes");
+                return false;
+            }
+
+            if (!UnauthenticatedConnectionGate.TryAcquire(remoteEndPoint, out lease))
+            {
+                LogUnauthenticatedRejection(remoteEndPoint, "too many concurrent unauthenticated connections");
+                return false;
+            }
+
+            return true;
+        }
+
+        private static void LogUnauthenticatedRejection(string remoteEndPoint, string reason)
+        {
+            int count = Interlocked.Increment(ref unauthenticatedRejections);
+            if (count == 1 || count % 50 == 0)
+            {
+                Logger.Log($"Refusing unauthenticated connection from "
+                    + $"[{FailedAttemptTracker.NormalizeIp(remoteEndPoint)}]: {reason} "
+                    + $"({count} refusals so far).");
+            }
         }
 
         private static bool firstRun;
@@ -813,14 +1014,21 @@ namespace MouseWithoutBorders.Class
                     Logger.LogDebug("TCPServerThread: Waiting for request...");
                     Socket s = server.AcceptSocket();
 
+                    if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+                    {
+                        try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                        continue;
+                    }
+
                     _ = Task.Run(() =>
                     {
                         try
                         {
-                            AddSocket(s);
+                            AddSocket(s, lease);
                         }
                         catch (Exception e)
                         {
+                            lease.Dispose();
                             Logger.Log(e);
                         }
                     });
@@ -880,15 +1088,15 @@ namespace MouseWithoutBorders.Class
             return string.IsNullOrEmpty(name) ? stringIP : name;
         }
 
-        private void AddSocket(Socket s)
+        private void AddSocket(Socket s, IDisposable unauthenticatedLease)
         {
             string machineName = GetMachineNameFromSocket(s);
             Logger.Log($"New connection from client: [{machineName}].");
             TcpSk tcp = AddTcpSocket(false, s, SocketStatus.Connecting, machineName);
-            StartNewTcpServer(tcp, machineName);
+            StartNewTcpServer(tcp, machineName, unauthenticatedLease);
         }
 
-        private void StartNewTcpServer(TcpSk tcp, string machineName)
+        private void StartNewTcpServer(TcpSk tcp, string machineName, IDisposable unauthenticatedLease)
         {
             void ServerThread()
             {
@@ -899,7 +1107,7 @@ namespace MouseWithoutBorders.Class
                 try
                 {
                     // Receiving packages
-                    MainTCPRoutine(tcp, machineName, false);
+                    MainTCPRoutine(tcp, machineName, false, unauthenticatedLease);
                 }
                 catch (Exception e)
                 {
@@ -1368,8 +1576,23 @@ namespace MouseWithoutBorders.Class
 
         private long lastRemoteMachineID;
 
-        private void MainTCPRoutine(TcpSk tcp, string machineName, bool isClient)
+        // Unauthenticated phase bounds: a peer that never completes the
+        // handshake must not pin this thread/socket indefinitely. Each
+        // receive waits at most HandshakeReceiveTimeoutMs and the whole
+        // handshake must finish within HandshakeDeadline; both are lifted
+        // once the peer is trusted (an authenticated idle connection may
+        // legitimately stay silent between heartbeats/sleep).
+        internal const int HandshakeReceiveTimeoutMs = 15_000;
+        internal static readonly TimeSpan HandshakeDeadline = TimeSpan.FromSeconds(30);
+
+        private void MainTCPRoutine(
+            TcpSk tcp, string machineName, bool isClient,
+            IDisposable unauthenticatedLease = null)
         {
+            // Released early on authentication; the using also covers every
+            // early return/exception path (lease disposal is idempotent).
+            using IDisposable leaseGuard = unauthenticatedLease;
+            DateTime handshakeDeadlineUtc = DateTime.UtcNow + HandshakeDeadline;
             int packageCount = 0;
             DATA d;
             string remoteMachine = string.Empty;
@@ -1394,6 +1617,7 @@ namespace MouseWithoutBorders.Class
                 currentSocket.ReceiveBufferSize = Package.PACKAGE_SIZE * 10000;
                 currentSocket.NoDelay = true; // This is very interesting to know:(
                 currentSocket.SendTimeout = 500;
+                currentSocket.ReceiveTimeout = HandshakeReceiveTimeoutMs;
                 currentSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 try
                 {
@@ -1444,6 +1668,15 @@ namespace MouseWithoutBorders.Class
             {
                 try
                 {
+                    if (packageCount >= 0 && DateTime.UtcNow > handshakeDeadlineUtc)
+                    {
+                        Logger.Log($"Handshake with {remoteMachine}/{strIP} did not "
+                            + "complete in time; closing the unauthenticated connection.");
+                        UpdateTcpSockets(currentTcp, SocketStatus.Timeout);
+                        currentSocket.Close();
+                        break;
+                    }
+
                     DATA package = TcpReceiveData(currentTcp, out int receivedCount);
                     remoteID = package.Src;
 
@@ -1556,6 +1789,18 @@ namespace MouseWithoutBorders.Class
                                     }
 
                                     packageCount = -1; // Trusted
+                                    // Authenticated: lift the unauthenticated
+                                    // bounds and free the concurrency slot.
+                                    try { currentSocket.ReceiveTimeout = 0; }
+                                    catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
+                                    unauthenticatedLease?.Dispose();
+                                    try
+                                    {
+                                        FailedAttemptTracker.Clear(
+                                            currentSocket.RemoteEndPoint?.ToString());
+                                    }
+                                    catch (Exception e) when (e is SocketException or ObjectDisposedException
+                                        or InvalidOperationException) { }
                                     InvalidKeyFound = false;
                                     currentTcp.MachineId = (uint)remoteID;
                                     currentTcp.Status = SocketStatus.Connected;
@@ -1752,6 +1997,16 @@ namespace MouseWithoutBorders.Class
 
                 if (s != null)
                 {
+                    // Same unauthenticated admission as the message socket:
+                    // rate limit + shared concurrency gate, before spawning
+                    // a task. The clipboard handshake itself already has a
+                    // 30 s receive/send timeout (Clipboard.ShakeHand).
+                    if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+                    {
+                        try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                        continue;
+                    }
+
                     try
                     {
                         new Task(() =>
@@ -1763,11 +2018,12 @@ namespace MouseWithoutBorders.Class
                             System.Threading.Thread thread = Thread.CurrentThread;
                             thread.Name = $"{nameof(SendOrReceiveClipboardData)}.{thread.ManagedThreadId}";
                             Thread.UpdateThreads(thread);
-                            SendOrReceiveClipboardData(s);
+                            SendOrReceiveClipboardData(s, lease);
                         }).Start();
                     }
                     catch (Exception e)
                     {
+                        lease.Dispose();
                         Logger.Log(e);
                     }
                 }
@@ -1775,8 +2031,12 @@ namespace MouseWithoutBorders.Class
             while (true);
         }
 
-        internal static void SendOrReceiveClipboardData(Socket s)
+        internal static void SendOrReceiveClipboardData(Socket s, IDisposable unauthenticatedLease = null)
         {
+            // Released once ShakeHand authenticates the peer (a long file
+            // transfer must not occupy an unauthenticated slot); the using
+            // covers the failure paths. Disposal is idempotent.
+            using IDisposable leaseGuard = unauthenticatedLease;
             try
             {
                 string remoteEndPoint = s.RemoteEndPoint.ToString();
@@ -1791,8 +2051,10 @@ namespace MouseWithoutBorders.Class
                     s.Close();
                     return;
                 }
+
                 else
                 {
+                    unauthenticatedLease?.Dispose();
                     Logger.LogDebug($"{nameof(SendOrReceiveClipboardData)}: Clipboard connection accepted: " + remoteEndPoint);
                     Common.SetToggleIcon(new int[Common.TOGGLE_ICONS_SIZE] { Common.ICON_SMALL_CLIPBOARD, -1, -1, -1 });
                 }

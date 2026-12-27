@@ -68,7 +68,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         TopMost = installingExistingPreferences;
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(640, 575);
+        ClientSize = new Size(640, 639);
         // At high DPI on a small screen the scaled dialog can exceed the
         // working area; clamp it (OnLoad/DpiChanged) and scroll instead of
         // pushing the Install/Cancel buttons off screen.
@@ -102,6 +102,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Location = new Point(512, 22),
             Size = new Size(100, 25),
         };
+        languageSelector.AccessibleName = "语言 / Language";
         languageSelector.Items.AddRange(new object[] { "简体中文", "English" });
         languageSelector.SelectedIndex = UiLanguage.Language == UiLanguage.English ? 1 : 0;
         languageSelector.SelectedIndexChanged += (_, _) =>
@@ -150,10 +151,22 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Text = UiLanguage.Format("This computer: {0}", Environment.MachineName),
         };
 
+        var pairingStepsLabel = new Label
+        {
+            AutoSize = true,
+            Font = SystemFonts.MessageBoxFont,
+            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(34, 107, 62),
+            Location = new Point(30, 134),
+            MaximumSize = new Size(580, 0),
+            Text = installingExistingPreferences
+                ? "Your security key and computer layout move with the installed copy, so pairing keeps working."
+                : "Pairing steps: 1) Finish this setup on the first PC and copy its security key from Settings. 2) Install or run Mouse Without Borders on every other PC and enter exactly the same key. 3) Arrange the computer tiles to match your desk, then click Apply on every PC.",
+        };
+
         var installOptionsGroup = new GroupBox
         {
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
-            Location = new Point(30, 140),
+            Location = new Point(30, 204),
             Size = new Size(580, 166),
             Text = "Install options (used only with Install for me)",
         };
@@ -172,6 +185,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Location = new Point(16, 54),
             Size = new Size(452, 25),
             Text = defaultInstallDirectory,
+            AccessibleName = "Install location",
         };
 
         var browseButton = new Button
@@ -208,7 +222,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             AutoSize = true,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
-            Location = new Point(30, 325),
+            Location = new Point(30, 389),
             Text = "Preferences file: " + PortableApplication.SettingsFileName,
         };
 
@@ -218,7 +232,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             AutoSize = false,
             Font = SystemFonts.MessageBoxFont,
             ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(45, 45, 45),
-            Location = new Point(33, 351),
+            Location = new Point(33, 415),
             Size = new Size(575, 48),
         };
 
@@ -227,7 +241,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
             ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
-            Location = new Point(33, 406),
+            Location = new Point(33, 470),
             MaximumSize = new Size(575, 0),
             Text = installingExistingPreferences
                 ? "The current JSON preferences will be moved after MWB closes, so the installed copy keeps your security key, computer layout, and options."
@@ -239,7 +253,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             AutoSize = true,
             ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
             Font = SystemFonts.MessageBoxFont,
-            Location = new Point(33, 475),
+            Location = new Point(33, 539),
             MaximumSize = new Size(575, 0),
             Text = "No service is installed by default. An optional system service for the sign-in, lock and UAC screens can be enabled later in Settings > Installation.",
         };
@@ -250,7 +264,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             FlatStyle = FlatStyle.Flat,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
             ForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : Color.White,
-            Location = new Point(435, 525),
+            Location = new Point(435, 589),
             Size = new Size(175, 36),
             Text = "Install for me",
             UseVisualStyleBackColor = false,
@@ -261,7 +275,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
         var portableButton = new Button
         {
-            Location = new Point(245, 525),
+            Location = new Point(245, 589),
             Size = new Size(180, 36),
             Text = "Run portable here",
             UseVisualStyleBackColor = true,
@@ -272,7 +286,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         var cancelButton = new Button
         {
             DialogResult = DialogResult.Cancel,
-            Location = new Point(30, 525),
+            Location = new Point(30, 589),
             Size = new Size(92, 36),
             Text = "Cancel",
             UseVisualStyleBackColor = true,
@@ -284,6 +298,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         Controls.Add(titleLabel);
         Controls.Add(descriptionLabel);
         Controls.Add(computerNameLabel);
+        Controls.Add(pairingStepsLabel);
         installOptionsGroup.Controls.Add(locationLabel);
         installOptionsGroup.Controls.Add(installDirectoryTextBox);
         installOptionsGroup.Controls.Add(browseButton);
@@ -350,6 +365,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
     private void RefreshLanguage()
     {
         computerNameLabel.Text = UiLanguage.Format("This computer: {0}", Environment.MachineName);
+        installDirectoryTextBox.AccessibleName = UiLanguage.Text("Install location");
         UpdatePreferencesPathText();
         UiLanguage.Apply(this);
     }

@@ -197,8 +197,48 @@ internal static partial class Clipboard
             if (MachineStuff.InMachineMatrix(link.Name)) link.QueueClipboard(bytes, image);
     }
 
+    // Inline (main-TCP) clipboard frames are read on the socket's receive
+    // thread, which is also the input thread for that peer. Senders only use
+    // this path at or below the instant-send limit (larger copies go over
+    // the clipboard socket), so bound the idle gap between frames, the
+    // total transfer, and the buffered size: a peer that stops mid-message
+    // must not block keyboard/mouse delivery forever. The read itself has
+    // to time out -- checking a deadline after a blocking read returns
+    // never fires when the peer simply stops sending.
+    internal const int InlineClipboardIdleTimeoutMilliseconds = 5000;
+    internal const int InlineClipboardTotalTimeoutMilliseconds = 30000;
+    internal const long MaxInlineClipboardBytes =
+        MAX_CLIPBOARD_DATA_SIZE_CAN_BE_SENT_INSTANTLY_TCP + DATA_SIZE;
+
+    /// <summary>
+    /// Socket receive timeout for the next inline frame: the idle bound,
+    /// shortened to whatever is left of the total budget. Zero or negative
+    /// means the total budget is already exhausted.
+    /// </summary>
+    internal static int InlineReceiveTimeoutMilliseconds(long deadlineTick, long nowTick) =>
+        (int)Math.Min(
+            InlineClipboardIdleTimeoutMilliseconds,
+            deadlineTick - nowTick);
+
+    internal static bool InlineClipboardTooLarge(long bufferedBytes) =>
+        bufferedBytes > MaxInlineClipboardBytes;
+
+    // Abandoning a half-read inline message leaves the decrypted stream at
+    // an unknown frame boundary, so the connection cannot be reused: close
+    // it and let the normal reconnect path rebuild it instead of resuming
+    // reads that would misalign every following packet.
+    private static void AbortInlineClipboard(TcpSk tcp, string message)
+    {
+        Logger.Log("ReceiveClipboardDataUsingTCP: " + message + " Closing the connection to force a reconnect.");
+        try { tcp?.BackingSocket?.Close(); }
+        catch (Exception e) when (e is SocketException or ObjectDisposedException) { /* Already gone. */ }
+        throw new IOException(message);
+    }
+
     internal static void ReceiveClipboardDataUsingTCP(DATA data, bool image, TcpSk tcp)
     {
+        int previousReceiveTimeout = 0;
+        bool timeoutArmed = false;
         try
         {
             if (Common.Sk == null || Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop)
@@ -210,20 +250,56 @@ internal static partial class Clipboard
             bool accept = Setting.Values.ShareClipboard;
             int dataStart = Package.PACKAGE_SIZE_EX - DATA_SIZE;
             if (accept) m.Write(data.Bytes, dataStart, DATA_SIZE);
-            long deadline = Environment.TickCount64 + 30000;
+            long deadline = Environment.TickCount64 + InlineClipboardTotalTimeoutMilliseconds;
 
             bool done = false;
             bool complete = false;
             do
             {
-                data = SocketStuff.TcpReceiveData(tcp, out int err);
-                if (Environment.TickCount64 >= deadline) throw new IOException("Clipboard timed out.");
+                int timeout = InlineReceiveTimeoutMilliseconds(deadline, Environment.TickCount64);
+                if (timeout <= 0)
+                {
+                    AbortInlineClipboard(tcp, "Clipboard timed out.");
+                }
+
+                // Arm the socket timeout before the blocking read. This
+                // thread is the only reader of the decrypted stream, so the
+                // frames cannot move to a background reader without
+                // reordering them against interleaved input packets.
+                if (tcp?.BackingSocket != null)
+                {
+                    if (!timeoutArmed)
+                    {
+                        previousReceiveTimeout = tcp.BackingSocket.ReceiveTimeout;
+                        timeoutArmed = true;
+                    }
+
+                    tcp.BackingSocket.ReceiveTimeout = timeout;
+                }
+
+                try
+                {
+                    data = SocketStuff.TcpReceiveData(tcp, out int err);
+                }
+                catch (Exception)
+                {
+                    // Timeout (peer stopped sending) or a dropped connection:
+                    // either way the stream position is unknown now.
+                    try { tcp?.BackingSocket?.Close(); }
+                    catch (Exception e) when (e is SocketException or ObjectDisposedException) { /* Already gone. */ }
+                    throw;
+                }
 
                 switch (data.Type)
                 {
                     case PackageType.ClipboardImage:
                     case PackageType.ClipboardText:
-                        accept = accept && Setting.Values.ShareClipboard && m.Length <= TransferHeader.MaxClipboardBytes - DATA_SIZE;
+                        if (InlineClipboardTooLarge(m.Length + DATA_SIZE))
+                        {
+                            AbortInlineClipboard(tcp, "Inline clipboard data exceeded the instant-send limit.");
+                        }
+
+                        accept = accept && Setting.Values.ShareClipboard;
                         if (accept) m.Write(data.Bytes, dataStart, DATA_SIZE);
                         break;
 
@@ -266,6 +342,14 @@ internal static partial class Clipboard
         catch (Exception e)
         {
             Logger.Log("ReceiveClipboardDataUsingTCP: " + e.Message);
+        }
+        finally
+        {
+            if (timeoutArmed)
+            {
+                try { tcp.BackingSocket.ReceiveTimeout = previousReceiveTimeout; }
+                catch (Exception e) when (e is SocketException or ObjectDisposedException) { /* Closed above. */ }
+            }
         }
     }
 

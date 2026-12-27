@@ -55,6 +55,71 @@ internal static class PortableApplication
     internal static string CurrentSettingsPath =>
         SettingsPathOverride ?? Path.Combine(AppContext.BaseDirectory, SettingsFileName);
 
+    // Arguments for a self-restart. The desktop name (when the service
+    // launched this instance) must stay first, and an explicit --prefs
+    // override must survive the restart: dropping it silently switches the
+    // replacement to the prefs file beside the executable, which in
+    // service mode is a different configuration than the registered one.
+    internal static string RestartArguments(string desktop) =>
+        RestartArguments(desktop, SettingsPathOverride);
+
+    internal static string RestartArguments(string desktop, string settingsPathOverride)
+    {
+        var arguments = new List<string>();
+        if (!string.IsNullOrWhiteSpace(desktop))
+        {
+            arguments.Add(QuoteArgument(desktop.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(settingsPathOverride))
+        {
+            arguments.Add("--prefs");
+            arguments.Add(QuoteArgument(settingsPathOverride));
+        }
+
+        return string.Join(" ", arguments);
+    }
+
+    // Windows command-line quoting (CommandLineToArgvW rules): quote when
+    // the value is empty or contains whitespace/quotes, double backslashes
+    // that precede a quote or the closing quote.
+    internal static string QuoteArgument(string value)
+    {
+        if (!string.IsNullOrEmpty(value)
+            && value.IndexOfAny(new[] { ' ', '\t', '"' }) < 0)
+        {
+            return value;
+        }
+
+        var quoted = new StringBuilder("\"");
+        int backslashes = 0;
+        foreach (char c in value ?? string.Empty)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                quoted.Append('\\', backslashes * 2 + 1);
+                quoted.Append('"');
+            }
+            else
+            {
+                quoted.Append('\\', backslashes);
+                quoted.Append(c);
+            }
+
+            backslashes = 0;
+        }
+
+        quoted.Append('\\', backslashes * 2);
+        quoted.Append('"');
+        return quoted.ToString();
+    }
+
     /// <summary>True when the service launched this instance on a specific desktop.</summary>
     internal static bool IsServiceLaunchedInstance { get; set; }
 
@@ -201,6 +266,136 @@ internal static class PortableApplication
         exception == null ? "unknown"
         : exception.GetType().FullName + "|" + exception.Message;
 
+    // Per-signature cooldown alone cannot stop a dialog chain: a fault whose
+    // message embeds a changing value (path, id, timestamp) mints a fresh
+    // signature every tick. Dialogs therefore also share one global gate --
+    // at most one per cooldown, and only a few per window before the user
+    // is left in peace (the log keeps recording, subject to its own
+    // per-signature cooldown).
+    internal const int MaxExceptionDialogsPerWindow = 3;
+    internal const long ExceptionDialogWindowMilliseconds = 600_000;
+    private static readonly List<long> ExceptionDialogTimes = new();
+
+    internal static bool ShouldShowExceptionDialog(long nowMilliseconds)
+    {
+        lock (ExceptionReportSync)
+        {
+            ExceptionDialogTimes.RemoveAll(
+                shown => nowMilliseconds - shown >= ExceptionDialogWindowMilliseconds);
+            if (ExceptionDialogTimes.Count >= MaxExceptionDialogsPerWindow)
+            {
+                return false;
+            }
+
+            if (ExceptionDialogTimes.Count > 0
+                && nowMilliseconds - ExceptionDialogTimes[^1] < ExceptionReportCooldownMilliseconds)
+            {
+                return false;
+            }
+
+            ExceptionDialogTimes.Add(nowMilliseconds);
+            return true;
+        }
+    }
+
+    internal static void ResetExceptionReportStateForTests()
+    {
+        lock (ExceptionReportSync)
+        {
+            LastExceptionReport.Clear();
+            ExceptionDialogTimes.Clear();
+        }
+    }
+
+    internal enum ExceptionDisposition
+    {
+        Continue,
+        Exit,
+    }
+
+    // The backstop must not mask corruption. Exceptions that mean the
+    // process state can no longer be trusted (memory corruption, a broken
+    // or mismatched binary, an unloaded AppDomain) exit after logging
+    // instead of limping on with hooks/input in an unknown state; ordinary
+    // faults keep the app running. Checked through inner/aggregate chains
+    // because UI and task plumbing wrap the real fault.
+    internal static ExceptionDisposition DispositionFor(Exception exception)
+    {
+        for (Exception current = exception; current != null; current = current.InnerException)
+        {
+            if (current is AggregateException aggregate)
+            {
+                foreach (Exception inner in aggregate.InnerExceptions)
+                {
+                    if (DispositionFor(inner) == ExceptionDisposition.Exit)
+                    {
+                        return ExceptionDisposition.Exit;
+                    }
+                }
+            }
+
+            if (current is OutOfMemoryException
+                or AccessViolationException
+                or System.Runtime.InteropServices.SEHException
+                or BadImageFormatException
+                or TypeLoadException
+                or MissingMethodException
+                or MissingFieldException
+                or InvalidProgramException
+                or AppDomainUnloadedException
+                or CannotUnloadAppDomainException)
+            {
+                return ExceptionDisposition.Exit;
+            }
+        }
+
+        return ExceptionDisposition.Continue;
+    }
+
+    // Entry point for threads the global handlers cannot see: hook
+    // callbacks, the input-callback thread, clipboard-helper RPC, and other
+    // background loops. Log with the same cooldown, honor the fatal
+    // disposition, and never throw back into the caller. Returns true when
+    // the caller may continue.
+    internal static bool ReportBackgroundException(string source, Exception exception)
+    {
+        try
+        {
+            if (ShouldReportException(
+                source + "|" + ExceptionSignature(exception), Environment.TickCount64))
+            {
+                Logger.Log("Background exception in " + source + ": " + exception);
+            }
+
+            if (DispositionFor(exception) == ExceptionDisposition.Exit)
+            {
+                Logger.Log("Fatal background exception in " + source + "; exiting.");
+                StopClipboardHelperForExit();
+                Environment.Exit(1);
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            // The backstop itself must never throw into a hook/input thread.
+            return true;
+        }
+    }
+
+    internal static void Guard(string source, Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception exception)
+        {
+            _ = ReportBackgroundException(source, exception);
+        }
+    }
+
     // Global exception backstop. Idempotent; safe to call from Program.Main
     // (preferred, before any form exists), PrepareFirstLaunch, or the helper.
     // Dialogs are suppressed for service-launched instances and the helper,
@@ -215,9 +410,30 @@ internal static class PortableApplication
         {
             try
             {
-                if (!ShouldReportException(ExceptionSignature(e.Exception), Environment.TickCount64)) return;
-                Logger.Log(e.Exception);
-                if (allowDialogs && !IsServiceLaunchedInstance)
+                bool fatal = DispositionFor(e.Exception) == ExceptionDisposition.Exit;
+                if (fatal || ShouldReportException(ExceptionSignature(e.Exception), Environment.TickCount64))
+                {
+                    Logger.Log(e.Exception);
+                }
+
+                if (fatal)
+                {
+                    if (allowDialogs && !IsServiceLaunchedInstance)
+                    {
+                        _ = MessageBox.Show(
+                            UiLanguage.Text("Mouse Without Borders hit a fatal error and will exit. Details were written to the log.")
+                            + "\r\n\r\n" + e.Exception.Message,
+                            UiLanguage.Text("Mouse Without Borders"),
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+
+                    StopClipboardHelperForExit();
+                    Environment.Exit(1);
+                    return;
+                }
+
+                if (allowDialogs && !IsServiceLaunchedInstance
+                    && ShouldShowExceptionDialog(Environment.TickCount64))
                 {
                     _ = MessageBox.Show(
                         UiLanguage.Text("Mouse Without Borders hit an unexpected error and will keep running. Details were written to the log.")
@@ -232,6 +448,9 @@ internal static class PortableApplication
         {
             try
             {
+                // A background thread fault is already terminating the
+                // process; always log it (no cooldown) and do not leave the
+                // clipboard helper orphaned.
                 if (e.ExceptionObject is Exception exception) Logger.Log(exception);
                 StopClipboardHelperForExit();
             }
@@ -241,9 +460,16 @@ internal static class PortableApplication
         {
             try
             {
-                if (ShouldReportException(ExceptionSignature(e.Exception), Environment.TickCount64))
+                bool fatal = DispositionFor(e.Exception) == ExceptionDisposition.Exit;
+                if (fatal || ShouldReportException(ExceptionSignature(e.Exception), Environment.TickCount64))
                     Logger.Log(e.Exception);
                 e.SetObserved();
+                if (fatal)
+                {
+                    Logger.Log("Fatal unobserved task exception; exiting.");
+                    StopClipboardHelperForExit();
+                    Environment.Exit(1);
+                }
             }
             catch { /* The backstop itself must never throw. */ }
         };

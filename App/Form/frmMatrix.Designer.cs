@@ -431,9 +431,9 @@ namespace MouseWithoutBorders
             // 
             // buttonOK
             // 
-            this.buttonOK.Location = new System.Drawing.Point(187, 328);
+            this.buttonOK.Location = new System.Drawing.Point(187, 326);
             this.buttonOK.Name = "buttonOK";
-            this.buttonOK.Size = new System.Drawing.Size(75, 23);
+            this.buttonOK.Size = new System.Drawing.Size(88, 30);
             this.buttonOK.TabIndex = 20;
             this.buttonOK.Text = "&Apply";
             this.toolTip.SetToolTip(this.buttonOK, "Save changes and reconnect to the machines in the matrix.");
@@ -563,9 +563,9 @@ namespace MouseWithoutBorders
             // 
             // buttonNewKey
             // 
-            this.buttonNewKey.Location = new System.Drawing.Point(471, 19);
+            this.buttonNewKey.Location = new System.Drawing.Point(465, 16);
             this.buttonNewKey.Name = "buttonNewKey";
-            this.buttonNewKey.Size = new System.Drawing.Size(75, 23);
+            this.buttonNewKey.Size = new System.Drawing.Size(84, 28);
             this.buttonNewKey.TabIndex = 22;
             this.buttonNewKey.Text = "New &Key";
             this.buttonNewKey.UseVisualStyleBackColor = true;
@@ -635,7 +635,6 @@ namespace MouseWithoutBorders
             this.checkBoxTransferFile.AutoSize = true;
             this.checkBoxTransferFile.Checked = true;
             this.checkBoxTransferFile.CheckState = System.Windows.Forms.CheckState.Checked;
-            this.checkBoxTransferFile.Font = new System.Drawing.Font("Microsoft Sans Serif", 7.8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.checkBoxTransferFile.Location = new System.Drawing.Point(26, 51);
             this.checkBoxTransferFile.Name = "checkBoxTransferFile";
             this.checkBoxTransferFile.Size = new System.Drawing.Size(81, 17);
@@ -648,7 +647,7 @@ namespace MouseWithoutBorders
             // 
             // tabPageOther
             // 
-            this.tabPageOther.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(246)))), ((int)(((byte)(245)))), ((int)(((byte)(242)))));
+            this.tabPageOther.BackColor = System.Drawing.Color.White;
             this.tabPageOther.Controls.Add(this.groupBoxOtherOptions);
             this.tabPageOther.Controls.Add(this.groupBoxShortcuts);
             this.tabPageOther.Location = new System.Drawing.Point(4, 25);
@@ -901,7 +900,7 @@ namespace MouseWithoutBorders
             // 
             // tabPageMain
             // 
-            this.tabPageMain.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(246)))), ((int)(((byte)(245)))), ((int)(((byte)(242)))));
+            this.tabPageMain.BackColor = System.Drawing.Color.White;
             this.tabPageMain.Controls.Add(this.buttonCancel);
             this.tabPageMain.Controls.Add(this.groupBoxMachineMatrix);
             this.tabPageMain.Controls.Add(this.groupBoxKeySetup);
@@ -915,9 +914,9 @@ namespace MouseWithoutBorders
             // 
             // buttonCancel
             // 
-            this.buttonCancel.Location = new System.Drawing.Point(290, 328);
+            this.buttonCancel.Location = new System.Drawing.Point(283, 326);
             this.buttonCancel.Name = "buttonCancel";
-            this.buttonCancel.Size = new System.Drawing.Size(75, 23);
+            this.buttonCancel.Size = new System.Drawing.Size(88, 30);
             this.buttonCancel.TabIndex = 21;
             this.buttonCancel.Text = "&Close";
             this.buttonCancel.UseVisualStyleBackColor = true;
@@ -932,8 +931,7 @@ namespace MouseWithoutBorders
             this.groupBoxMachineMatrix.Size = new System.Drawing.Size(558, 244);
             this.groupBoxMachineMatrix.TabIndex = 5;
             this.groupBoxMachineMatrix.TabStop = false;
-            this.groupBoxMachineMatrix.Text = " Computer &Matrix — Drag tiles to match the physical layout. Check an empty tile," +
-    " then enter that computer's Windows name. ";
+            this.groupBoxMachineMatrix.Text = " Computer &Matrix ";
             // 
             // tabControlSetting
             // 
@@ -950,7 +948,7 @@ namespace MouseWithoutBorders
             // 
             // tabPageAdvancedSettings
             // 
-            this.tabPageAdvancedSettings.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(246)))), ((int)(((byte)(245)))), ((int)(((byte)(242)))));
+            this.tabPageAdvancedSettings.BackColor = System.Drawing.Color.White;
             this.tabPageAdvancedSettings.Controls.Add(this.groupBoxName2IPPolicyList);
             this.tabPageAdvancedSettings.Controls.Add(this.pictureBoxMouseWithoutBorders);
             this.tabPageAdvancedSettings.Controls.Add(this.groupBoxDNS);
@@ -978,7 +976,6 @@ namespace MouseWithoutBorders
             // textBoxMachineName2IPPolicyList
             // 
             this.textBoxMachineName2IPPolicyList.Dock = System.Windows.Forms.DockStyle.Fill;
-            this.textBoxMachineName2IPPolicyList.Font = new System.Drawing.Font("Microsoft Sans Serif", 9.75F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.textBoxMachineName2IPPolicyList.Location = new System.Drawing.Point(3, 172); // 3,172
             this.textBoxMachineName2IPPolicyList.MaxLength = 1024;
             this.textBoxMachineName2IPPolicyList.Multiline = true;
@@ -1013,7 +1010,6 @@ namespace MouseWithoutBorders
             // textBoxMachineName2IP
             // 
             this.textBoxMachineName2IP.Dock = System.Windows.Forms.DockStyle.Fill;
-            this.textBoxMachineName2IP.Font = new System.Drawing.Font("Microsoft Sans Serif", 9.75F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.textBoxMachineName2IP.Location = new System.Drawing.Point(3, 16);
             this.textBoxMachineName2IP.MaxLength = 1024;
             this.textBoxMachineName2IP.Multiline = true;
@@ -1024,7 +1020,7 @@ namespace MouseWithoutBorders
             // 
             // textBoxDNS
             // 
-            this.textBoxDNS.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(246)))), ((int)(((byte)(245)))), ((int)(((byte)(242)))));
+            this.textBoxDNS.BackColor = System.Drawing.Color.White;
             this.textBoxDNS.BorderStyle = System.Windows.Forms.BorderStyle.None;
             this.textBoxDNS.Dock = System.Windows.Forms.DockStyle.Top;
             this.textBoxDNS.Location = new System.Drawing.Point(3, 3);
@@ -1057,7 +1053,7 @@ namespace MouseWithoutBorders
             this.AllowDrop = true;
             this.AutoScaleDimensions = new System.Drawing.SizeF(96F, 96F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi;
-            this.BackColor = System.Drawing.SystemColors.Control;
+            this.BackColor = System.Drawing.Color.White;
             this.ClientSize = new System.Drawing.Size(571, 391);
             this.Controls.Add(this.tabControlSetting);
             this.Controls.Add(this.pictureBoxMouseWithoutBorders0);

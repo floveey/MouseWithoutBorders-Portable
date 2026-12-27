@@ -30,11 +30,20 @@ internal partial class FrmMatrix
     private bool layingOutMatrix;
     private Action arrangeFileTransfersButton;
     private bool syncingEasyMouseControls;
+    private Panel settingsFooter;
+    private Label matrixGuide;
+    private Font tokenFont;
+    private bool arrangingFooter;
+    private bool placingPairingGuide;
 
     protected override void OnLoad(EventArgs e)
     {
         // Keep Settings in the normal window order even when a transfer opens from the tray.
         TopMost = false;
+        // Token font before any measurement below, so the pairing guide,
+        // language bar and footer are laid out in the final typeface.
+        ApplyTokenFont();
+        Disposed += (_, _) => tokenFont?.Dispose();
         base.OnLoad(e);
 
         toolTip.SetToolTip(
@@ -43,6 +52,8 @@ internal partial class FrmMatrix
                 Core.Encryption.MinimumKeyLength, Core.Encryption.GeneratedKeyLength));
 
         ConfigurePairingGuide();
+        ConfigureMatrixGuide();
+        ConfigureTabStrip();
         if (SystemInformation.HighContrast)
         {
             // The Designer paints tab pages a fixed light beige, which hides
@@ -62,6 +73,8 @@ internal partial class FrmMatrix
         AddAboutTab();
         InitializeLanguageSelector();
         AddFileTransfersButton();
+        AddSettingsFooter();
+        ApplyTokenColors();
         EnsureOtherOptionsFits();
         // At load time the hidden Other Options page may not have its final
         // size or layout yet, so the measurement above can miss the deficit
@@ -98,6 +111,17 @@ internal partial class FrmMatrix
 
     // First-pairing guidance where the key is entered, not only in a
     // tooltip: the same key on every PC is the step new users miss.
+    // Pure placement for the pairing guide: below whichever of the key
+    // box / New Key button ends lower, with 6px of clear space under it.
+    // Anchoring to the group box bottom (the old layout) overlapped the
+    // key row at large text scaling, when the row grows but the guide
+    // was still pinned to the bottom edge.
+    internal static int PairingGuideTop(int textBoxBottom, int buttonBottom) =>
+        Math.Max(textBoxBottom, buttonBottom) + UiTokens.Space4;
+
+    internal static int PairingGuideRequiredHeight(int guideTop, int guideHeight) =>
+        guideTop + guideHeight + 6;
+
     private void ConfigurePairingGuide()
     {
         var guide = new Label
@@ -105,43 +129,108 @@ internal partial class FrmMatrix
             Name = "pairingGuide",
             AutoSize = false,
             AutoEllipsis = true,
-            ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : SystemColors.GrayText,
+            UseMnemonic = false,
+            ForeColor = TransferTheme.SettingsPalette.Secondary,
             Text = "Pairing: use the same security key on every PC, then click Apply.",
         };
         toolTip.SetToolTip(guide,
             "Generate the key on one PC with New Key, type exactly the same key on every other PC, then click Apply on each PC. If the keys differ, the other PC shows as Key mismatch and will not connect.");
         void Place()
         {
-            int width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - 14);
-            guide.SetBounds(7, groupBoxKeySetup.ClientSize.Height - guide.Font.Height - 4, width, guide.Font.Height + 2);
+            if (placingPairingGuide)
+            {
+                return;
+            }
+
+            placingPairingGuide = true;
+            try
+            {
+                int inset = LogicalToDeviceUnits(UiTokens.Space8);
+                int width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - (inset * 2));
+                int height = guide.Font.Height + 2;
+                int top = PairingGuideTop(textBoxEnc.Bottom, buttonNewKey.Bottom);
+                guide.SetBounds(inset, top, width, height);
+                int deficit = PairingGuideRequiredHeight(top, height)
+                    - groupBoxKeySetup.ClientSize.Height;
+                if (deficit > 0)
+                {
+                    // Grow the key group and push the matrix down instead
+                    // of letting the guide overlap the key row or clip
+                    // against the group border.
+                    groupBoxKeySetup.Height += deficit;
+                    groupBoxMachineMatrix.Top = groupBoxKeySetup.Bottom
+                        + LogicalToDeviceUnits(UiTokens.Space8);
+                    Height += deficit;
+                    if (formOrgHeight > 0)
+                    {
+                        formOrgHeight += deficit;
+                    }
+                }
+            }
+            finally { placingPairingGuide = false; }
         }
 
         groupBoxKeySetup.Controls.Add(guide);
         groupBoxKeySetup.SizeChanged += (_, _) => Place();
+        textBoxEnc.SizeChanged += (_, _) => Place();
+        buttonNewKey.SizeChanged += (_, _) => Place();
+        guide.FontChanged += (_, _) => Place();
         Place();
+    }
+
+    // The matrix explanation used to be the GroupBox title, where it
+    // wrapped inside the border and pushed the tiles down unpredictably
+    // at large text. The title is now just "Computer Matrix" (Designer)
+    // and the explanation is a wrapping label above the tiles, measured
+    // in LayoutPortableMachineTiles.
+    private void ConfigureMatrixGuide()
+    {
+        matrixGuide = new Label
+        {
+            Name = "matrixGuide",
+            AutoSize = false,
+            UseMnemonic = false,
+            ForeColor = TransferTheme.SettingsPalette.Secondary,
+            Text = "Drag tiles to match the physical layout. Check an empty tile, then enter that computer's Windows name.",
+        };
+        groupBoxMachineMatrix.Controls.Add(matrixGuide);
     }
 
     private void InitializeLanguageSelector()
     {
+        var palette = TransferTheme.SettingsPalette;
+        int selectorHeight = TokenButtonHeight(UiTokens.SmallButtonHeight);
         var panel = languagePanel = new FlowLayoutPanel
         {
             Name = "languagePanel",
             Dock = DockStyle.Top,
-            Height = Font.Height + 16,
-            Padding = new Padding(8, 5, 8, 3),
+            Height = selectorHeight + LogicalToDeviceUnits(UiTokens.Space8),
+            Padding = new Padding(
+                LogicalToDeviceUnits(UiTokens.PageMargin),
+                LogicalToDeviceUnits(UiTokens.Space4),
+                LogicalToDeviceUnits(UiTokens.PageMargin),
+                LogicalToDeviceUnits(UiTokens.Space4)),
             WrapContents = false,
+            BackColor = palette.Surface,
         };
-        var label = new Label
+        panel.Paint += (_, e) =>
         {
-            Text = "语言 / Language",
-            AutoSize = true,
-            Margin = new Padding(0, 4, 8, 0),
+            using var divider = new Pen(palette.Border);
+            e.Graphics.DrawLine(divider, 0, panel.ClientSize.Height - 1,
+                panel.ClientSize.Width, panel.ClientSize.Height - 1);
         };
+        // No visible "语言 / Language" label: the selector shows the
+        // language names themselves. The name stays for screen readers.
         languageSelector = new ComboBox
         {
             Name = "languageSelector",
+            AccessibleName = "语言 / Language",
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 140,
+            Width = LogicalToDeviceUnits(140),
+            Height = selectorHeight,
+            Margin = Padding.Empty,
+            BackColor = palette.Canvas,
+            ForeColor = palette.Text,
         };
         languageSelector.Items.AddRange(new object[] { "简体中文", "English" });
         languageSelector.SelectedIndex = UiLanguage.Language == UiLanguage.English ? 1 : 0;
@@ -170,7 +259,6 @@ internal partial class FrmMatrix
             // open transfer window without rebuilding them.
             UiLanguage.SetLanguage(language);
         };
-        panel.Controls.Add(label);
         panel.Controls.Add(languageSelector);
         panel.SizeChanged += (_, _) => arrangeFileTransfersButton?.Invoke();
         Controls.Add(panel);
@@ -289,6 +377,8 @@ internal partial class FrmMatrix
         SuspendLayout();
         try
         {
+            // Chinese uses YaHei UI, English Segoe UI (see UiTokens).
+            ApplyTokenFont();
             // Dynamic captions are regenerated in English first, then translated.
             toolTip.SetToolTip(
                 textBoxEnc,
@@ -337,7 +427,201 @@ internal partial class FrmMatrix
         // The translated caption can be wider than the old one; re-measure
         // and reposition the File Transfers button for the new language.
         arrangeFileTransfersButton?.Invoke();
+        ArrangeSettingsFooter();
+        tabControlSetting.Invalidate();
         EnsureOtherOptionsFits();
+    }
+
+    private void ApplyTokenFont()
+    {
+        var next = UiTokens.DefaultFont(
+            UiLanguage.Language == UiLanguage.Chinese, Font.SizeInPoints);
+        if (tokenFont != null
+            && string.Equals(tokenFont.FontFamily.Name, next.FontFamily.Name, StringComparison.OrdinalIgnoreCase)
+            && Math.Abs(tokenFont.SizeInPoints - next.SizeInPoints) < 0.01f)
+        {
+            next.Dispose();
+            return;
+        }
+
+        var previous = tokenFont;
+        tokenFont = next;
+        Font = next;
+        previous?.Dispose();
+    }
+
+    // Button height token, grown with the font so large text scaling
+    // keeps the 28-32px-at-100% proportions instead of clipping.
+    private int TokenButtonHeight(int token) =>
+        Math.Max(LogicalToDeviceUnits(token), Font.Height + LogicalToDeviceUnits(14));
+
+    private void ApplyTokenColors()
+    {
+        var palette = TransferTheme.SettingsPalette;
+        BackColor = palette.Canvas;
+        ForeColor = palette.Text;
+        tabControlSetting.BackColor = palette.Surface;
+        foreach (TabPage page in tabControlSetting.TabPages)
+        {
+            page.BackColor = palette.Canvas;
+            page.ForeColor = palette.Text;
+        }
+
+        groupBoxKeySetup.ForeColor = palette.Text;
+        groupBoxMachineMatrix.ForeColor = palette.Text;
+        textBoxEnc.BackColor = palette.Canvas;
+        textBoxEnc.ForeColor = palette.Text;
+        textBoxEnc.BorderStyle = BorderStyle.FixedSingle;
+        palette.Style(buttonNewKey);
+        buttonNewKey.Height = TokenButtonHeight(UiTokens.SmallButtonHeight);
+        buttonNewKey.Top = Math.Max(0,
+            textBoxEnc.Top + ((textBoxEnc.Height - buttonNewKey.Height) / 2));
+        UiTokens.ApplyRoundedCorners(buttonNewKey, UiTokens.ButtonRadius);
+        // The 9pt token font widens the auto-sized key-row labels; keep
+        // them clear of the key box and the New Key button.
+        int labelClearance = LogicalToDeviceUnits(UiTokens.Space8);
+        if (LabelEnc.Right + labelClearance > textBoxEnc.Left)
+        {
+            int shift = LabelEnc.Right + labelClearance - textBoxEnc.Left;
+            textBoxEnc.Left += shift;
+            textBoxEnc.Width = Math.Max(1, textBoxEnc.Width - shift);
+        }
+
+        checkBoxShowKey.Left = Math.Max(textBoxEnc.Right + labelClearance,
+            buttonNewKey.Left - checkBoxShowKey.Width - labelClearance);
+        checkBoxShowKey.Top = textBoxEnc.Top
+            + Math.Max(0, (textBoxEnc.Height - checkBoxShowKey.Height) / 2);
+    }
+
+    // Selected tab gets an accent underline instead of the flat-button
+    // pressed look. OwnerDrawFixed only: tab rectangles, keyboard
+    // navigation and mnemonics stay with the native control.
+    private void ConfigureTabStrip()
+    {
+        tabControlSetting.DrawMode = TabDrawMode.OwnerDrawFixed;
+        tabControlSetting.DrawItem += DrawSettingsTab;
+        tabControlSetting.SelectedIndexChanged += (_, _) => tabControlSetting.Invalidate();
+    }
+
+    private void DrawSettingsTab(object sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= tabControlSetting.TabPages.Count)
+        {
+            return;
+        }
+
+        var palette = TransferTheme.SettingsPalette;
+        bool selected = e.Index == tabControlSetting.SelectedIndex;
+        using (var background = new SolidBrush(selected ? palette.Canvas : palette.Surface))
+        {
+            e.Graphics.FillRectangle(background, e.Bounds);
+        }
+
+        TextRenderer.DrawText(
+            e.Graphics,
+            tabControlSetting.TabPages[e.Index].Text,
+            tabControlSetting.Font,
+            e.Bounds,
+            selected ? palette.Text : palette.Secondary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        if (selected)
+        {
+            int thickness = Math.Max(2, LogicalToDeviceUnits(2));
+            int inset = LogicalToDeviceUnits(UiTokens.Space8);
+            using var accent = new SolidBrush(
+                palette.Contrast ? SystemColors.Highlight : palette.Green);
+            e.Graphics.FillRectangle(accent,
+                e.Bounds.X + inset, e.Bounds.Bottom - thickness,
+                Math.Max(1, e.Bounds.Width - (inset * 2)), thickness);
+        }
+
+        if ((e.State & DrawItemState.Focus) != 0)
+        {
+            ControlPaint.DrawFocusRectangle(e.Graphics,
+                Rectangle.Inflate(e.Bounds, -2, -2));
+        }
+    }
+
+    // Apply/Close live in a footer under every tab, not only on Machine
+    // Setup: key, matrix and IP-mapping edits can be applied from the
+    // page where they were made. The window grows by the footer height
+    // so the tab pages keep their size.
+    private void AddSettingsFooter()
+    {
+        var palette = TransferTheme.SettingsPalette;
+        settingsFooter = new Panel
+        {
+            Name = "settingsFooter",
+            Dock = DockStyle.Bottom,
+            Height = TokenButtonHeight(UiTokens.ButtonHeight) + LogicalToDeviceUnits(UiTokens.Space16),
+            BackColor = palette.Surface,
+        };
+        settingsFooter.Paint += (_, e) =>
+        {
+            using var divider = new Pen(palette.Border);
+            e.Graphics.DrawLine(divider, 0, 0, settingsFooter.ClientSize.Width, 0);
+        };
+        palette.StylePrimary(buttonOK);
+        palette.Style(buttonCancel);
+        UiTokens.ApplyRoundedCorners(buttonOK, UiTokens.ButtonRadius);
+        UiTokens.ApplyRoundedCorners(buttonCancel, UiTokens.ButtonRadius);
+        settingsFooter.Controls.Add(buttonOK);
+        settingsFooter.Controls.Add(buttonCancel);
+        Controls.Add(settingsFooter);
+        settingsFooter.SendToBack();
+        Height += settingsFooter.Height;
+        SizeChanged += (_, _) => ArrangeSettingsFooter();
+        DpiChanged += (_, _) => ArrangeSettingsFooter();
+        ArrangeSettingsFooter();
+    }
+
+    private void ArrangeSettingsFooter()
+    {
+        if (settingsFooter == null || IsDisposed || arrangingFooter
+            || WindowState == FormWindowState.Minimized)
+        {
+            return;
+        }
+
+        arrangingFooter = true;
+        try
+        {
+            int margin = LogicalToDeviceUnits(UiTokens.PageMargin);
+            int gap = LogicalToDeviceUnits(UiTokens.Space8);
+            int height = TokenButtonHeight(UiTokens.ButtonHeight);
+            int y = Math.Max(0, (settingsFooter.ClientSize.Height - height) / 2);
+            int WidthFor(Button button) => Math.Max(
+                LogicalToDeviceUnits(88),
+                TextRenderer.MeasureText(button.Text, button.Font).Width
+                    + LogicalToDeviceUnits(32));
+            int closeWidth = WidthFor(buttonCancel);
+            int applyWidth = WidthFor(buttonOK);
+            int closeLeft = settingsFooter.ClientSize.Width - margin - closeWidth;
+            // Right edges line up with the File Transfers button above.
+            buttonCancel.SetBounds(closeLeft, y, closeWidth, height);
+            buttonOK.SetBounds(closeLeft - gap - applyWidth, y, applyWidth, height);
+
+            // The legacy Resize handler (frmMatrix.cs) still positions
+            // Apply/Close under the matrix and sizes the matrix from the
+            // full client height; this runs after it (SizeChanged follows
+            // Resize) and keeps the matrix inside its tab page, above the
+            // footer, with the Two rows check clear of the page edge.
+            if (tabPageMain.ClientSize.Height > 0)
+            {
+                int maxBottom = tabPageMain.ClientSize.Height
+                    - LogicalToDeviceUnits(UiTokens.Space8);
+                if (groupBoxMachineMatrix.Bottom > maxBottom)
+                {
+                    groupBoxMachineMatrix.Height = Math.Max(1,
+                        maxBottom - groupBoxMachineMatrix.Top);
+                }
+
+                checkBoxTwoRow.Top = Math.Max(0, groupBoxMachineMatrix.Height
+                    - checkBoxTwoRow.Height - LogicalToDeviceUnits(UiTokens.Space8));
+            }
+        }
+        finally { arrangingFooter = false; }
     }
 
     private void RebuildLanguageComboItems()
@@ -393,10 +677,12 @@ internal partial class FrmMatrix
         var tabs = tabControlSetting;
         var transfers = new Button
         {
-            Name = "showFileTransfers", Text = "File Transfers", UseVisualStyleBackColor = true,
+            Name = "showFileTransfers", Text = "File Transfers",
             Anchor = AnchorStyles.Top | AnchorStyles.Right, TabIndex = tabs.TabIndex + 1,
             AutoEllipsis = true,
         };
+        TransferTheme.SettingsPalette.Style(transfers);
+        UiTokens.ApplyRoundedCorners(transfers, UiTokens.ButtonRadius);
         toolTip.SetToolTip(transfers, "Show or restore the transfer window.");
         transfers.Click += (_, _) => TransferCenter.Review();
 
@@ -408,7 +694,9 @@ internal partial class FrmMatrix
             arranging = true;
             try
             {
-                int gap = Math.Max(4, Font.Height / 3);
+                // Page margin, so the button's right edge lines up with
+                // the footer buttons and the language selector's left.
+                int gap = LogicalToDeviceUnits(UiTokens.PageMargin);
                 var text = TextRenderer.MeasureText(transfers.Text, transfers.Font);
                 // Selector bounds are panel-relative; convert to form space.
                 int selectorRight = languagePanel.Left + languageSelector.Right;
@@ -509,6 +797,17 @@ internal partial class FrmMatrix
                 new Size(titleWidth, int.MaxValue),
                 TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
             int contentTop = titleHeight + rowGap;
+            if (matrixGuide != null)
+            {
+                int guideWidth = Math.Max(1,
+                    groupBoxMachineMatrix.ClientSize.Width - (sidePadding * 2));
+                int guideHeight = TextRenderer.MeasureText(
+                    matrixGuide.Text, matrixGuide.Font,
+                    new Size(guideWidth, int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+                matrixGuide.SetBounds(sidePadding, contentTop, guideWidth, guideHeight);
+                contentTop = matrixGuide.Bottom + rowGap;
+            }
             int contentBottom = checkBoxTwoRow.Top - rowGap;
             int availableHeight = Math.Max(1, contentBottom - contentTop);
             int availableWidth = Math.Max(1, groupBoxMachineMatrix.ClientSize.Width - (sidePadding * 2));

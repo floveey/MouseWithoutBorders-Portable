@@ -66,6 +66,205 @@ namespace MouseWithoutBorders
             labelExitMM.Text = "Exit the application, Ctrl+Alt+Shift+:";
             textBoxMachineName2IP.Text = Setting.Values.Name2IP;
             FormClosing += (_, args) => { if (formShown && !SaveIpMappings()) args.Cancel = true; };
+            FormClosing += ConfirmDiscardUnsavedChanges;
+            ConfigureKeyCopyAndPairingSteps();
+            textBoxEnc.AccessibleName = UiLanguage.Text("Security key");
+            textBoxMachineName2IP.AccessibleName = UiLanguage.Text("Machine name to IP address mappings");
+        }
+
+        // The key box and its neighbours live in the Designer; the copy
+        // button and first-pairing steps are added here so they do not
+        // need Designer changes. The key box shrinks to make room.
+        private Button copyKeyButton;
+        private Timer copyKeyFeedbackTimer;
+
+        private void ConfigureKeyCopyAndPairingSteps()
+        {
+            textBoxEnc.Width = Math.Max(160, textBoxEnc.Width - 80);
+            copyKeyButton = new Button
+            {
+                Name = "buttonCopyKey",
+                Text = "Copy key",
+                AccessibleName = UiLanguage.Text("Copy security key"),
+                Location = new Point(textBoxEnc.Right + 6, textBoxEnc.Top - 1),
+                Size = new Size(74, 23),
+                TabIndex = checkBoxShowKey.TabIndex + 1,
+                UseVisualStyleBackColor = true,
+            };
+            toolTip.SetToolTip(copyKeyButton, "Copy the security key so you can paste it on the other PC.");
+            copyKeyButton.Click += (_, _) =>
+            {
+                string key = Regex.Replace(textBoxEnc.Text, @"\s+", string.Empty);
+                if (key.Length == 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    System.Windows.Forms.Clipboard.SetText(key);
+                }
+                catch (Exception error)
+                {
+                    Logger.Log(error);
+                    return;
+                }
+
+                copyKeyButton.Text = UiLanguage.Text("Copied!");
+                copyKeyFeedbackTimer?.Stop();
+                copyKeyFeedbackTimer?.Dispose();
+                copyKeyFeedbackTimer = new Timer { Interval = 2000 };
+                copyKeyFeedbackTimer.Tick += (_, _) =>
+                {
+                    copyKeyFeedbackTimer.Stop();
+                    copyKeyFeedbackTimer.Dispose();
+                    copyKeyFeedbackTimer = null;
+                    if (!copyKeyButton.IsDisposed)
+                    {
+                        copyKeyButton.Text = UiLanguage.Text("Copy key");
+                    }
+                };
+                copyKeyFeedbackTimer.Start();
+            };
+            groupBoxKeySetup.Controls.Add(copyKeyButton);
+
+            if (Setting.Values.FirstRun)
+            {
+                // Numbered steps where the key is entered, only until the
+                // first successful Apply (which clears FirstRun). The
+                // one-line pairing guide sits below this label.
+                int stepsHeight = Font.Height * 2 + 4;
+                groupBoxKeySetup.Height += stepsHeight;
+                var steps = new Label
+                {
+                    Name = "pairingSteps",
+                    AutoSize = false,
+                    AutoEllipsis = true,
+                    ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : SystemColors.GrayText,
+                    Location = new Point(7, groupBoxKeySetup.Height - stepsHeight - Font.Height - 6),
+                    Size = new Size(Math.Max(1, groupBoxKeySetup.ClientSize.Width - 14), stepsHeight),
+                    Text = "First pairing: 1) On one PC, click New Key (or keep the generated key) and copy it. 2) On every other PC, enter exactly the same key. 3) Check the computer names below match each PC, then click Apply on every PC.",
+                };
+                groupBoxKeySetup.Controls.Add(steps);
+                groupBoxKeySetup.SizeChanged += (_, _) =>
+                {
+                    steps.Width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - 14);
+                    steps.Top = groupBoxKeySetup.Height - stepsHeight - Font.Height - 6;
+                };
+            }
+        }
+
+        // ---- Unsaved-changes tracking (key, layout, row mode) ----
+        // Other pages save instantly; the main page only applies on the
+        // Apply button, so edits there need a dirty marker and a close
+        // confirmation. The baseline is the UI state after load/Apply,
+        // which also absorbs the local tile auto-added on load.
+        private string appliedStateSnapshot;
+
+        private string CurrentEditableState()
+        {
+            var state = new System.Text.StringBuilder();
+            state.Append(Regex.Replace(textBoxEnc.Text, @"\s+", string.Empty));
+            state.Append('|').Append(checkBoxTwoRow.Checked ? '2' : '1');
+            foreach (Machine machine in machines)
+            {
+                state.Append('|');
+                if (machine != null && machine.MachineEnabled)
+                {
+                    state.Append(machine.MachineName.Trim());
+                }
+            }
+
+            return state.ToString();
+        }
+
+        private bool HasUnsavedChanges =>
+            formShown && appliedStateSnapshot != null &&
+            !string.Equals(appliedStateSnapshot, CurrentEditableState(), StringComparison.Ordinal);
+
+        private void CaptureAppliedState() => appliedStateSnapshot = CurrentEditableState();
+
+        private void ConfirmDiscardUnsavedChanges(object sender, FormClosingEventArgs args)
+        {
+            if (args.Cancel || args.CloseReason != CloseReason.UserClosing || !HasUnsavedChanges)
+            {
+                return;
+            }
+
+            DialogResult choice = MessageBox.Show(
+                this,
+                UiLanguage.Text("You have unsaved changes to the security key or computer layout.\r\n\r\nYes: apply them now.\r\nNo: discard them and close.\r\nCancel: keep editing."),
+                UiLanguage.Text("Unsaved changes"),
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button3);
+            if (choice == DialogResult.Cancel)
+            {
+                args.Cancel = true;
+            }
+            else if (choice == DialogResult.Yes)
+            {
+                ButtonOK_Click(buttonOK, EventArgs.Empty);
+                // Validation or a save failure leaves the form dirty;
+                // keep it open so the user can fix the problem.
+                if (HasUnsavedChanges)
+                {
+                    args.Cancel = true;
+                }
+            }
+        }
+
+        // Title suffixes are stripped by exact match, never by searching
+        // for " (": the Chinese suffix uses full-width parentheses, so a
+        // search for the English opener finds nothing and slicing at -1
+        // threw once a second while preferences could not be saved.
+        internal const string UnsavedPreferencesSuffix = " (preferences could not be saved)";
+        internal const string DirtyMarker = " *";
+
+        internal static string StripTitleSuffixes(string title, string localizedSuffix)
+        {
+            string result = title ?? string.Empty;
+            bool stripped = true;
+            while (stripped)
+            {
+                stripped = false;
+                foreach (string suffix in new[] { localizedSuffix, UnsavedPreferencesSuffix, DirtyMarker })
+                {
+                    if (!string.IsNullOrEmpty(suffix) && result.EndsWith(suffix, StringComparison.Ordinal))
+                    {
+                        result = result[..^suffix.Length];
+                        stripped = true;
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        internal static string ComposeTitle(string title, string localizedSuffix, bool saveFailed, bool dirty)
+        {
+            string result = StripTitleSuffixes(title, localizedSuffix);
+            if (dirty)
+            {
+                result += DirtyMarker;
+            }
+
+            if (saveFailed)
+            {
+                result += string.IsNullOrEmpty(localizedSuffix) ? UnsavedPreferencesSuffix : localizedSuffix;
+            }
+
+            return result;
+        }
+
+        private void RefreshTitleSuffixes()
+        {
+            string suffix = UiLanguage.Text(UnsavedPreferencesSuffix);
+            string composed = ComposeTitle(Text, suffix, Setting.Values.SaveFailed, HasUnsavedChanges);
+            if (!string.Equals(Text, composed, StringComparison.Ordinal))
+            {
+                Text = composed;
+            }
         }
 
         private void ButtonCancel_Click(object sender, EventArgs e)
@@ -134,6 +333,13 @@ namespace MouseWithoutBorders
             }
 
             buttonOK.Enabled = true;
+            // Pairing is set up once the user has applied it; until then
+            // FirstRun stays set so reopening Settings still shows the
+            // first-pairing steps and the generated key.
+            Setting.Values.FirstRun = false;
+            Setting.Values.IsMyKeyRandom = false;
+            CaptureAppliedState();
+            RefreshTitleSuffixes();
         }
 
         private bool ValidateMachineNames()
@@ -280,7 +486,9 @@ namespace MouseWithoutBorders
             bool wasFirstRun = Setting.Values.FirstRun;
             if (wasFirstRun)
             {
-                Setting.Values.FirstRun = false;
+                // Do not clear FirstRun here: closing Settings without
+                // applying must not lose the first-pairing guidance.
+                // ButtonOK_Click clears it after a successful Apply.
                 Common.ReopenSockets(false);
 
                 /*
@@ -304,7 +512,6 @@ namespace MouseWithoutBorders
 
             if (wasFirstRun || Setting.Values.IsMyKeyRandom)
             {
-                Setting.Values.IsMyKeyRandom = false;
                 checkBoxShowKey.Checked = true;
             }
 
@@ -317,6 +524,7 @@ namespace MouseWithoutBorders
             }
 
             formShown = true;
+            CaptureAppliedState();
         }
 
         private void FrmMatrix_FormClosed(object sender, FormClosedEventArgs e)
@@ -452,6 +660,10 @@ namespace MouseWithoutBorders
                 Setting.Values.Changed = false;
                 matrixOneRow = Setting.Values.MatrixOneRow;
                 LoadSettingsToUI();
+                if (formShown)
+                {
+                    CaptureAppliedState();
+                }
 
                 /*
                 if (!Common.InMachineMatrix(Common.MachineName))
@@ -468,23 +680,15 @@ namespace MouseWithoutBorders
             }
 
             helperTimerCounter++;
+            if (formShown)
+            {
+                RefreshTitleSuffixes();
+            }
 
             // 1 sec
             if (helperTimerCounter % 5 == 0)
             {
-                string unsaved = UiLanguage.Text(" (preferences could not be saved)");
-                bool unsavedChanges = Setting.Values.SaveFailed;
-                bool hasSuffix = Text.EndsWith(unsaved, StringComparison.Ordinal)
-                    || Text.EndsWith(" (preferences could not be saved)", StringComparison.Ordinal);
-                if (unsavedChanges && !Text.EndsWith(unsaved, StringComparison.Ordinal))
-                {
-                    if (hasSuffix) Text = Text[..Text.LastIndexOf(" (", StringComparison.Ordinal)];
-                    Text += unsaved;
-                }
-                else if (!unsavedChanges && hasSuffix)
-                {
-                    Text = Text[..Text.LastIndexOf(" (", StringComparison.Ordinal)];
-                }
+                RefreshTitleSuffixes();
 #if PORTABLE_SINGLE_FILE
                 RefreshPortableEasyMouseControls();
 #else
@@ -981,7 +1185,7 @@ namespace MouseWithoutBorders
             if (Setting.Values.Name2IpIsGpoConfigured)
             {
                 textBoxMachineName2IP.Enabled = false;
-                groupBoxDNS.ForeColor = Color.DimGray;
+                groupBoxDNS.ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray;
                 groupBoxDNS.Text += " [Managed]";
             }
 

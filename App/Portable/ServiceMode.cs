@@ -473,6 +473,85 @@ internal static class ServiceMode
         processId <= 0 || (excluded != null && excluded.Contains(processId));
 
     /// <summary>
+    /// Recognises an elevated maintenance invocation
+    /// (<c>--install-service</c>/<c>--uninstall-service</c> of this
+    /// executable) in a command line and extracts the caller identity it
+    /// was handed. The service monitor uses this when it stops: the
+    /// settings window that asked for the repair/uninstall may itself be
+    /// a SYSTEM desktop instance the monitor launched, and stopping the
+    /// service must not kill the window that initiated it. Pure for tests;
+    /// the caller PID is only honoured after the monitor re-validates it
+    /// (live process, this executable, matching start ticks).
+    /// </summary>
+    internal static bool TryParseMaintenanceCaller(
+        string commandLine, string executablePath,
+        out int callerProcessId, out long callerStartTicks)
+    {
+        callerProcessId = 0;
+        callerStartTicks = 0;
+        if (!TryParseCommandLineArguments(commandLine, out var arguments)
+            || arguments.Count == 0)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(executablePath)
+            && !PathsEqual(arguments[0], executablePath))
+        {
+            return false;
+        }
+
+        bool maintenance = false;
+        for (int i = 1; i < arguments.Count; i++)
+        {
+            if (arguments[i].Equals(InstallArgument, StringComparison.OrdinalIgnoreCase)
+                || arguments[i].Equals(UninstallArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                maintenance = true;
+            }
+            else if (arguments[i].Equals(CallerPidArgument, StringComparison.OrdinalIgnoreCase)
+                && i + 1 < arguments.Count)
+            {
+                _ = int.TryParse(
+                    arguments[i + 1], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out callerProcessId);
+            }
+            else if (arguments[i].StartsWith(
+                    CallerPidArgument + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = int.TryParse(
+                    arguments[i][(CallerPidArgument.Length + 1)..],
+                    NumberStyles.None, CultureInfo.InvariantCulture,
+                    out callerProcessId);
+            }
+            else if (arguments[i].Equals(CallerStartTicksArgument, StringComparison.OrdinalIgnoreCase)
+                && i + 1 < arguments.Count)
+            {
+                _ = long.TryParse(
+                    arguments[i + 1], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out callerStartTicks);
+            }
+            else if (arguments[i].StartsWith(
+                    CallerStartTicksArgument + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = long.TryParse(
+                    arguments[i][(CallerStartTicksArgument.Length + 1)..],
+                    NumberStyles.None, CultureInfo.InvariantCulture,
+                    out callerStartTicks);
+            }
+        }
+
+        if (!maintenance)
+        {
+            callerProcessId = 0;
+            callerStartTicks = 0;
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Filtered variant for the SYSTEM instance restarting desktop instances:
     /// besides <see cref="ShouldTerminateOnServiceRestart(int,int,string)"/>,
     /// only a process in the same session, running this executable and (when it
@@ -609,6 +688,142 @@ internal static class ServiceMode
 
             if (!uint.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out uint value)
                 || (i == parts.Length - 1 && value == 0))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Which user SID a maintenance command should ask the elevated side to
+    /// grant service/prefs access to. Normally the settings window's own
+    /// user; but in service mode the settings window is the SYSTEM
+    /// default-desktop instance, whose SID (S-1-5-18) is not a user SID and
+    /// used to make repair/install fail validation outright. In that case
+    /// the interactive session user's SID is used instead; when neither is
+    /// a valid user SID the result is empty and the elevated side preserves
+    /// the existing service DACL's user entry (see
+    /// <see cref="ExtractUserSidFromSecurityDescriptor"/>). Pure for tests.
+    /// </summary>
+    internal static string ChooseMaintenanceUserSid(string currentUserSid, string sessionUserSid)
+    {
+        if (IsValidUserSid(currentUserSid))
+        {
+            return currentUserSid.Trim();
+        }
+
+        return IsValidUserSid(sessionUserSid) ? sessionUserSid.Trim() : string.Empty;
+    }
+
+    /// <summary>
+    /// Extracts the installing user's SID from an existing service DACL in
+    /// SDDL form, so a repair run from the SYSTEM settings window (which
+    /// cannot name the interactive user) preserves that user's
+    /// start/stop entry instead of dropping it. Prefers the ACE carrying
+    /// the RPWP (start/stop) rights we grant; falls back to the first
+    /// valid user SID. Aliases (SY/BA/IU/...) never match
+    /// <see cref="IsValidUserSid"/>. Pure for tests.
+    /// </summary>
+    internal static string ExtractUserSidFromSecurityDescriptor(string sddl)
+    {
+        if (string.IsNullOrEmpty(sddl))
+        {
+            return null;
+        }
+
+        string fallback = null;
+        int index = 0;
+        while (index < sddl.Length)
+        {
+            int open = sddl.IndexOf('(', index);
+            if (open < 0)
+            {
+                break;
+            }
+
+            int close = sddl.IndexOf(')', open + 1);
+            if (close < 0)
+            {
+                break;
+            }
+
+            string ace = sddl.Substring(open + 1, close - open - 1);
+            index = close + 1;
+            string[] fields = ace.Split(';');
+            if (fields.Length < 6)
+            {
+                continue;
+            }
+
+            string sid = fields[^1].Trim();
+            if (!IsValidUserSid(sid))
+            {
+                continue;
+            }
+
+            if (fields[2].Contains("RP") && fields[2].Contains("WP"))
+            {
+                return sid;
+            }
+
+            fallback ??= sid;
+        }
+
+        return fallback;
+    }
+
+    /// <summary>
+    /// True when a command line is the interactive (non-service-launched)
+    /// copy: this executable, no positional desktop argument, no
+    /// service/maintenance/clipboard-helper argument, and (when it names
+    /// one) the same preferences file. The service monitor uses this to
+    /// recognise an established interactive copy already covering the
+    /// default desktop, so it does not launch a SYSTEM duplicate that
+    /// would die as a second instance and burn the crash-loop quota.
+    /// Pure for tests.
+    /// </summary>
+    internal static bool IsInteractiveCopyCommandLine(
+        string commandLine, string executablePath, string prefsPath)
+    {
+        if (!TryParseCommandLineArguments(commandLine, out var arguments)
+            || arguments.Count == 0)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(executablePath)
+            && !PathsEqual(arguments[0], executablePath))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < arguments.Count; i++)
+        {
+            string arg = arguments[i];
+            if (!arg.StartsWith("--", StringComparison.Ordinal))
+            {
+                // A positional argument is a service-launched desktop name.
+                return false;
+            }
+
+            if (arg.Equals(ServiceArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(InstallArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(UninstallArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(StartArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(StopArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(StatusArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(PortableApplication.ClipboardHelperArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(prefsPath))
+        {
+            string named = GetPrefsFromCommandLine(commandLine);
+            if (!string.IsNullOrEmpty(named) && !PathsEqual(named, prefsPath))
             {
                 return false;
             }
@@ -984,13 +1199,16 @@ internal static class ServiceMode
                 }
 
                 // A stop request being accepted is not the service being
-                // stopped; only report success once it actually is.
-                if (WaitForServiceState(service, SERVICE_STOPPED, 15_000))
+                // stopped; only report success once it actually is. The
+                // wait outlasts the monitor's stop waitHint (30 s, which
+                // covers terminating the desktop instances) so a slow but
+                // healthy stop is not reported as a failure.
+                if (WaitForServiceState(service, SERVICE_STOPPED, 40_000))
                 {
                     return true;
                 }
 
-                Logger.Log("The service did not stop within 15 seconds.");
+                Logger.Log("The service did not stop within 40 seconds.");
                 return false;
             }
             finally
@@ -1023,7 +1241,7 @@ internal static class ServiceMode
             return ServiceInstallResult.NotAvailable;
         }
 
-        string userSid = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
+        string userSid = ResolveMaintenanceUserSid();
         // Identify this (settings) process to the elevated command: its orphan
         // sweep must never terminate the window that asked for the operation,
         // which in service mode is itself a SYSTEM desktop instance. The start
@@ -1084,6 +1302,73 @@ internal static class ServiceMode
         {
             Logger.Log(e);
             return ServiceInstallResult.Failed;
+        }
+    }
+
+    /// <summary>
+    /// The user SID to hand the elevated maintenance command. When the
+    /// settings window runs as SYSTEM (the service-launched default-desktop
+    /// instance), its own SID is useless for the service DACL/prefs ACL and
+    /// previously made repair/install fail; as SYSTEM it can instead ask
+    /// Windows for the interactive session user's token
+    /// (<c>WTSQueryUserToken</c> needs LocalSystem + SeTcbPrivilege, which
+    /// is exactly this process). An empty result is not fatal: the elevated
+    /// side then preserves the existing DACL's user entry.
+    /// </summary>
+    private static string ResolveMaintenanceUserSid()
+    {
+        string currentSid = null;
+        try
+        {
+            currentSid = WindowsIdentity.GetCurrent().User?.Value;
+        }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception
+            or NotSupportedException or System.Security.SecurityException)
+        {
+            // Fall through to the session user.
+        }
+
+        if (IsValidUserSid(currentSid))
+        {
+            return currentSid;
+        }
+
+        string sessionSid = TryGetSessionUserSid();
+        string chosen = ChooseMaintenanceUserSid(currentSid, sessionSid);
+        Logger.Log(chosen.Length > 0
+            ? "Settings window is not running as the interactive user; "
+                + "using the session user's SID for the service maintenance command."
+            : "Could not determine the interactive user's SID; the elevated "
+                + "maintenance command will preserve the existing service DACL user entry.");
+        return chosen;
+    }
+
+    private static string TryGetSessionUserSid()
+    {
+        IntPtr token = IntPtr.Zero;
+        try
+        {
+            int sessionId = Process.GetCurrentProcess().SessionId;
+            if (!WTSQueryUserToken((uint)sessionId, out token) || token == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            using var identity = new WindowsIdentity(token);
+            return identity.User?.Value;
+        }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception
+            or NotSupportedException or System.Security.SecurityException
+            or ArgumentException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (token != IntPtr.Zero)
+            {
+                _ = CloseHandle(token);
+            }
         }
     }
 
@@ -1240,6 +1525,12 @@ internal static class ServiceMode
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(IntPtr handle);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr token);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
 }
 
 #endif

@@ -157,9 +157,21 @@ namespace MouseWithoutBorders.Class
                     if (serviceState == ServiceInstallState.InstalledForThisPath
                         && ServiceMode.TryStartService())
                     {
+                        // Explicit handover: exit only once the monitor's
+                        // SYSTEM default-desktop instance for these
+                        // preferences is actually present in this session.
+                        // A window-title match could be another copy, and
+                        // exiting for it would leave the desktop uncovered;
+                        // conversely the monitor leaves an established
+                        // interactive copy serving default instead of
+                        // launching a duplicate that dies as a second
+                        // instance and burns its crash-loop quota. This
+                        // copy has no main window yet, so it is not
+                        // "established" and the monitor will launch.
                         for (int waited = 0; waited < 60; waited++)
                         {
-                            if (MachineStuff.CheckSecondInstance(false))
+                            if (ServiceHost.IsServiceChildRunningOnDesktop(
+                                    "default", PortableApplication.CurrentSettingsPath))
                             {
                                 Logger.Log("Service instance is running, exiting the interactive copy.");
                                 return 0;

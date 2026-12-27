@@ -60,16 +60,20 @@ internal static class PortableSettingsStore
     }
 
     /// <summary>
-    /// Shared interpretation of the UseService flag for the settings side and
-    /// the service monitor (ServiceHost.ReadUseServiceState can delegate
-    /// here), so both agree on hand-edited files:
-    /// property names are case-insensitive at every level, the last duplicate
-    /// wins (matching the deserializer), a missing <c>properties</c> object or
-    /// missing <c>UseService</c> field means the default (disabled), and the
-    /// value may be a plain boolean or a <c>{"value": bool}</c> wrapper.
-    /// Returns null when the document cannot be interpreted at all (invalid
-    /// JSON or a non-boolean UseService value): callers must treat that as
-    /// "unavailable / keep current state", never as an explicit off.
+    /// The single shared interpretation of the UseService flag, used by the
+    /// settings side and by the service monitor
+    /// (<c>ServiceHost.ReadUseServiceState</c> delegates here), so both agree
+    /// on hand-edited files: property names are case-insensitive at every
+    /// level, the last duplicate wins (matching the deserializer), and the
+    /// value may be a plain boolean, a <c>{"value": bool}</c> wrapper, or a
+    /// stringified <c>"true"</c>/<c>"false"</c> (plain or wrapped; the main
+    /// deserializer accepts those too, so they are accepted here rather than
+    /// rejected). A missing <c>properties</c> object or missing
+    /// <c>UseService</c> field is <em>not</em> an explicit off: it returns
+    /// null (unavailable), exactly like invalid JSON or a non-boolean value,
+    /// so a partially written or older preferences file can never stop the
+    /// service monitor or be mistaken for the user turning service mode off.
+    /// Callers must treat null as "unavailable / keep current state".
     /// </summary>
     internal static bool? TryParseUseService(string json)
     {
@@ -105,34 +109,37 @@ internal static class PortableSettingsStore
             return null;
         }
 
-        if (!TryGetProperty(root, "properties", out var properties))
+        if (!TryGetProperty(root, "properties", out var properties)
+            || properties.ValueKind != JsonValueKind.Object
+            || !TryGetProperty(properties, "UseService", out var useService))
         {
-            return false;
-        }
-
-        if (properties.ValueKind != JsonValueKind.Object)
-        {
+            // Missing field/object: unavailable, never an explicit off.
             return null;
         }
 
-        if (!TryGetProperty(properties, "UseService", out var useService))
-        {
-            return false;
-        }
+        return TryReadUseServiceValue(useService);
+    }
 
-        if (useService.ValueKind is JsonValueKind.True or JsonValueKind.False)
+    private static bool? TryReadUseServiceValue(JsonElement useService)
+    {
+        switch (useService.ValueKind)
         {
-            return useService.GetBoolean();
+            case JsonValueKind.True:
+                return true;
+            case JsonValueKind.False:
+                return false;
+            case JsonValueKind.String:
+                // The main deserializer accepts a stringified boolean.
+                return bool.TryParse(useService.GetString(), out bool parsed)
+                    ? parsed
+                    : null;
+            case JsonValueKind.Object:
+                return TryGetProperty(useService, "value", out var value)
+                    ? TryReadUseServiceValue(value)
+                    : null;
+            default:
+                return null;
         }
-
-        if (useService.ValueKind == JsonValueKind.Object
-            && TryGetProperty(useService, "value", out var value)
-            && value.ValueKind is JsonValueKind.True or JsonValueKind.False)
-        {
-            return value.GetBoolean();
-        }
-
-        return null;
     }
 
     internal static MouseWithoutBordersSettings Read(string path) => Parse(ReadAllTextShared(path));
@@ -522,6 +529,19 @@ internal static class PortableSettingsStore
         }
     }
 
+    /// <summary>The sibling cross-process lock file for a preferences path.</summary>
+    internal static string GetLockPath(string prefsPath) =>
+        Path.GetFullPath(prefsPath) + ".lock";
+
+    /// <summary>
+    /// Acquires the same cross-process lock every preferences writer uses.
+    /// Writers outside this class (the elevated service maintenance command
+    /// flipping UseService) must hold it for their read-modify-replace too,
+    /// or they can resurrect stale values over a concurrent save.
+    /// </summary>
+    internal static IDisposable AcquireCrossProcessLock(string prefsPath) =>
+        CrossProcessLock.Acquire(prefsPath);
+
     /// <summary>
     /// Advisory cross-process lock on a sibling <c>.lock</c> file. Held only
     /// for the read-merge-replace critical section. Acquisition retries for
@@ -539,7 +559,26 @@ internal static class PortableSettingsStore
         {
             string fullPath = Path.GetFullPath(prefsPath);
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-            string lockPath = fullPath + ".lock";
+            string lockPath = GetLockPath(fullPath);
+            // Never follow a planted reparse point at the lock path: the
+            // SYSTEM instances write preferences too, and a symlink there
+            // would redirect their lock (and its ACL expectations) onto an
+            // arbitrary file. Fail fast instead of retrying.
+            try
+            {
+                if ((File.GetAttributes(lockPath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException(
+                        "The preferences lock file is a reparse point; refusing to follow it: "
+                        + lockPath);
+                }
+            }
+            catch (Exception ex) when (ex is FileNotFoundException
+                or DirectoryNotFoundException)
+            {
+                // Missing is fine; it is created below.
+            }
+
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (true)
             {

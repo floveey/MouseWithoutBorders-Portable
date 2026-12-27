@@ -418,6 +418,28 @@ public sealed class Rc8SettingsTests
                 Assert.IsFalse(form.Controls.OfType<LinkLabel>().Any(), "No links should overlay the tab strip.");
                 var transfers = form.Controls.OfType<Button>().Single(b => b.Name == "showFileTransfers");
                 Assert.AreEqual("File Transfers", transfers.Text);
+                // Language bar: no redundant visible label; the selector
+                // carries the name for screen readers instead.
+                Assert.IsFalse(Descendants(form).OfType<Label>().Any(l => l.Text == "语言 / Language"));
+                var language = Descendants(form).OfType<ComboBox>().Single(c => c.Name == "languageSelector");
+                Assert.AreEqual("语言 / Language", language.AccessibleName);
+                // Matrix explanation is a label under a short group title,
+                // not a wrapping GroupBox caption.
+                var matrixGuide = Descendants(form).OfType<Label>().Single(l => l.Name == "matrixGuide");
+                StringAssert.Contains(matrixGuide.Text, "Drag tiles");
+                Assert.AreEqual("Computer Matrix",
+                    ((GroupBox)matrixGuide.Parent!).Text.Replace("&", "").Trim());
+                var pairingGuide = Descendants(form).OfType<Label>().Single(l => l.Name == "pairingGuide");
+                var keyBox = Descendants(form).OfType<TextBox>().Single(t => t.Name == "textBoxEnc");
+                var newKey = Descendants(form).OfType<Button>().Single(b => b.Name == "buttonNewKey");
+                Assert.IsTrue(pairingGuide.Top >= Math.Max(keyBox.Bottom, newKey.Bottom) + 4,
+                    $"Pairing guide overlaps key row at {scalePercent}%: guide {pairingGuide.Bounds}, key {keyBox.Bounds}, button {newKey.Bounds}");
+                Assert.IsTrue(pairingGuide.Bottom + 6 <= pairingGuide.Parent!.ClientSize.Height,
+                    $"Pairing guide clips at {scalePercent}%: {pairingGuide.Bounds} in {pairingGuide.Parent.ClientSize}");
+                var apply = Descendants(form).OfType<Button>().Single(b => b.Name == "buttonOK");
+                var close = Descendants(form).OfType<Button>().Single(b => b.Name == "buttonCancel");
+                Assert.AreEqual("settingsFooter", apply.Parent!.Name);
+                Assert.AreSame(apply.Parent, close.Parent);
                 foreach (TabPage page in tabs.TabPages)
                 {
                     tabs.SelectedTab = page;
@@ -440,6 +462,24 @@ public sealed class Rc8SettingsTests
                     for (int i = 0; i < tabs.TabCount; i++)
                         Assert.IsTrue(tabs.GetTabRect(i).Right + 2 <= transfers.Left,
                             $"Tab {i} touches File Transfers at {scalePercent}%: {tabs.GetTabRect(i)} vs {transfers.Bounds}");
+                    // Apply/Close footer is visible and usable on every tab,
+                    // right-aligned inside the client area, below the tabs.
+                    foreach (var footerButton in new[] { apply, close })
+                    {
+                        Assert.IsTrue(footerButton.Visible && form.ClientRectangle.Contains(
+                            form.RectangleToClient(footerButton.RectangleToScreen(footerButton.ClientRectangle))),
+                            $"{footerButton.Name} outside client area on {page.Text} at {scalePercent}%");
+                    }
+
+                    var applyBounds = form.RectangleToClient(apply.RectangleToScreen(apply.ClientRectangle));
+                    var closeBounds = form.RectangleToClient(close.RectangleToScreen(close.ClientRectangle));
+                    Assert.IsTrue(applyBounds.Right <= closeBounds.Left,
+                        $"Apply overlaps Close at {scalePercent}%: {applyBounds} vs {closeBounds}");
+                    Assert.IsTrue(closeBounds.Right <= form.ClientSize.Width
+                        && closeBounds.Right > form.ClientSize.Width - 40 * scale,
+                        $"Close not right-aligned at {scalePercent}%: {closeBounds} in {form.ClientSize}");
+                    Assert.IsTrue(applyBounds.Top >= tabs.Bottom - 2,
+                        $"Footer overlaps tabs at {scalePercent}%: {applyBounds} vs tabs bottom {tabs.Bottom}");
                 }
                 Assert.AreEqual("Installation", tabs.TabPages[tabs.TabCount - 2].Text);
                 Assert.AreSame(about, tabs.TabPages[tabs.TabCount - 1]);

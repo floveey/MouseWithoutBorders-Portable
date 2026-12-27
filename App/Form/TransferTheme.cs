@@ -1,6 +1,8 @@
 // Licensed under the MIT license.
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -44,6 +46,28 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
         button.FlatAppearance.MouseOverBackColor = Contrast ? SystemColors.Window : Tint(true);
         button.BackColor = outline ? Canvas : Color.Empty;
         button.ForeColor = Text;
+        button.UseVisualStyleBackColor = false;
+    }
+
+    // The Settings window keeps the light palette even when Windows apps
+    // use the dark theme: the machine tiles and legacy group boxes paint
+    // for a light page, so a dark canvas would strand dark text on dark
+    // surfaces. High contrast still wins over the palette.
+    internal static TransferTheme SettingsPalette =>
+        new(false, SystemInformation.HighContrast);
+
+    // Primary action (Apply): accent fill, canvas text. In high contrast
+    // the system Highlight pair keeps the button distinguishable.
+    internal void StylePrimary(Button button)
+    {
+        button.FlatStyle = FlatStyle.Flat;
+        button.FlatAppearance.BorderSize = 1;
+        button.FlatAppearance.BorderColor = Contrast ? SystemColors.Highlight : Green;
+        button.FlatAppearance.MouseOverBackColor = Contrast ? SystemColors.Highlight : Fill;
+        button.FlatAppearance.MouseDownBackColor = Contrast ? SystemColors.Highlight : Green;
+        button.BackColor = Contrast ? SystemColors.Highlight : Green;
+        button.ForeColor = Contrast ? SystemColors.HighlightText : Canvas;
+        button.UseVisualStyleBackColor = false;
     }
 
     [DllImport("dwmapi.dll")]
@@ -57,6 +81,83 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     }
 }
 
+// Shared design tokens for the Settings window (and, by reuse, the
+// transfer windows): one spacing scale, one page margin, one radius per
+// control kind and one button height, so pages stop drifting apart.
+// Colors live on TransferTheme; these are the geometry/type tokens.
+internal static class UiTokens
+{
+    internal const int Space4 = 4;
+    internal const int Space8 = 8;
+    internal const int Space12 = 12;
+    internal const int Space16 = 16;
+    internal const int PageMargin = Space12;
+    internal const int CardRadius = 8;
+    internal const int ButtonRadius = 6;
+    internal const int BoxRadius = 4;
+    internal const int ButtonHeight = 30;
+    internal const int SmallButtonHeight = 28;
+
+    // Segoe UI 9 for Latin text, Microsoft YaHei UI 9 when the UI is in
+    // Chinese (Segoe UI has no CJK glyphs and would fall back through
+    // font linking anyway; naming YaHei UI keeps metrics predictable).
+    // A larger size already on the control (text scaling in tests, a
+    // bigger system font) is preserved, never shrunk back to 9.
+    internal static Font DefaultFont(bool chinese, float minimumSize = 9f)
+    {
+        float size = Math.Max(9f, minimumSize);
+        string preferred = chinese ? "Microsoft YaHei UI" : "Segoe UI";
+        string fallback = chinese ? "Segoe UI" : "Microsoft YaHei UI";
+        foreach (string name in new[] { preferred, fallback })
+        {
+            if (FontFamily.Families.Any(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                return new Font(name, size);
+            }
+        }
+
+        return new Font(SystemFonts.MessageBoxFont.FontFamily, size);
+    }
+
+    internal static GraphicsPath RoundedPath(Rectangle bounds, int radius)
+    {
+        int diameter = Math.Max(1, Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height)));
+        var path = new GraphicsPath();
+        path.AddArc(bounds.X, bounds.Y, diameter, diameter, 180, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Y, diameter, diameter, 270, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    // WinForms has no corner-radius property; clipping the control region
+    // is the smallest honest implementation. Applied to buttons only:
+    // clipping a text/combo box would cut its border and caret, so the
+    // BoxRadius token stays a design value until those are owner-drawn.
+    // The region follows the control size, including DPI rescaling.
+    internal static void ApplyRoundedCorners(Control control, int radius)
+    {
+        void Apply()
+        {
+            if (control.Width <= 0 || control.Height <= 0)
+            {
+                return;
+            }
+
+            int scaled = Math.Max(1, control.LogicalToDeviceUnits(radius));
+            using var path = RoundedPath(new Rectangle(0, 0, control.Width, control.Height), scaled);
+            var previous = control.Region;
+            control.Region = new Region(path);
+            previous?.Dispose();
+        }
+
+        control.SizeChanged += (_, _) => Apply();
+        control.HandleCreated += (_, _) => Apply();
+        Apply();
+    }
+}
+
 internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
 {
     private readonly Label title;
@@ -66,6 +167,7 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
     internal ClearTransfersDialog()
     {
         Text = UiLanguage.Text("File Transfers");
+        Font = UiTokens.DefaultFont(UiLanguage.Language == UiLanguage.Chinese, Font.SizeInPoints);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -104,6 +206,7 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
             buttons.Controls.Add(button);
             return button;
         }
+        Disposed += (_, _) => Font.Dispose();
         var cancel = Add("Cancel", DialogResult.Cancel);
         var clear = Add("Clear finished", DialogResult.OK);
         clear.ForeColor = palette.Blue;

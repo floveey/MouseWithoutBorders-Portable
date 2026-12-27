@@ -36,14 +36,15 @@ internal partial class FrmMatrix
         internal SettingsStack(bool sideBySide = false, bool compact = false)
         {
             this.sideBySide = sideBySide;
-            rowMargin = compact ? 0 : 1;
+            rowMargin = compact ? 1 : 2;
             AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            Dock = DockStyle.Top; Margin = new Padding(0); Padding = new Padding(2);
+            Dock = DockStyle.Top; Margin = new Padding(0);
+            Padding = new Padding(UiTokens.Space4, UiTokens.Space4 / 2, UiTokens.Space4, UiTokens.Space4 / 2);
         }
         internal void Add(Control control)
         {
             control.Dock = DockStyle.None; control.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            control.Margin = new Padding(3, rowMargin, 3, rowMargin);
+            control.Margin = new Padding(UiTokens.Space4, rowMargin, UiTokens.Space4, rowMargin);
             Controls.Add(control);
         }
         private int ColumnWidth(int width) => Math.Max(1, (width - Padding.Horizontal) /
@@ -116,11 +117,23 @@ internal partial class FrmMatrix
         }
     }
 
-    private static Label Explanation(string text) => new() { Text = text, AutoSize = true, ForeColor = SystemColors.GrayText, UseMnemonic = false };
-    private static SettingsStack Section(string title, bool compact = false)
+    private static Label Explanation(string text) => new()
+    {
+        Text = text, AutoSize = true, UseMnemonic = false,
+        ForeColor = TransferTheme.SettingsPalette.Secondary,
+    };
+
+    private SettingsStack Section(string title, bool compact = false)
     {
         var stack = new SettingsStack(compact: compact);
-        stack.Add(new Label { Text = title, AutoSize = true, ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : Color.DarkGreen, UseMnemonic = false });
+        var headingFont = new Font(Font, FontStyle.Bold);
+        var heading = new Label
+        {
+            Text = title, AutoSize = true, UseMnemonic = false, Font = headingFont,
+            ForeColor = TransferTheme.SettingsPalette.Green,
+        };
+        heading.Disposed += (_, _) => headingFont.Dispose();
+        stack.Add(heading);
         return stack;
     }
     private void SetOptionTip(Control option, string defaults, string explanation)
@@ -137,7 +150,14 @@ internal partial class FrmMatrix
     }
     private static Button SettingsButton(string text, EventHandler click = null)
     {
-        var button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 4, 8, 4) };
+        var button = new Button
+        {
+            Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(UiTokens.Space12, UiTokens.Space4, UiTokens.Space12, UiTokens.Space4),
+            MinimumSize = new Size(0, UiTokens.SmallButtonHeight),
+        };
+        TransferTheme.SettingsPalette.Style(button);
+        UiTokens.ApplyRoundedCorners(button, UiTokens.ButtonRadius);
         if (click != null) button.Click += click;
         return button;
     }
@@ -147,13 +167,15 @@ internal partial class FrmMatrix
         foreach (var control in controls)
         {
             control.Dock = DockStyle.None; control.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            control.Margin = new Padding(3, 1, 8, 1); flow.Controls.Add(control);
+            control.Margin = new Padding(0, UiTokens.Space4 / 2, UiTokens.Space8, UiTokens.Space4 / 2);
+            flow.Controls.Add(control);
         }
         return flow;
     }
     private void HostStack(TabPage tab, Control content)
     {
-        tab.AutoScroll = true; tab.Padding = new Padding(4);
+        tab.AutoScroll = true;
+        tab.Padding = new Padding(UiTokens.PageMargin, UiTokens.Space4, UiTokens.PageMargin, UiTokens.Space4);
         tab.Controls.Add(content); content.Dock = DockStyle.Top;
         RegisterDisabledOptionTips(content);
     }
@@ -344,12 +366,15 @@ internal partial class FrmMatrix
             shortcuts.Add(Actions(labelReconnect, comboBoxReconnect, LabelToggleEasyMouse, comboBoxEasyMouse));
             groupBoxOtherOptions.Visible = groupBoxShortcuts.Visible = false;
             // Avoid stacking outer margins on top of the two sections' own padding.
-            var content = new SettingsStack(compact: true) { Padding = new Padding(2, 0, 2, 0) };
+            var content = new SettingsStack(compact: true) { Padding = new Padding(UiTokens.Space4, 0, UiTokens.Space4, 0) };
             content.Add(columns);
-            content.Add(new Panel { Name = "keyboardShortcutDivider", Height = 2, BackColor = SystemColors.ControlDark });
+            content.Add(new Panel
+            {
+                Name = "keyboardShortcutDivider", Height = 1,
+                BackColor = TransferTheme.SettingsPalette.Border,
+            });
             content.Add(shortcuts);
             HostStack(tabPageOther, content);
-            tabPageOther.Padding = new Padding(4, 2, 4, 2);
 
             ConfigureIpMappings();
             checkBoxTwoRow.Text = "Two rows";
@@ -401,7 +426,7 @@ internal partial class FrmMatrix
 
     private void AddPortableSettingsTab()
     {
-        var tab = new TabPage { Text = "Installation", Name = "installationTab", BackColor = tabPageOther.BackColor };
+        var tab = new TabPage { Text = "Installation", Name = "installationTab", BackColor = TransferTheme.SettingsPalette.Canvas };
         var content = Section(PortableApplication.IsInstalledCopy ? "Installed for your Windows account" : "Running as a portable copy");
         content.Add(Explanation(PortableApplication.IsInstalledCopy
             ? "Choose whether MWB starts when you sign in, or uninstall this copy."
@@ -761,10 +786,10 @@ internal partial class FrmMatrix
         // Let the replacement start before this instance is found by window title,
         // and free the per-desktop single-instance event for the service instance.
         Common.MainForm.Text = Setting.Values.MyIdEx;
-        MachineStuff.oneInstanceCheck?.Close();
+        MachineStuff.ReleaseOneInstanceGuard();
         try
         {
-            _ = Process.Start(PortableApplication.CurrentExecutablePath);
+            _ = Process.Start(new ProcessStartInfo(PortableApplication.CurrentExecutablePath, PortableApplication.RestartArguments(null)) { UseShellExecute = false });
         }
         catch (Exception error)
         {
