@@ -69,11 +69,20 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         BackColor = palette.Canvas;
         ForeColor = palette.Text;
         HandleCreated += (_, _) => palette.ApplyTitle(this);
+        // Dock Fill with a percent column (not AutoSize): the title, message
+        // and button pair stay centered in the actual client area even when
+        // font/DPI scaling makes the dialog wider than its preferred size.
+        // An autosizing table shrinks to its widest row and anchors that
+        // block at the left edge instead.
         var layout = new TableLayoutPanel
         {
-            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 3,
+            ColumnCount = 1, RowCount = 3,
             Padding = new Padding(24, 17, 24, 17), Dock = DockStyle.Fill
         };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.Controls.Add(new Label
         {
             Text = UiLanguage.Text("Clear finished transfers?"), Anchor = AnchorStyles.None, AutoSize = true,

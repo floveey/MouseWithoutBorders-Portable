@@ -6,6 +6,7 @@
 
 using System;
 using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 
 using Microsoft.PowerToys.Settings.UI.Library;
@@ -45,6 +46,7 @@ internal partial class FrmMatrix
         AddAboutTab();
         InitializeLanguageSelector();
         AddFileTransfersButton();
+        EnsureOtherOptionsFits();
         InitAll();
         ConfigurePortableMachineTiles();
         // Apply only after every English caption rewrite above, so the remembered
@@ -68,7 +70,7 @@ internal partial class FrmMatrix
         {
             Name = "languagePanel",
             Dock = DockStyle.Top,
-            Height = 34,
+            Height = Font.Height + 16,
             Padding = new Padding(8, 5, 8, 3),
             WrapContents = false,
         };
@@ -116,6 +118,30 @@ internal partial class FrmMatrix
         Controls.Add(panel);
         panel.SendToBack();
         Height += panel.Height;
+    }
+
+    // At large text scaling the Other Options sections wrap taller than the
+    // tab page. Grow the window by the deficit (before InitAll records the
+    // original height) so the page fits without a scrollbar at its
+    // original size, matching how the machine tiles already grow the
+    // window for larger text. At normal scaling the content fits and
+    // this is a no-op.
+    private void EnsureOtherOptionsFits()
+    {
+        var content = tabPageOther.Controls.OfType<SettingsStack>().FirstOrDefault();
+        if (content == null || tabPageOther.ClientSize.Height <= 0)
+        {
+            return;
+        }
+
+        int width = Math.Max(1, tabPageOther.ClientSize.Width - tabPageOther.Padding.Horizontal);
+        int needed = Math.Max(content.Height,
+            content.GetPreferredSize(new Size(width, 0)).Height) + tabPageOther.Padding.Vertical;
+        int deficit = needed - tabPageOther.ClientSize.Height;
+        if (deficit > 0)
+        {
+            Height += deficit;
+        }
     }
 
     internal void RefreshLanguage()
