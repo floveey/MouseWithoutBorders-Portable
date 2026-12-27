@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
 using System.Text.Json;
@@ -682,10 +682,20 @@ public sealed class Rc8SettingsTests
                 surface.Invalidate(true); surface.Update(); Application.DoEvents();
                 using var after = new Bitmap(surface.Width, surface.Height);
                 using (var g = Graphics.FromImage(after)) g.CopyFromScreen(surface.PointToScreen(Point.Empty), Point.Empty, after.Size);
-                int changed = 0;
+                int changed = 0, minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
                 for (int y = 0; y < before.Height; y++) for (int x = 0; x < before.Width; x++)
-                    if (before.GetPixel(x, y) != after.GetPixel(x, y)) changed++;
-                Assert.IsTrue(changed < 100, $"{changed} stale pixels remained during dragging");
+                    if (before.GetPixel(x, y) != after.GetPixel(x, y))
+                    {
+                        changed++;
+                        minX = Math.Min(minX, x); minY = Math.Min(minY, y);
+                        maxX = Math.Max(maxX, x); maxY = Math.Max(maxY, y);
+                    }
+                if (changed >= 100)
+                {
+                    before.Save(Path.Combine(previewDir, $"drag-before-{twoRows}-{scale}-{scaleGeometry}.png"));
+                    after.Save(Path.Combine(previewDir, $"drag-after-{twoRows}-{scale}-{scaleGeometry}.png"));
+                }
+                Assert.IsTrue(changed < 100, $"{changed} stale pixels remained during dragging; bbox=({minX},{minY})-({maxX},{maxY}); surface={surface.Width}x{surface.Height}; slots={string.Join(";", slots)}");
                 Mouse("OnMouseUp", MouseButtons.Left, Center(slots[3]));
                 Assert.IsFalse(surface.IsDragging);
                 Assert.AreSame(initial[0], surface.Order[3]);
