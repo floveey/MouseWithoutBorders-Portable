@@ -1,4 +1,4 @@
-// Copyright (c) Microsoft Corporation
+﻿// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -351,10 +351,16 @@ internal partial class FrmMatrix
                 int edge = tabs.GetTabRect(tabs.TabCount - 1).Right;
                 int needed = edge + gap * 2 + width;
                 if (ClientSize.Width < needed) ClientSize = new Size(needed, ClientSize.Height);
-                int height = Math.Max(text.Height + 4, tabs.DisplayRectangle.Top - 2);
-                // Sit in the tab strip row, below the language panel that
-                // docks across the top of the window.
-                transfers.SetBounds(ClientSize.Width - gap - width, tabs.Top, width, height);
+                // Sit in the language panel row at the top of the window,
+                // right-aligned. The tab strip below it is reserved for the
+                // tab pages: a button as tall as the strip placed at
+                // tabs.Top would extend past the tab page's top edge.
+                // Cap the height to the tab strip height and center the
+                // button in the language row so its bottom edge never
+                // crosses into the page area at any scaling.
+                int height = Math.Min(text.Height + 8, Math.Max(1, tabs.DisplayRectangle.Top - 4));
+                int top = Math.Max(0, Math.Min((tabs.Top - height) / 2, tabs.DisplayRectangle.Top - height));
+                transfers.SetBounds(ClientSize.Width - gap - width, top, width, height);
             }
             finally { arranging = false; }
         }
