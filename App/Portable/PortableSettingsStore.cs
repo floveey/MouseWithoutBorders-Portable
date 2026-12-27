@@ -287,7 +287,14 @@ internal static class PortableSettingsStore
             }
 
             JsonNode chosen;
-            if (baseline == null)
+            if (explicitSet.Contains(key))
+            {
+                // An explicit set wins even when it reaffirms the base value:
+                // toggling UseService off in this process must beat another
+                // instance turning it on, although our value equals baseline.
+                chosen = ourValue ?? diskValue;
+            }
+            else if (baseline == null)
             {
                 // No known disk state: ours wins, except disk-wins fields.
                 chosen = DiskWinsOnConflict.Contains(key) && !explicitSet.Contains(key)
