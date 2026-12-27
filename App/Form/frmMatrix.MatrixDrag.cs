@@ -5,6 +5,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using System.Windows.Forms.VisualStyles;
 using MouseWithoutBorders.Class;
@@ -60,6 +61,8 @@ internal partial class FrmMatrix
         private Machine held;
         private Point start, offset, pointer;
         private bool dragging, finishing;
+        private bool toolTipWasActive;
+        private bool cursorHidden;
         private int focusedSlot;
         internal bool IsDragging => dragging;
         internal Rectangle[] Slots => (Rectangle[])slots.Clone();
@@ -113,8 +116,20 @@ internal partial class FrmMatrix
         private Rectangle CheckBounds(Rectangle tile, Machine machine)
         {
             var name = NameBounds(tile, machine);
-            return new Rectangle(tile.Right - machine.EnabledBox.Width, name.Top - machine.EnabledBox.Height - 2,
-                machine.EnabledBox.Width, machine.EnabledBox.Height);
+            // The checkbox is AutoSize with no text: its current Size is
+            // whatever the last layout pass left behind (design-time size
+            // before the first layout at a scaled font, the preferred size
+            // after). Deriving the location from that stale size lets the
+            // native checkbox grow rightward/downward past the tile edge
+            // at 150% text scaling when layout catches up, and the part
+            // outside the tile can survive as stale pixels when the editors
+            // hide for a drag. Always use the preferred size,
+            // which is what layout will give it anyway.
+            var size = machine.EnabledBox.PreferredSize;
+            if (size.Width <= 0) size.Width = machine.EnabledBox.Width;
+            if (size.Height <= 0) size.Height = machine.EnabledBox.Height;
+            return new Rectangle(tile.Right - size.Width, name.Top - size.Height - 2,
+                size.Width, size.Height);
         }
 
         private void PlaceEditors()
@@ -123,11 +138,27 @@ internal partial class FrmMatrix
             {
                 var m = order[i];
                 m.NameEditor.Bounds = NameBounds(slots[i], m);
-                m.EnabledBox.Location = CheckBounds(slots[i], m).Location;
+                m.EnabledBox.Bounds = CheckBounds(slots[i], m);
                 m.NameEditor.TabIndex = i * 2;
                 m.EnabledBox.TabIndex = i * 2 + 1;
                 m.NameEditor.Visible = m.EnabledBox.Visible = !dragging;
             }
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
+        // Update() paints synchronously into the window, but the desktop
+        // compositor presents that frame asynchronously. A screen read (or
+        // the user's eye) can therefore still see the pre-drag frame --
+        // native editors that just hid, the pre-swap tile order -- after
+        // the model has moved on. Flush so the presented frame matches.
+        private void Present()
+        {
+            Update();
+            try { _ = DwmFlush(); }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -212,15 +243,22 @@ internal partial class FrmMatrix
             if (!dragging)
             {
                 dragging = true;
-                // A hover tooltip popping up mid-drag (or native editor
-                // remnants where the editors just hid) leaves stale pixels
-                // on the surface. Suppress the tooltip for the drag and
-                // repaint synchronously once, at the transition only.
+                // Anything floating over the surface mid-drag -- a hover
+                // tooltip from any control on the form, the pointer itself
+                // flickering through the repaint -- leaves stale pixels
+                // behind when it moves or hides. Suppress tooltips form-wide
+                // and hide the pointer for the drag (the tile is the drag
+                // visual), hide the native editors, and present the result
+                // synchronously once, at the transition only.
+                toolTipWasActive = owner.toolTip.Active;
+                owner.toolTip.Active = false;
                 owner.toolTip.Hide(this);
                 owner.toolTip.SetToolTip(this, null);
+                Cursor.Hide();
+                cursorHidden = true;
                 PlaceEditors();
                 Invalidate(true);
-                Update();
+                Present();
             }
             // A target must be entered decisively, avoiding flip-flop at its boundary.
             bool swapped = false;
@@ -239,12 +277,11 @@ internal partial class FrmMatrix
             Invalidate(); // Let Windows combine pending paints; never force a repaint per mouse event.
             if (swapped)
             {
-                // A swap is a discrete state change, not pointer motion: paint it
-                // now so the dashed target outline and tile order on screen never
-                // lag the model behind a pending WM_PAINT. Without this, the
-                // surface can keep showing the pre-swap outline until the next
-                // message pump happens to synthesize the paint.
-                Update();
+                // A swap is a discrete state change, not pointer motion: paint
+                // and present it now so the dashed target outline and tile
+                // order on screen never lag the model behind a pending
+                // WM_PAINT or an unpresented compositor frame.
+                Present();
             }
         }
 
@@ -300,9 +337,17 @@ internal partial class FrmMatrix
                     order = (Machine[])owner.machines.Clone();
                     focusedSlot = Array.IndexOf(order, held);
                 }
+                bool wasDragging = dragging;
                 held = null; dragging = false; Capture = false;
                 owner.toolTip.SetToolTip(this, AccessibleDescription);
-                PlaceEditors(); Invalidate(true); Update();
+                if (wasDragging)
+                {
+                    if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
+                    // The form's Deactivate handler owns tooltip activation
+                    // while inactive; only restore it for a focused form.
+                    owner.toolTip.Active = toolTipWasActive && owner.ContainsFocus;
+                }
+                PlaceEditors(); Invalidate(true); Present();
             }
             finally { finishing = false; }
         }
