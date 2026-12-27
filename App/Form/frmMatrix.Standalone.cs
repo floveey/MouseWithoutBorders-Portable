@@ -204,18 +204,18 @@ internal partial class FrmMatrix
         {
             Name = "languagePanel",
             Dock = DockStyle.Top,
-            Height = selectorHeight + LogicalToDeviceUnits(UiTokens.Space8),
+            Height = selectorHeight + LogicalToDeviceUnits(UiTokens.Space4),
             Padding = new Padding(
                 LogicalToDeviceUnits(UiTokens.PageMargin),
-                LogicalToDeviceUnits(UiTokens.Space4),
+                LogicalToDeviceUnits(2),
                 LogicalToDeviceUnits(UiTokens.PageMargin),
-                LogicalToDeviceUnits(UiTokens.Space4)),
+                LogicalToDeviceUnits(2)),
             WrapContents = false,
             BackColor = palette.Surface,
         };
         panel.Paint += (_, e) =>
         {
-            using var divider = new Pen(palette.Border);
+            using var divider = new Pen(palette.Divider);
             e.Graphics.DrawLine(divider, 0, panel.ClientSize.Height - 1,
                 panel.ClientSize.Width, panel.ClientSize.Height - 1);
         };
@@ -405,11 +405,24 @@ internal partial class FrmMatrix
             // The title embeds the version, so it has no translation-table
             // entry; regenerate it (after Apply, which would restore the
             // remembered English caption) and keep any unsaved suffix.
-            string unsavedSuffix = UiLanguage.Text(" (preferences could not be saved)");
-            bool unsaved = Text.EndsWith(unsavedSuffix, StringComparison.Ordinal)
-                || Text.EndsWith(" (preferences could not be saved)", StringComparison.Ordinal);
-            Text = Application.ProductName + " " + Application.ProductVersion + " - " + UiLanguage.Text("Settings")
-                + (unsaved ? unsavedSuffix : string.Empty);
+            // One wording everywhere: UnsavedPreferencesSuffix is the
+            // translation-table key, so the English title, the Chinese
+            // title and the per-second RefreshTitleSuffixes all agree.
+            string unsavedSuffix = UiLanguage.Text(UnsavedPreferencesSuffix);
+            string core = Text;
+            bool unsaved = core.EndsWith(unsavedSuffix, StringComparison.Ordinal)
+                || core.EndsWith(UnsavedPreferencesSuffix, StringComparison.Ordinal);
+            if (unsaved)
+            {
+                core = core[..^(core.EndsWith(unsavedSuffix, StringComparison.Ordinal)
+                    ? unsavedSuffix.Length
+                    : UnsavedPreferencesSuffix.Length)];
+            }
+
+            bool dirty = core.EndsWith(DirtyMarker, StringComparison.Ordinal);
+            Text = ComposeTitle(
+                Application.ProductName + " " + Application.ProductVersion + " - " + UiLanguage.Text("Settings"),
+                unsavedSuffix, unsaved, dirty);
             RebuildLanguageComboItems();
             matrixSurface?.RefreshLanguage();
             RefreshServiceSection();
@@ -453,7 +466,7 @@ internal partial class FrmMatrix
     // Button height token, grown with the font so large text scaling
     // keeps the 28-32px-at-100% proportions instead of clipping.
     private int TokenButtonHeight(int token) =>
-        Math.Max(LogicalToDeviceUnits(token), Font.Height + LogicalToDeviceUnits(14));
+        Math.Max(LogicalToDeviceUnits(token), Font.Height + LogicalToDeviceUnits(8));
 
     private void ApplyTokenColors()
     {
@@ -554,12 +567,12 @@ internal partial class FrmMatrix
         {
             Name = "settingsFooter",
             Dock = DockStyle.Bottom,
-            Height = TokenButtonHeight(UiTokens.ButtonHeight) + LogicalToDeviceUnits(UiTokens.Space16),
+            Height = TokenButtonHeight(UiTokens.ButtonHeight) + LogicalToDeviceUnits(UiTokens.Space8),
             BackColor = palette.Surface,
         };
         settingsFooter.Paint += (_, e) =>
         {
-            using var divider = new Pen(palette.Border);
+            using var divider = new Pen(palette.Divider);
             e.Graphics.DrawLine(divider, 0, 0, settingsFooter.ClientSize.Width, 0);
         };
         palette.StylePrimary(buttonOK);
@@ -662,12 +675,17 @@ internal partial class FrmMatrix
     // the bar, right-aligned, and never wider than the space right of the
     // selector (so it cannot overlap the selector or stretch the window).
     internal static Rectangle FileTransfersButtonBounds(
-        int clientWidth, Rectangle languageBar, int selectorRight, int selectorHeight, Size textSize, int gap)
+        int clientWidth, Rectangle languageBar, int selectorRight, int selectorHeight, Size textSize, int gap,
+        int minLeft = 0)
     {
         int height = Math.Max(1, Math.Min(selectorHeight, languageBar.Height));
         int top = languageBar.Top + Math.Max(0, (languageBar.Height - height) / 2);
         int desiredWidth = textSize.Width + gap * 3;
-        int available = clientWidth - gap - (selectorRight + gap);
+        // minLeft is the tab strip's right edge (+ clearance): at 200%
+        // text scaling the six tabs reach almost to the right margin,
+        // and a full-width button would touch the last tab. Capping the
+        // width moves the left edge right instead of overlapping.
+        int available = clientWidth - gap - Math.Max(selectorRight + gap, minLeft);
         int width = Math.Max(1, Math.Min(desiredWidth, available));
         return new Rectangle(clientWidth - gap - width, top, width, height);
     }
@@ -700,8 +718,18 @@ internal partial class FrmMatrix
                 var text = TextRenderer.MeasureText(transfers.Text, transfers.Font);
                 // Selector bounds are panel-relative; convert to form space.
                 int selectorRight = languagePanel.Left + languageSelector.Right;
+                int tabStripRight = 0;
+                if (tabs.IsHandleCreated)
+                {
+                    for (int i = 0; i < tabs.TabCount; i++)
+                    {
+                        tabStripRight = Math.Max(tabStripRight, tabs.Left + tabs.GetTabRect(i).Right);
+                    }
+                }
+
                 transfers.Bounds = FileTransfersButtonBounds(
-                    ClientSize.Width, languagePanel.Bounds, selectorRight, languageSelector.Height, text, gap);
+                    ClientSize.Width, languagePanel.Bounds, selectorRight, languageSelector.Height, text, gap,
+                    minLeft: tabStripRight + 2);
             }
             finally { arranging = false; }
         }
@@ -711,6 +739,7 @@ internal partial class FrmMatrix
         transfers.BringToFront();
         SizeChanged += (_, _) => Arrange();
         tabs.FontChanged += (_, _) => Arrange();
+        tabs.SizeChanged += (_, _) => Arrange();
         DpiChanged += (_, _) => Arrange();
         Shown += (_, _) => Arrange();
         Arrange();

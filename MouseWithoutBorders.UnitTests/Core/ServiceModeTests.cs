@@ -1,4 +1,4 @@
-// Licensed under the MIT license.
+﻿// Licensed under the MIT license.
 using Microsoft.PowerToys.Settings.UI.Library;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using MouseWithoutBorders.Class;
@@ -562,6 +562,8 @@ public sealed class ServiceModeTests
         Assert.IsTrue(ServiceMode.IsInteractiveCopyCommandLine(quotedExe, Exe, Prefs));
         Assert.IsTrue(ServiceMode.IsInteractiveCopyCommandLine(
             quotedExe + " --prefs \"" + Prefs + "\"", Exe, Prefs));
+        Assert.IsTrue(ServiceMode.IsInteractiveCopyCommandLine(
+            quotedExe + " --prefs=\"" + Prefs + "\"", Exe, Prefs));
 
         // Service-launched, service host, maintenance and helper copies are
         // not the interactive copy covering the default desktop.

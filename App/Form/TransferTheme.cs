@@ -1,4 +1,4 @@
-// Licensed under the MIT license.
+﻿// Licensed under the MIT license.
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -29,6 +29,10 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     internal Color Text => Pick(SystemColors.WindowText, 0x1c2932, 0xf0f6fa);
     internal Color Secondary => Pick(SystemColors.WindowText, 0x506371, 0xc1cdd7);
     internal Color Border => Pick(SystemColors.WindowText, 0xd6e1e7, 0x43515b);
+    // Section dividers must read as a line against the page, not as a
+    // border tint: Border on Canvas is only ~0.13 brightness apart and
+    // effectively invisible, so dividers get a mid-tone of their own.
+    internal Color Divider => Pick(SystemColors.WindowText, 0x86a0b0, 0x5b7180);
     internal Color Surface => Pick(SystemColors.Window, 0xf4f7f9, 0x28333d);
     internal Color Green => Pick(SystemColors.WindowText, 0x00785a, 0x74e6bc);
     internal Color Blue => Pick(SystemColors.WindowText, 0x2458ba, 0xa9ceff);

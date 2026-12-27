@@ -1,4 +1,4 @@
-// Copyright (c) Mouse Without Borders Portable contributors
+﻿// Copyright (c) Mouse Without Borders Portable contributors
 // Licensed under the MIT license.
 #if PORTABLE_SINGLE_FILE
 using System;
@@ -36,10 +36,14 @@ internal partial class FrmMatrix
         internal SettingsStack(bool sideBySide = false, bool compact = false)
         {
             this.sideBySide = sideBySide;
-            rowMargin = compact ? 1 : 2;
+            // Compact stacks (Other Options) carry no per-row margin:
+            // at 200% text scaling the window is clamped to the working
+            // area, and a pixel of margin on each side of ~15 rows is
+            // the difference between fitting and scrolling.
+            rowMargin = compact ? 0 : 2;
             AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
             Dock = DockStyle.Top; Margin = new Padding(0);
-            Padding = new Padding(UiTokens.Space4, UiTokens.Space4 / 2, UiTokens.Space4, UiTokens.Space4 / 2);
+            Padding = new Padding(UiTokens.Space4, compact ? 1 : UiTokens.Space4 / 2, UiTokens.Space4, compact ? 1 : UiTokens.Space4 / 2);
         }
         internal void Add(Control control)
         {
@@ -153,7 +157,7 @@ internal partial class FrmMatrix
         var button = new Button
         {
             Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(UiTokens.Space12, UiTokens.Space4, UiTokens.Space12, UiTokens.Space4),
+            Padding = new Padding(UiTokens.Space12, 2, UiTokens.Space12, 2),
             MinimumSize = new Size(0, UiTokens.SmallButtonHeight),
         };
         TransferTheme.SettingsPalette.Style(button);
@@ -167,7 +171,7 @@ internal partial class FrmMatrix
         foreach (var control in controls)
         {
             control.Dock = DockStyle.None; control.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            control.Margin = new Padding(0, UiTokens.Space4 / 2, UiTokens.Space8, UiTokens.Space4 / 2);
+            control.Margin = new Padding(0, 1, UiTokens.Space8, 1);
             flow.Controls.Add(control);
         }
         return flow;
@@ -175,7 +179,7 @@ internal partial class FrmMatrix
     private void HostStack(TabPage tab, Control content)
     {
         tab.AutoScroll = true;
-        tab.Padding = new Padding(UiTokens.PageMargin, UiTokens.Space4, UiTokens.PageMargin, UiTokens.Space4);
+        tab.Padding = new Padding(UiTokens.PageMargin, 2, UiTokens.PageMargin, 2);
         tab.Controls.Add(content); content.Dock = DockStyle.Top;
         RegisterDisabledOptionTips(content);
     }
@@ -370,8 +374,11 @@ internal partial class FrmMatrix
             content.Add(columns);
             content.Add(new Panel
             {
-                Name = "keyboardShortcutDivider", Height = 1,
-                BackColor = TransferTheme.SettingsPalette.Border,
+                // 2px in the Divider tone: a 1px Border-tinted panel is
+                // invisible against the page (and reads as transparent
+                // when rendered off-screen at large scaling).
+                Name = "keyboardShortcutDivider", Height = 2,
+                BackColor = TransferTheme.SettingsPalette.Divider,
             });
             content.Add(shortcuts);
             HostStack(tabPageOther, content);

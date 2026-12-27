@@ -802,6 +802,19 @@ internal static class ServiceMode
         for (int i = 1; i < arguments.Count; i++)
         {
             string arg = arguments[i];
+            if (arg.Equals(PrefsArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(UserSidArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(CallerPidArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(CallerStartTicksArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                // These take a separate value token; the value (a path,
+                // a SID, a number) is not a positional desktop name.
+                // Without this, the normal restart form
+                // "exe --prefs <path>" was misread as a service child.
+                i++;
+                continue;
+            }
+
             if (!arg.StartsWith("--", StringComparison.Ordinal))
             {
                 // A positional argument is a service-launched desktop name.

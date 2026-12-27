@@ -1,4 +1,4 @@
-// Copyright (c) Mouse Without Borders Portable contributors
+﻿// Copyright (c) Mouse Without Borders Portable contributors
 // Licensed under the MIT license.
 
 using System.Drawing;
@@ -107,7 +107,12 @@ public sealed class UiGroupDTests
         Assert.AreEqual(18f, scaled.SizeInPoints, 0.01f);
 
         using var path = UiTokens.RoundedPath(new Rectangle(0, 0, 88, 30), UiTokens.ButtonRadius);
-        Assert.AreEqual(new RectangleF(0, 0, 88, 30), path.GetBounds());
+        // GDI+ arc bounds carry float error (~1e-6); compare with tolerance.
+        var pathBounds = path.GetBounds();
+        Assert.AreEqual(0f, pathBounds.X, 0.01f);
+        Assert.AreEqual(0f, pathBounds.Y, 0.01f);
+        Assert.AreEqual(88f, pathBounds.Width, 0.01f);
+        Assert.AreEqual(30f, pathBounds.Height, 0.01f);
     }
 
     [TestMethod]
@@ -120,6 +125,16 @@ public sealed class UiGroupDTests
         Assert.AreEqual(640 - UiTokens.PageMargin, bounds.Right);
         Assert.AreEqual(28, bounds.Height);
         Assert.IsTrue(bounds.Left > 152);
+
+        // At 200% the tab strip nearly reaches the right margin: the
+        // button narrows so its left edge clears the last tab instead
+        // of touching it, while keeping the caption readable.
+        var capped = FrmMatrix.FileTransfersButtonBounds(
+            clientWidth: 1028, bar, selectorRight: 292, selectorHeight: 40,
+            textSize: new Size(152, 29), gap: UiTokens.PageMargin, minLeft: 831);
+        Assert.IsTrue(capped.Left >= 831, capped.ToString());
+        Assert.AreEqual(1028 - UiTokens.PageMargin, capped.Right);
+        Assert.IsTrue(capped.Width >= 152 + 4, capped.ToString());
     }
 
     [TestMethod]
