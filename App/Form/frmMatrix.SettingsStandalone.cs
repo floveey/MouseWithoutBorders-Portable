@@ -1,4 +1,4 @@
-﻿// Copyright (c) Mouse Without Borders Portable contributors
+// Copyright (c) Mouse Without Borders Portable contributors
 // Licensed under the MIT license.
 #if PORTABLE_SINGLE_FILE
 using System;
@@ -508,7 +508,7 @@ internal partial class FrmMatrix
                 "The service is installed for this copy but points at another preferences file:\r\n{0}\r\nRepair it to use the preferences above.", registeredPrefs ?? string.Empty),
             ServiceInstallState.InstalledForThisPath => UiLanguage.Format(
                 useService
-                    ? (running ? "Service mode is on and the service is running." : "Service mode is on. The service starts with Windows and when this app starts.")
+                    ? (running ? "Service mode is on and the service is running." : "Service mode is on, but the service is not running. It starts with Windows and when this app starts; if it still does not run, check Settings > Installation.")
                     : "The service is installed for this copy but service mode is off."),
             ServiceInstallState.InstalledForAnotherPath => UiLanguage.Format(
                 "A Mouse Without Borders service is installed for another copy:\r\n{0}", registeredPath ?? string.Empty),

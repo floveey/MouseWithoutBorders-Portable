@@ -167,8 +167,14 @@ namespace MouseWithoutBorders.Class
         internal const int MaxCount = 1000;
         internal const int RateLimitThreshold = 10;
         internal static readonly TimeSpan RateLimitCooldown = TimeSpan.FromSeconds(60);
-        private static readonly TimeSpan EntryLifetime = TimeSpan.FromMinutes(10);
-        private static readonly Dictionary<string, (int Count, DateTime LastSeenUtc)> Entries = new();
+        internal const long RateLimitCooldownMilliseconds = 60_000;
+        private const long EntryLifetimeMilliseconds = 10 * 60_000;
+
+        // Last-seen stamps are monotonic ticks (Environment.TickCount64 in
+        // production): a wall-clock jump must not extend or erase a
+        // cooldown. The DateTime overloads below only convert to the same
+        // millisecond scale for callers/tests that already have a UTC time.
+        private static readonly Dictionary<string, (int Count, long LastSeenTick)> Entries = new();
         private static readonly object EntriesLock = new();
 
         internal static int TrackedCount
@@ -199,22 +205,54 @@ namespace MouseWithoutBorders.Class
             }
 
             string value = remoteEndPoint.Trim();
+            string host;
             if (value.StartsWith("[", StringComparison.Ordinal))
             {
                 int closing = value.IndexOf(']');
-                return closing > 1 ? value.Substring(1, closing - 1) : value;
+                host = closing > 1 ? value.Substring(1, closing - 1) : value;
+            }
+            else
+            {
+                int lastColon = value.LastIndexOf(':');
+                int firstColon = value.IndexOf(':');
+                // IPv4:port has exactly one colon; a bare IPv6 address has
+                // many and no port to strip.
+                host = lastColon > 0 && lastColon == firstColon
+                    ? value.Substring(0, lastColon)
+                    : value;
             }
 
-            int lastColon = value.LastIndexOf(':');
-            int firstColon = value.IndexOf(':');
-            // IPv4:port has exactly one colon; a bare IPv6 address has many
-            // and no port to strip.
-            return lastColon > 0 && lastColon == firstColon
-                ? value.Substring(0, lastColon)
-                : value;
+            // Canonicalise parseable addresses so the same peer cannot
+            // split its count (or dodge a cooldown) across spellings:
+            // the dual-mode listener reports IPv4 peers as v4-mapped
+            // IPv6 ("::ffff:192.0.2.1") while a socket to the same peer
+            // reports plain IPv4, and IPv6 has many equivalent
+            // expanded/compressed/upper-case forms. A zone id
+            // ("fe80::1%12") is interface-local, not identity.
+            string unzoned = host;
+            int zone = unzoned.IndexOf('%');
+            if (zone > 0)
+            {
+                unzoned = unzoned.Substring(0, zone);
+            }
+
+            if (IPAddress.TryParse(unzoned, out IPAddress address))
+            {
+                if (address.IsIPv4MappedToIPv6)
+                {
+                    address = address.MapToIPv4();
+                }
+
+                return address.ToString();
+            }
+
+            return host;
         }
 
-        internal static int Record(string remoteEndPoint, DateTime utcNow)
+        internal static int Record(string remoteEndPoint, DateTime utcNow) =>
+            Record(remoteEndPoint, utcNow.Ticks / TimeSpan.TicksPerMillisecond);
+
+        internal static int Record(string remoteEndPoint, long nowTick)
         {
             string ip = NormalizeIp(remoteEndPoint);
             if (ip.Length == 0)
@@ -224,11 +262,11 @@ namespace MouseWithoutBorders.Class
 
             lock (EntriesLock)
             {
-                PruneExpired(utcNow);
+                PruneExpired(nowTick);
                 if (Entries.TryGetValue(ip, out var entry))
                 {
                     int count = Math.Min(entry.Count + 1, MaxCount);
-                    Entries[ip] = (count, utcNow);
+                    Entries[ip] = (count, nowTick);
                     return count;
                 }
 
@@ -237,7 +275,7 @@ namespace MouseWithoutBorders.Class
                     EvictOldest();
                 }
 
-                Entries[ip] = (1, utcNow);
+                Entries[ip] = (1, nowTick);
                 return 1;
             }
         }
@@ -246,7 +284,10 @@ namespace MouseWithoutBorders.Class
         /// True when new unauthenticated connections from this address must
         /// be refused outright (see class summary).
         /// </summary>
-        internal static bool IsRateLimited(string remoteEndPoint, DateTime utcNow)
+        internal static bool IsRateLimited(string remoteEndPoint, DateTime utcNow) =>
+            IsRateLimited(remoteEndPoint, utcNow.Ticks / TimeSpan.TicksPerMillisecond);
+
+        internal static bool IsRateLimited(string remoteEndPoint, long nowTick)
         {
             string ip = NormalizeIp(remoteEndPoint);
             if (ip.Length == 0)
@@ -256,10 +297,10 @@ namespace MouseWithoutBorders.Class
 
             lock (EntriesLock)
             {
-                PruneExpired(utcNow);
+                PruneExpired(nowTick);
                 return Entries.TryGetValue(ip, out var entry)
                     && entry.Count >= RateLimitThreshold
-                    && utcNow - entry.LastSeenUtc < RateLimitCooldown;
+                    && nowTick - entry.LastSeenTick < RateLimitCooldownMilliseconds;
             }
         }
 
@@ -282,12 +323,12 @@ namespace MouseWithoutBorders.Class
             }
         }
 
-        private static void PruneExpired(DateTime utcNow)
+        private static void PruneExpired(long nowTick)
         {
             List<string> expired = null;
             foreach (var pair in Entries)
             {
-                if (utcNow - pair.Value.LastSeenUtc > EntryLifetime)
+                if (nowTick - pair.Value.LastSeenTick > EntryLifetimeMilliseconds)
                 {
                     (expired ??= new List<string>()).Add(pair.Key);
                 }
@@ -305,12 +346,12 @@ namespace MouseWithoutBorders.Class
         private static void EvictOldest()
         {
             string oldestIp = null;
-            DateTime oldest = DateTime.MaxValue;
+            long oldest = long.MaxValue;
             foreach (var pair in Entries)
             {
-                if (pair.Value.LastSeenUtc < oldest)
+                if (pair.Value.LastSeenTick < oldest)
                 {
-                    oldest = pair.Value.LastSeenUtc;
+                    oldest = pair.Value.LastSeenTick;
                     oldestIp = pair.Key;
                 }
             }
@@ -427,6 +468,182 @@ namespace MouseWithoutBorders.Class
         }
     }
 
+    /// <summary>How an unauthenticated connection failed.</summary>
+    internal enum UnauthenticatedFailureKind
+    {
+        InvalidKey,
+        Timeout,
+        Error,
+        ClipboardHandshake,
+
+        // The clipboard header decrypted with the shared key and named
+        // a machine, but no trusted main connection to that machine is
+        // active (it is reconnecting, asleep, or the main socket was
+        // just reopened). That is a key holder arriving out of order,
+        // not a guessing attempt.
+        ClipboardNoTrustedMainConnection,
+        UnexpectedPackage,
+        ConnectionFailed,
+    }
+
+    /// <summary>
+    /// Which unauthenticated failures feed <see cref="FailedAttemptTracker"/>.
+    /// Every inbound failure path counts -- wrong key, handshake timeout,
+    /// error packages, clipboard handshake, dropped connection -- otherwise
+    /// an attacker just switches to whichever path is not counted and
+    /// guesses forever. Authenticated failures never count (a trusted peer
+    /// that sleeps/wakes must not lock itself out), an error package with
+    /// no bytes is a clean close, and outbound failures never count at
+    /// all: a connection we initiated failing -- wrong key on either
+    /// side, timeout, drop -- is our own reconnect loop, and counting it
+    /// let that loop rate-limit the legitimate peer's inbound attempts
+    /// (and keep refreshing the cooldown) when our key was the wrong
+    /// one. A clipboard header that decrypted correctly but arrived
+    /// without a trusted main connection likewise proves the key and
+    /// must not count.
+    /// </summary>
+    internal static class UnauthenticatedFailurePolicy
+    {
+        internal static bool ShouldRecord(
+            UnauthenticatedFailureKind kind,
+            bool authenticated,
+            bool isClient,
+            bool receivedAnyBytes)
+        {
+            if (authenticated || isClient)
+            {
+                return false;
+            }
+
+            return kind switch
+            {
+                UnauthenticatedFailureKind.Error => receivedAnyBytes,
+                UnauthenticatedFailureKind.ClipboardNoTrustedMainConnection => false,
+                _ => true,
+            };
+        }
+
+        // Crossing the threshold (the 11th failure and beyond) is log-only:
+        // rate limiting already refuses new attempts, so there is never a
+        // dialog to dismiss and never a reason to quit -- a remote attacker
+        // must not be able to pop UI or kill the app (least of all the
+        // lock-screen service instance) with invalid handshakes. Logging is
+        // throttled so the flood cannot flood the log either.
+        internal static bool ShouldLogConnectionLimit(int failedAttempts) =>
+            failedAttempts == FailedAttemptTracker.RateLimitThreshold + 1
+            || (failedAttempts > FailedAttemptTracker.RateLimitThreshold
+                && failedAttempts % 50 == 0);
+    }
+
+    /// <summary>
+    /// Absolute deadline for a blocking socket phase. A per-read receive
+    /// timeout alone does not bound a trickle: a peer sending one byte just
+    /// before each timeout keeps every individual read "in time" while the
+    /// frame/handshake never finishes. This watchdog closes the socket at
+    /// the deadline (monotonic tick), which unblocks whatever read/write is
+    /// in progress; disarm it once the phase completes so later traffic on
+    /// the same socket is unaffected.
+    /// </summary>
+    internal sealed class SocketDeadlineWatchdog : IDisposable
+    {
+        private readonly System.Threading.Timer timer;
+        private int disarmed;
+
+        private SocketDeadlineWatchdog(Socket socket, long deadlineTick, Func<bool> shouldClose)
+        {
+            long remaining = RemainingMilliseconds(deadlineTick, Environment.TickCount64);
+            timer = new System.Threading.Timer(
+                _ =>
+                {
+                    if (Volatile.Read(ref disarmed) != 0
+                        || (shouldClose != null && !shouldClose()))
+                    {
+                        return;
+                    }
+
+                    try { socket.Close(); }
+                    catch (Exception) { /* Already gone; the deadline still held. */ }
+                },
+                null,
+                remaining,
+                Timeout.Infinite);
+        }
+
+        internal static long RemainingMilliseconds(long deadlineTick, long nowTick) =>
+            Math.Max(0, deadlineTick - nowTick);
+
+        internal static SocketDeadlineWatchdog Arm(
+            Socket socket, long deadlineTick, Func<bool> shouldClose = null) =>
+            new(socket, deadlineTick, shouldClose);
+
+        internal void Disarm()
+        {
+            if (Interlocked.Exchange(ref disarmed, 1) == 0)
+            {
+                timer.Dispose();
+            }
+        }
+
+        public void Dispose() => Disarm();
+    }
+
+    /// <summary>
+    /// Accept-loop fault policy. A single transient accept error (a client
+    /// that resets before accept completes, momentary resource pressure)
+    /// must not kill the listener thread for the rest of the session;
+    /// equally, a stopped listener must not spin. Transient errors retry
+    /// with backoff, unknown errors retry only a few times, and errors
+    /// that mean the listener itself is gone stop the loop. If the
+    /// listener was stopped, the next accept fails fatally
+    /// (InvalidOperationException), so retrying Interrupted/Aborted once
+    /// is safe.
+    /// </summary>
+    internal static class AcceptLoopPolicy
+    {
+        internal const int MaxConsecutiveTransientFailures = 10;
+        internal const int MaxConsecutiveUnknownFailures = 3;
+
+        internal static bool IsTransient(SocketError error) => error is
+            SocketError.Interrupted
+            or SocketError.ConnectionAborted
+            or SocketError.ConnectionReset
+            or SocketError.NoBufferSpaceAvailable
+            or SocketError.TooManyOpenSockets
+            or SocketError.WouldBlock
+            or SocketError.NetworkDown
+            or SocketError.NetworkUnreachable
+            or SocketError.HostUnreachable
+            or SocketError.TimedOut
+            or SocketError.OperationAborted;
+
+        internal static bool IsFatal(SocketError error) => error is
+            SocketError.NotSocket
+            or SocketError.InvalidArgument
+            or SocketError.AccessDenied
+            or SocketError.AddressAlreadyInUse
+            or SocketError.AddressNotAvailable
+            or SocketError.ProtocolNotSupported
+            or SocketError.OperationNotSupported;
+
+        internal static bool ShouldRetry(SocketError error, int consecutiveFailures)
+        {
+            if (IsFatal(error))
+            {
+                return false;
+            }
+
+            return IsTransient(error)
+                ? consecutiveFailures <= MaxConsecutiveTransientFailures
+                : consecutiveFailures <= MaxConsecutiveUnknownFailures;
+        }
+
+        internal static int RetryDelayMilliseconds(int consecutiveFailures) =>
+            Math.Min(2000, 100 << Math.Clamp(consecutiveFailures - 1, 0, 5));
+
+        internal static bool ShouldLog(int consecutiveFailures) =>
+            consecutiveFailures == 1 || consecutiveFailures % 5 == 0;
+    }
+
     internal class SocketStuff
     {
         private readonly int bASE_PORT;
@@ -472,7 +689,7 @@ namespace MouseWithoutBorders.Class
                 return false;
             }
 
-            if (FailedAttemptTracker.IsRateLimited(remoteEndPoint, DateTime.UtcNow))
+            if (FailedAttemptTracker.IsRateLimited(remoteEndPoint, Environment.TickCount64))
             {
                 LogUnauthenticatedRejection(remoteEndPoint, "rate-limited after repeated invalid handshakes");
                 return false;
@@ -485,6 +702,56 @@ namespace MouseWithoutBorders.Class
             }
 
             return true;
+        }
+
+        // Cheap pre-check used before the reverse-DNS lookup: a rate-limited
+        // address is refused immediately, without a lookup or a gate slot.
+        // TryAdmitUnauthenticated re-checks when the slot is taken.
+        internal static bool IsRateLimitedRemote(Socket socket)
+        {
+            try
+            {
+                string remoteEndPoint = socket.RemoteEndPoint?.ToString() ?? string.Empty;
+                return FailedAttemptTracker.IsRateLimited(remoteEndPoint, Environment.TickCount64);
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException
+                or InvalidOperationException)
+            {
+                return true; // Already gone; nothing to admit.
+            }
+        }
+
+        /// <summary>
+        /// Records one unauthenticated failure (see
+        /// <see cref="UnauthenticatedFailurePolicy"/>) and returns the new
+        /// count for the address, or 0 when the failure does not count.
+        /// Crossing the limit only logs (throttled): no dialog, no quit.
+        /// </summary>
+        internal static int RecordUnauthenticatedFailure(
+            string remoteEndPoint,
+            UnauthenticatedFailureKind kind,
+            bool authenticated = false,
+            bool isClient = false,
+            bool receivedAnyBytes = true,
+            long nowTick = 0)
+        {
+            if (!UnauthenticatedFailurePolicy.ShouldRecord(
+                    kind, authenticated, isClient, receivedAnyBytes))
+            {
+                return 0;
+            }
+
+            int failedAttempts = FailedAttemptTracker.Record(
+                remoteEndPoint, nowTick == 0 ? Environment.TickCount64 : nowTick);
+            if (UnauthenticatedFailurePolicy.ShouldLogConnectionLimit(failedAttempts))
+            {
+                Logger.Log($"Too many invalid connection attempts from "
+                    + $"[{FailedAttemptTracker.NormalizeIp(remoteEndPoint)}] "
+                    + $"({failedAttempts}, last: {kind}); rate-limiting further "
+                    + "attempts. The app keeps running.");
+            }
+
+            return failedAttempts;
         }
 
         private static void LogUnauthenticatedRejection(string remoteEndPoint, string reason)
@@ -501,7 +768,6 @@ namespace MouseWithoutBorders.Class
         private static bool firstRun;
         internal readonly LiteHub Hub = new();
         private static int restartCount;
-        private int connectionLimitReported;
 
         internal SocketStuff(int port, bool byUser)
         {
@@ -1006,94 +1272,203 @@ namespace MouseWithoutBorders.Class
             // More details can be found on: https://github.com/microsoft/PowerToys/pull/36892
             using var asyncFlowControl = ExecutionContext.SuppressFlow();
 
-            try
+            TcpListener server = param as TcpListener;
+            int consecutiveFailures = 0;
+            while (true)
             {
-                TcpListener server = param as TcpListener;
-                do
+                Socket s;
+                try
                 {
                     Logger.LogDebug("TCPServerThread: Waiting for request...");
-                    Socket s = server.AcceptSocket();
-
-                    if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+                    s = server.AcceptSocket();
+                    consecutiveFailures = 0;
+                }
+                catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException)
+                {
+                    // Listener stopped (socket reopen/shutdown): the loop's
+                    // job is done, this is not a transient fault.
+                    Logger.Log($"TCPServerThread.AcceptSocket: The server socket could have been closed. {e.Message}");
+                    return;
+                }
+                catch (SocketException e)
+                {
+                    consecutiveFailures++;
+                    if (!AcceptLoopPolicy.ShouldRetry(e.SocketErrorCode, consecutiveFailures))
                     {
-                        try { s.Close(); } catch (Exception) { /* Already gone. */ }
-                        continue;
+                        Logger.Log($"TCPServerThread.AcceptSocket: giving up after "
+                            + $"{consecutiveFailures} consecutive failures ({e.SocketErrorCode}).");
+                        Logger.Log(e);
+                        return;
                     }
 
-                    _ = Task.Run(() =>
+                    // Transient (e.g. a client reset before accept finished):
+                    // back off briefly and keep listening instead of leaving
+                    // the machine unreachable until the next socket reopen.
+                    if (AcceptLoopPolicy.ShouldLog(consecutiveFailures))
                     {
-                        try
-                        {
-                            AddSocket(s, lease);
-                        }
-                        catch (Exception e)
-                        {
-                            lease.Dispose();
-                            Logger.Log(e);
-                        }
-                    });
+                        Logger.Log($"TCPServerThread.AcceptSocket: transient failure "
+                            + $"{consecutiveFailures} ({e.SocketErrorCode}: {e.Message}); retrying.");
+                    }
+
+                    Thread.Sleep(AcceptLoopPolicy.RetryDelayMilliseconds(consecutiveFailures));
+                    continue;
                 }
-                while (true);
-            }
-            catch (InvalidOperationException e)
-            {
-                string log = $"TCPServerThread.AcceptSocket: The server socket could have been closed. {e.Message}";
-                Logger.Log(log);
-            }
-            catch (SocketException e)
-            {
-                if (e.ErrorCode == (int)SocketError.Interrupted)
+                catch (Exception e)
                 {
-                    Logger.Log("TCPServerThread.AcceptSocket: A blocking socket call was canceled.");
+                    consecutiveFailures++;
+                    if (consecutiveFailures > AcceptLoopPolicy.MaxConsecutiveUnknownFailures)
+                    {
+                        Logger.Log(e);
+                        return;
+                    }
+
+                    if (AcceptLoopPolicy.ShouldLog(consecutiveFailures))
+                    {
+                        Logger.Log(e);
+                    }
+
+                    Thread.Sleep(AcceptLoopPolicy.RetryDelayMilliseconds(consecutiveFailures));
+                    continue;
                 }
-                else
+
+                // Refuse rate-limited addresses before any lookup; the gate
+                // slot itself is only taken after the reverse-DNS lookup so
+                // a slow resolver cannot pin unauthenticated slots.
+                if (IsRateLimitedRemote(s))
                 {
-                    Logger.Log(e);
+                    try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                    continue;
                 }
-            }
-            catch (Exception e)
-            {
-                Logger.Log(e);
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await AddSocketAsync(s).ConfigureAwait(false);
+                    }
+                    catch (Exception e)
+                    {
+                        try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                        Logger.Log(e);
+                    }
+                });
             }
         }
 
-        private static string GetMachineNameFromSocket(Socket socket)
-        {
-            string stringIP = socket.RemoteEndPoint.ToString();
-            string name = null;
+        // Reverse DNS is only a display/identity hint (the claimed machine
+        // name from the handshake replaces it), so it must never block
+        // admission: bounded wait, bounded concurrency, IP fallback.
+        internal const int ReverseDnsTimeoutMilliseconds = 2000;
+        private static readonly SemaphoreSlim ReverseDnsGate = new(8, 8);
 
+        /// <summary>
+        /// Awaits <paramref name="task"/> for at most
+        /// <paramref name="timeoutMilliseconds"/>, returning
+        /// <paramref name="fallback"/> on timeout. The abandoned task's
+        /// eventual fault is observed so it cannot surface as unobserved.
+        /// </summary>
+        internal static async Task<T> WithTimeoutAsync<T>(
+            Task<T> task, int timeoutMilliseconds, T fallback)
+        {
+            Task completed = await Task.WhenAny(
+                task, Task.Delay(timeoutMilliseconds)).ConfigureAwait(false);
+            if (completed != task)
+            {
+                _ = task.ContinueWith(
+                    t => _ = t.Exception,
+                    TaskContinuationOptions.OnlyOnFaulted);
+                return fallback;
+            }
+
+            return await task.ConfigureAwait(false);
+        }
+
+        internal static string StripDomain(string hostName, string fallback)
+        {
+            if (string.IsNullOrEmpty(hostName))
+            {
+                return fallback;
+            }
+
+            int dotPos = hostName.IndexOf('.');
+            return dotPos > 0 ? hostName[..dotPos] : hostName;
+        }
+
+        private static async Task<string> GetMachineNameFromSocketAsync(Socket socket)
+        {
+            string stringIP;
+            IPAddress address;
             try
             {
-                // Remote machine has IP changed, update it.
-                name = Dns.GetHostEntry((socket.RemoteEndPoint as IPEndPoint).Address).HostName;
+                stringIP = socket.RemoteEndPoint?.ToString() ?? string.Empty;
+                address = (socket.RemoteEndPoint as IPEndPoint)?.Address;
             }
-            catch (SocketException e)
+            catch (Exception e) when (e is SocketException or ObjectDisposedException
+                or InvalidOperationException)
             {
-                Logger.Log($"{nameof(GetMachineNameFromSocket)}: {e.Message}");
+                return string.Empty;
+            }
+
+            if (address == null || !ReverseDnsGate.Wait(0))
+            {
+                // No address, or too many lookups already in flight: the IP
+                // is enough until the handshake claims a name.
                 return stringIP;
             }
 
-            // Remove the domain part.
-            if (!string.IsNullOrEmpty(name))
+            bool gateReleased = false;
+            try
             {
-                int dotPos = name.IndexOf('.');
+                Task<IPHostEntry> lookup = Dns.GetHostEntryAsync(address);
+                // Hold the lookup slot until the resolver actually finishes,
+                // even if we stop waiting for it, so abandoned lookups stay
+                // bounded too.
+                _ = lookup.ContinueWith(
+                    _ => ReverseDnsGate.Release(),
+                    TaskScheduler.Default);
+                gateReleased = true;
 
-                if (dotPos > 0)
+                IPHostEntry entry = await WithTimeoutAsync(
+                    lookup, ReverseDnsTimeoutMilliseconds, null).ConfigureAwait(false);
+                return StripDomain(entry?.HostName, stringIP);
+            }
+            catch (Exception e) when (e is SocketException or ArgumentException)
+            {
+                Logger.Log($"{nameof(GetMachineNameFromSocketAsync)}: {e.Message}");
+                return stringIP;
+            }
+            finally
+            {
+                if (!gateReleased)
                 {
-                    Logger.LogDebug("Removing domain part from the full machine name: {0}.", name);
-                    name = name[..dotPos];
+                    ReverseDnsGate.Release();
                 }
             }
-
-            return string.IsNullOrEmpty(name) ? stringIP : name;
         }
 
-        private void AddSocket(Socket s, IDisposable unauthenticatedLease)
+        private async Task AddSocketAsync(Socket s)
         {
-            string machineName = GetMachineNameFromSocket(s);
-            Logger.Log($"New connection from client: [{machineName}].");
-            TcpSk tcp = AddTcpSocket(false, s, SocketStatus.Connecting, machineName);
-            StartNewTcpServer(tcp, machineName, unauthenticatedLease);
+            string machineName = await GetMachineNameFromSocketAsync(s).ConfigureAwait(false);
+
+            // Admission (rate limit + concurrency gate) after DNS: the
+            // lookup above held no unauthenticated slot.
+            if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+            {
+                try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                return;
+            }
+
+            try
+            {
+                Logger.Log($"New connection from client: [{machineName}].");
+                TcpSk tcp = AddTcpSocket(false, s, SocketStatus.Connecting, machineName);
+                StartNewTcpServer(tcp, machineName, lease);
+            }
+            catch (Exception)
+            {
+                lease.Dispose();
+                throw;
+            }
         }
 
         private void StartNewTcpServer(TcpSk tcp, string machineName, IDisposable unauthenticatedLease)
@@ -1583,7 +1958,18 @@ namespace MouseWithoutBorders.Class
         // once the peer is trusted (an authenticated idle connection may
         // legitimately stay silent between heartbeats/sleep).
         internal const int HandshakeReceiveTimeoutMs = 15_000;
-        internal static readonly TimeSpan HandshakeDeadline = TimeSpan.FromSeconds(30);
+        internal const long HandshakeDeadlineMilliseconds = 30_000;
+
+        /// <summary>
+        /// Receive timeout for the next handshake frame: the idle bound,
+        /// shortened to whatever is left of the absolute deadline. Zero or
+        /// negative means the deadline is already exhausted.
+        /// </summary>
+        internal static int HandshakeReceiveTimeoutMilliseconds(
+            long deadlineTick, long nowTick) =>
+            (int)Math.Min(
+                HandshakeReceiveTimeoutMs,
+                SocketDeadlineWatchdog.RemainingMilliseconds(deadlineTick, nowTick));
 
         private void MainTCPRoutine(
             TcpSk tcp, string machineName, bool isClient,
@@ -1592,8 +1978,12 @@ namespace MouseWithoutBorders.Class
             // Released early on authentication; the using also covers every
             // early return/exception path (lease disposal is idempotent).
             using IDisposable leaseGuard = unauthenticatedLease;
-            DateTime handshakeDeadlineUtc = DateTime.UtcNow + HandshakeDeadline;
+            // Monotonic absolute deadline: wall-clock jumps must not extend
+            // or shorten the unauthenticated window.
+            long handshakeDeadlineTick =
+                Environment.TickCount64 + HandshakeDeadlineMilliseconds;
             int packageCount = 0;
+            int trusted = 0;
             DATA d;
             string remoteMachine = string.Empty;
             string strIP = string.Empty;
@@ -1610,6 +2000,28 @@ namespace MouseWithoutBorders.Class
                 Logger.LogDebug($"{nameof(MainTCPRoutine)}: The socket could have been closed/disposed by other threads.");
                 return;
             }
+
+            // Capture the endpoint once, while the socket is alive: failure
+            // recording must not depend on RemoteEndPoint still being
+            // readable after the socket is closed.
+            string remoteEndPoint;
+            try
+            {
+                remoteEndPoint = currentSocket.RemoteEndPoint?.ToString() ?? string.Empty;
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException
+                or InvalidOperationException)
+            {
+                remoteEndPoint = string.Empty;
+            }
+
+            // Absolute handshake deadline, enforced even against a peer
+            // trickling one byte per receive-timeout window: the watchdog
+            // closes the socket at the deadline unless it authenticated.
+            using SocketDeadlineWatchdog handshakeWatchdog = SocketDeadlineWatchdog.Arm(
+                currentSocket,
+                handshakeDeadlineTick,
+                () => Volatile.Read(ref trusted) == 0);
 
             try
             {
@@ -1643,7 +2055,10 @@ namespace MouseWithoutBorders.Class
                 UpdateTcpSockets(currentTcp, SocketStatus.Handshaking);
 
                 strIP = Common.GetRemoteStringIP(currentSocket, true);
-                remoteMachine = string.IsNullOrEmpty(machineName) ? GetMachineNameFromSocket(currentSocket) : machineName;
+                // No reverse DNS here: it would pin the unauthenticated
+                // gate slot on a slow resolver. The IP identifies the peer
+                // until the handshake claims a machine name.
+                remoteMachine = string.IsNullOrEmpty(machineName) ? strIP : machineName;
 
                 Logger.LogDebug($"MainTCPRoutine: Remote machineName/IP = {remoteMachine}/{strIP}");
             }
@@ -1668,13 +2083,29 @@ namespace MouseWithoutBorders.Class
             {
                 try
                 {
-                    if (packageCount >= 0 && DateTime.UtcNow > handshakeDeadlineUtc)
+                    if (packageCount >= 0)
                     {
-                        Logger.Log($"Handshake with {remoteMachine}/{strIP} did not "
-                            + "complete in time; closing the unauthenticated connection.");
-                        UpdateTcpSockets(currentTcp, SocketStatus.Timeout);
-                        currentSocket.Close();
-                        break;
+                        int receiveTimeout = HandshakeReceiveTimeoutMilliseconds(
+                            handshakeDeadlineTick, Environment.TickCount64);
+                        if (receiveTimeout <= 0)
+                        {
+                            Logger.Log($"Handshake with {remoteMachine}/{strIP} did not "
+                                + "complete in time; closing the unauthenticated connection.");
+                            _ = RecordUnauthenticatedFailure(
+                                remoteEndPoint, UnauthenticatedFailureKind.Timeout,
+                                isClient: isClient);
+                            UpdateTcpSockets(currentTcp, SocketStatus.Timeout);
+                            currentSocket.Close();
+                            break;
+                        }
+
+                        // Shrink the idle timeout to the remaining budget so
+                        // a frame started near the deadline cannot block a
+                        // full idle window past it (the watchdog covers
+                        // trickling inside the frame itself).
+                        try { currentSocket.ReceiveTimeout = receiveTimeout; }
+                        catch (Exception e) when (e is SocketException
+                            or ObjectDisposedException) { /* Closed below by the read. */ }
                     }
 
                     DATA package = TcpReceiveData(currentTcp, out int receivedCount);
@@ -1694,6 +2125,11 @@ namespace MouseWithoutBorders.Class
 
                         if (errCount > 5)
                         {
+                            _ = RecordUnauthenticatedFailure(
+                                remoteEndPoint, UnauthenticatedFailureKind.Error,
+                                authenticated: packageCount < 0,
+                                isClient: isClient,
+                                receivedAnyBytes: receivedCount > 0);
                             Common.MMSleep(1);
 
                             UpdateTcpSockets(currentTcp, SocketStatus.Error);
@@ -1752,6 +2188,9 @@ namespace MouseWithoutBorders.Class
 
                                 Common.MMSleep(2);
 
+                                _ = RecordUnauthenticatedFailure(
+                                    remoteEndPoint, UnauthenticatedFailureKind.InvalidKey,
+                                    isClient: isClient);
                                 UpdateTcpSockets(currentTcp, SocketStatus.InvalidKey);
                                 currentSocket.Close();
                                 break;
@@ -1789,18 +2228,14 @@ namespace MouseWithoutBorders.Class
                                     }
 
                                     packageCount = -1; // Trusted
+                                    Volatile.Write(ref trusted, 1);
+                                    handshakeWatchdog.Disarm();
                                     // Authenticated: lift the unauthenticated
                                     // bounds and free the concurrency slot.
                                     try { currentSocket.ReceiveTimeout = 0; }
                                     catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
                                     unauthenticatedLease?.Dispose();
-                                    try
-                                    {
-                                        FailedAttemptTracker.Clear(
-                                            currentSocket.RemoteEndPoint?.ToString());
-                                    }
-                                    catch (Exception e) when (e is SocketException or ObjectDisposedException
-                                        or InvalidOperationException) { }
+                                    FailedAttemptTracker.Clear(remoteEndPoint);
                                     InvalidKeyFound = false;
                                     currentTcp.MachineId = (uint)remoteID;
                                     currentTcp.Status = SocketStatus.Connected;
@@ -1849,38 +2284,15 @@ namespace MouseWithoutBorders.Class
                                     Logger.LogDebug("Invalid ACK from " + remoteMachine);
                                     UpdateTcpSockets(currentTcp, SocketStatus.InvalidKey);
 
-                                    string remoteEP = currentSocket.RemoteEndPoint.ToString();
-                                    int failedAttempts = FailedAttemptTracker.Record(
-                                        remoteEP, DateTime.UtcNow);
-
-                                    if (failedAttempts > 10)
-                                    {
-                                        if (Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop
-                                            || !Common.RunWithNoAdminRight)
-                                        {
-                                            // Service-launched (winlogon/default SYSTEM)
-                                            // instance: never show a dialog on the
-                                            // sign-in desktop and never quit -- a
-                                            // remote attacker must not be able to
-                                            // kill the lock-screen instance with
-                                            // invalid handshakes. Log (throttled)
-                                            // and keep serving.
-                                            if (failedAttempts == 11 || failedAttempts % 50 == 0)
-                                            {
-                                                Logger.Log($"Too many invalid connection attempts from "
-                                                    + $"[{FailedAttemptTracker.NormalizeIp(remoteEP)}] "
-                                                    + $"({failedAttempts}); ignoring on the service instance.");
-                                            }
-                                        }
-                                        else if (Interlocked.Exchange(ref connectionLimitReported, 1) == 0)
-                                        {
-                                            Common.DoSomethingInUIThread(() =>
-                                            {
-                                                TransferDialogs.Alert(UiLanguage.Format("Too many connection attempts from [{0}]!\r\nRestart the app to retry.", remoteEP), Application.ProductName);
-                                                Common.MainForm.Quit(true, false);
-                                            });
-                                        }
-                                    }
+                                    // Counted toward rate limiting like every
+                                    // other unauthenticated failure. Crossing
+                                    // the limit never pops a dialog and never
+                                    // quits (see UnauthenticatedFailurePolicy):
+                                    // new attempts are simply refused for the
+                                    // cooldown, on every instance.
+                                    _ = RecordUnauthenticatedFailure(
+                                        remoteEndPoint, UnauthenticatedFailureKind.InvalidKey,
+                                        isClient: isClient);
 
                                     currentSocket.Close();
                                     break;
@@ -1902,18 +2314,17 @@ namespace MouseWithoutBorders.Class
                             }
                             else
                             {
-                                if (packageCount > 5)
-                                {
-                                    UpdateTcpSockets(currentTcp, SocketStatus.InvalidKey);
-                                }
-                                else
-                                {
-                                    Logger.Log(string.Format(
-                                        CultureInfo.CurrentCulture,
-                                        "Unexpected package, size = {0}, type = {1}",
-                                        receivedCount,
-                                        package.Type));
-                                }
+                                // Unexpected type during the handshake. Do
+                                // not latch the InvalidKey status here: the
+                                // package counter closes and records the
+                                // connection at the limit above, and latching
+                                // InvalidKeyFound on one stray package would
+                                // block legitimate reconnects.
+                                Logger.Log(string.Format(
+                                    CultureInfo.CurrentCulture,
+                                    "Unexpected package, size = {0}, type = {1}",
+                                    receivedCount,
+                                    package.Type));
                             }
                         }
                         else if (receivedCount > 0)
@@ -1938,6 +2349,20 @@ namespace MouseWithoutBorders.Class
                 }
                 catch (Exception e)
                 {
+                    // An unauthenticated connection that dies mid-handshake
+                    // (receive timeout, reset, watchdog deadline) counts
+                    // toward rate limiting; otherwise a scanner/trickler
+                    // could hold gate slots forever without ever recording
+                    // a failure. Skip when this socket instance was already
+                    // replaced (our own reopen closed it, not the peer).
+                    if (packageCount >= 0 && ReferenceEquals(Common.Sk, this))
+                    {
+                        _ = RecordUnauthenticatedFailure(
+                            remoteEndPoint,
+                            UnauthenticatedFailureKind.ConnectionFailed,
+                            isClient: isClient);
+                    }
+
                     UpdateTcpSockets(currentTcp, SocketStatus.Error);
                     if (currentTcp.Link == null) FlagReopenSocketIfNeeded(e);
                     currentSocket.Close();
@@ -1961,74 +2386,93 @@ namespace MouseWithoutBorders.Class
             using var asyncFlowControl = ExecutionContext.SuppressFlow();
 
             TcpListener server = param as TcpListener;
-
-            do
+            int consecutiveFailures = 0;
+            while (true)
             {
-                Logger.LogDebug("SendClipboardData: Waiting for request...");
-                Socket s = null;
-
+                Socket s;
                 try
                 {
+                    Logger.LogDebug("SendClipboardData: Waiting for request...");
                     s = server.AcceptSocket();
+                    consecutiveFailures = 0;
                 }
-                catch (InvalidOperationException e)
+                catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException)
                 {
                     Logger.Log($"The clipboard socket could have been closed. {e.Message}");
-                    break;
+                    return;
                 }
                 catch (SocketException e)
                 {
-                    if (e.ErrorCode == (int)SocketError.Interrupted)
+                    consecutiveFailures++;
+                    if (!AcceptLoopPolicy.ShouldRetry(e.SocketErrorCode, consecutiveFailures))
                     {
-                        Logger.Log("server.AcceptSocket: A blocking socket call was canceled.");
-                        continue;
-                    }
-                    else
-                    {
+                        Logger.Log($"AcceptConnectionAndSendClipboardData.AcceptSocket: giving up after "
+                            + $"{consecutiveFailures} consecutive failures ({e.SocketErrorCode}).");
                         Logger.Log(e);
-                        break;
+                        return;
                     }
+
+                    // Transient accept fault: back off and keep listening
+                    // (previously any non-Interrupted error ended clipboard
+                    // sharing for the session, and Interrupted spun).
+                    if (AcceptLoopPolicy.ShouldLog(consecutiveFailures))
+                    {
+                        Logger.Log($"AcceptConnectionAndSendClipboardData.AcceptSocket: transient failure "
+                            + $"{consecutiveFailures} ({e.SocketErrorCode}: {e.Message}); retrying.");
+                    }
+
+                    Thread.Sleep(AcceptLoopPolicy.RetryDelayMilliseconds(consecutiveFailures));
+                    continue;
                 }
                 catch (Exception e)
                 {
-                    Logger.Log(e);
-                    break;
-                }
-
-                if (s != null)
-                {
-                    // Same unauthenticated admission as the message socket:
-                    // rate limit + shared concurrency gate, before spawning
-                    // a task. The clipboard handshake itself already has a
-                    // 30 s receive/send timeout (Clipboard.ShakeHand).
-                    if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+                    consecutiveFailures++;
+                    if (consecutiveFailures > AcceptLoopPolicy.MaxConsecutiveUnknownFailures)
                     {
-                        try { s.Close(); } catch (Exception) { /* Already gone. */ }
-                        continue;
+                        Logger.Log(e);
+                        return;
                     }
 
-                    try
+                    if (AcceptLoopPolicy.ShouldLog(consecutiveFailures))
                     {
-                        new Task(() =>
-                        {
-                            // SuppressFlow fixes an issue on service mode, where the helper process can't get enough permissions to be started again.
-                            // More details can be found on: https://github.com/microsoft/PowerToys/pull/36892
-                            using var asyncFlowControl = ExecutionContext.SuppressFlow();
-
-                            System.Threading.Thread thread = Thread.CurrentThread;
-                            thread.Name = $"{nameof(SendOrReceiveClipboardData)}.{thread.ManagedThreadId}";
-                            Thread.UpdateThreads(thread);
-                            SendOrReceiveClipboardData(s, lease);
-                        }).Start();
-                    }
-                    catch (Exception e)
-                    {
-                        lease.Dispose();
                         Logger.Log(e);
                     }
+
+                    Thread.Sleep(AcceptLoopPolicy.RetryDelayMilliseconds(consecutiveFailures));
+                    continue;
+                }
+
+                // Same unauthenticated admission as the message socket:
+                // rate limit + shared concurrency gate, before spawning a
+                // task. The clipboard handshake itself has an absolute
+                // deadline (Clipboard.ShakeHand).
+                if (!TryAdmitUnauthenticated(s, out IDisposable lease))
+                {
+                    try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                    continue;
+                }
+
+                try
+                {
+                    new Task(() =>
+                    {
+                        // SuppressFlow fixes an issue on service mode, where the helper process can't get enough permissions to be started again.
+                        // More details can be found on: https://github.com/microsoft/PowerToys/pull/36892
+                        using var asyncFlowControl = ExecutionContext.SuppressFlow();
+
+                        System.Threading.Thread thread = Thread.CurrentThread;
+                        thread.Name = $"{nameof(SendOrReceiveClipboardData)}.{thread.ManagedThreadId}";
+                        Thread.UpdateThreads(thread);
+                        SendOrReceiveClipboardData(s, lease);
+                    }).Start();
+                }
+                catch (Exception e)
+                {
+                    lease.Dispose();
+                    try { s.Close(); } catch (Exception) { /* Already gone. */ }
+                    Logger.Log(e);
                 }
             }
-            while (true);
         }
 
         internal static void SendOrReceiveClipboardData(Socket s, IDisposable unauthenticatedLease = null)
@@ -2037,17 +2481,35 @@ namespace MouseWithoutBorders.Class
             // transfer must not occupy an unauthenticated slot); the using
             // covers the failure paths. Disposal is idempotent.
             using IDisposable leaseGuard = unauthenticatedLease;
+            string acceptedEndPoint = string.Empty;
+            bool handShaken = false;
             try
             {
                 string remoteEndPoint = s.RemoteEndPoint.ToString();
+                acceptedEndPoint = remoteEndPoint;
                 Logger.LogDebug("SendClipboardData: Request accepted: " + s.LocalEndPoint.ToString() + "/" + remoteEndPoint);
 
                 bool clientPushData = true;
                 ClipboardPostAction postAction = ClipboardPostAction.Other;
-                bool handShaken = Clipboard.ShakeHand(ref remoteEndPoint, s, out Stream enStream, out Stream deStream, ref clientPushData, ref postAction);
+                handShaken = Clipboard.ShakeHand(
+                    ref remoteEndPoint, s, out Stream enStream, out Stream deStream,
+                    ref clientPushData, ref postAction,
+                    out bool noTrustedMainConnection);
 
                 if (!handShaken)
                 {
+                    // Clipboard handshake failures count toward the same
+                    // rate limit as message-socket failures; otherwise the
+                    // clipboard port is an uncounted guessing oracle. The
+                    // exception is a header that decrypted with the shared
+                    // key but arrived while no trusted main connection to
+                    // that machine is active: counting it locked out a
+                    // legitimate peer whose main socket was reconnecting.
+                    _ = RecordUnauthenticatedFailure(
+                        acceptedEndPoint,
+                        noTrustedMainConnection
+                            ? UnauthenticatedFailureKind.ClipboardNoTrustedMainConnection
+                            : UnauthenticatedFailureKind.ClipboardHandshake);
                     s.Close();
                     return;
                 }
@@ -2055,6 +2517,7 @@ namespace MouseWithoutBorders.Class
                 else
                 {
                     unauthenticatedLease?.Dispose();
+                    FailedAttemptTracker.Clear(acceptedEndPoint);
                     Logger.LogDebug($"{nameof(SendOrReceiveClipboardData)}: Clipboard connection accepted: " + remoteEndPoint);
                     Common.SetToggleIcon(new int[Common.TOGGLE_ICONS_SIZE] { Common.ICON_SMALL_CLIPBOARD, -1, -1, -1 });
                 }
@@ -2078,6 +2541,12 @@ namespace MouseWithoutBorders.Class
             }
             catch (Exception e)
             {
+                if (!handShaken)
+                {
+                    _ = RecordUnauthenticatedFailure(
+                        acceptedEndPoint, UnauthenticatedFailureKind.ClipboardHandshake);
+                }
+
                 Logger.Log(e);
             }
             finally { s.Close(); }
@@ -2260,6 +2729,26 @@ namespace MouseWithoutBorders.Class
             return tcp;
         }
 
+        // InvalidKey sockets are kept briefly so the UI can show which
+        // machine mismatched, but they must not accumulate without bound
+        // under a flood of wrong-key connections: keep the newest few and
+        // purge the rest in one batch on each update.
+        internal const int MaxRetainedInvalidKeySockets = 4;
+
+        internal static List<TcpSk> SelectInvalidKeySocketsToPurge(
+            IReadOnlyList<TcpSk> sockets,
+            TcpSk preserve = null,
+            int keep = MaxRetainedInvalidKeySockets)
+        {
+            List<TcpSk> invalid = sockets
+                .Where(t => t != null && t.Status == SocketStatus.InvalidKey
+                    && !ReferenceEquals(t, preserve))
+                .OrderBy(t => t.BirthTime)
+                .ToList();
+            int excess = invalid.Count - Math.Max(0, keep - (preserve?.Status == SocketStatus.InvalidKey ? 1 : 0));
+            return excess > 0 ? invalid.Take(excess).ToList() : new List<TcpSk>();
+        }
+
         private void UpdateTcpSockets(TcpSk tcp, SocketStatus status)
         {
             if (status == SocketStatus.InvalidKey)
@@ -2376,6 +2865,29 @@ namespace MouseWithoutBorders.Class
                         else
                         {
                             Logger.Log("UpdateTcpSockets.Exception: Socket not found!");
+                        }
+
+                        // Batch-purge excess InvalidKey sockets (see
+                        // SelectInvalidKeySocketsToPurge); the newest ones
+                        // stay for the UI's mismatch indication.
+                        foreach (TcpSk t in SelectInvalidKeySocketsToPurge(TcpSockets, tcp))
+                        {
+                            try
+                            {
+                                t.MachineName = "$*NotUsed*$";
+                                t.Status = SocketStatus.NA;
+                                t.BackingSocket?.Close();
+                            }
+                            catch (Exception e) when (e is SocketException
+                                or ObjectDisposedException)
+                            {
+                                Logger.LogDebug($"Purging InvalidKey socket: {e.Message}");
+                            }
+
+                            if (!toBeRemoved.Contains(t))
+                            {
+                                toBeRemoved.Add(t);
+                            }
                         }
 
                         foreach (TcpSk t in toBeRemoved)

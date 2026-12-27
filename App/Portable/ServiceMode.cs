@@ -592,16 +592,25 @@ internal static class ServiceMode
         return true;
     }
 
+    /// <summary>LocalSystem SID: the only token a service-launched desktop instance may carry.</summary>
+    internal const string SystemSid = "S-1-5-18";
+
     /// <summary>
-    /// True when a command line is a desktop instance the service launched:
-    /// this executable, a winlogon/default desktop argument and a <c>--prefs</c>
-    /// value (matching <paramref name="prefsPath"/> when one is given). Used to
-    /// clean up orphaned SYSTEM instances without touching the interactive copy,
-    /// which has no desktop argument.
+    /// True when a command line has exactly the shape the service launches a
+    /// desktop instance with: this executable, one desktop argument and one
+    /// <c>--prefs</c> value (matching <paramref name="prefsPath"/> when one
+    /// is given), nothing else. Extra arguments (a maintenance flag tacked
+    /// onto a desktop name, a second <c>--prefs</c>) are not a service child.
+    /// A command line alone is forgeable by any interactive user, so this
+    /// shape check must never by itself suppress a launch, adopt a process
+    /// or terminate one: callers that act on it use
+    /// <see cref="IsVerifiedServiceChild(string,string,string,string)"/>,
+    /// which additionally requires the process token to be LocalSystem.
     /// </summary>
     internal static bool IsServiceChildCommandLine(string commandLine, string executablePath, string prefsPath)
     {
-        if (!TryParseCommandLineArguments(commandLine, out var arguments) || arguments.Count < 2)
+        if (!TryParseCommandLineArguments(commandLine, out var arguments)
+            || arguments.Count is < 3 or > 4)
         {
             return false;
         }
@@ -619,27 +628,43 @@ internal static class ServiceMode
             return false;
         }
 
-        for (int i = 2; i < arguments.Count; i++)
+        string value = null;
+        if (arguments.Count == 4
+            && arguments[2].Equals(PrefsArgument, StringComparison.OrdinalIgnoreCase))
         {
-            string value = null;
-            if (arguments[i].Equals(PrefsArgument, StringComparison.OrdinalIgnoreCase)
-                && i + 1 < arguments.Count)
-            {
-                value = arguments[i + 1];
-            }
-            else if (arguments[i].StartsWith(PrefsArgument + "=", StringComparison.OrdinalIgnoreCase))
-            {
-                value = arguments[i][(PrefsArgument.Length + 1)..];
-            }
-
-            if (value != null)
-            {
-                return string.IsNullOrEmpty(prefsPath) || PathsEqual(value, prefsPath);
-            }
+            value = arguments[3];
+        }
+        else if (arguments.Count == 3
+            && arguments[2].StartsWith(PrefsArgument + "=", StringComparison.OrdinalIgnoreCase))
+        {
+            value = arguments[2][(PrefsArgument.Length + 1)..];
         }
 
-        return false;
+        return !string.IsNullOrEmpty(value)
+            && (string.IsNullOrEmpty(prefsPath) || PathsEqual(value, prefsPath));
     }
+
+    /// <summary>
+    /// A desktop instance the service may trust as its own: the exact
+    /// service-child command-line shape for this executable/preferences
+    /// <em>and</em> a LocalSystem process token. An interactive user can
+    /// forge the command line (<c>"exe" winlogon --prefs ...</c>) but not a
+    /// SYSTEM token, so a forged copy can neither suppress the real winlogon
+    /// instance nor be adopted/swept as one. A token SID that cannot be read
+    /// (<paramref name="tokenSid"/> null/empty) is not verified: coverage
+    /// checks then fail open (launch anyway) and adoption/sweep checks fail
+    /// closed (leave the process alone). Pure for tests.
+    /// </summary>
+    internal static bool IsVerifiedServiceChild(
+        string commandLine, string executablePath, string prefsPath, string tokenSid) =>
+        string.Equals(tokenSid?.Trim(), SystemSid, StringComparison.Ordinal)
+        && IsServiceChildCommandLine(commandLine, executablePath, prefsPath);
+
+    /// <summary>Desktop-specific variant of <see cref="IsVerifiedServiceChild(string,string,string,string)"/>.</summary>
+    internal static bool IsVerifiedServiceChild(
+        string commandLine, string executablePath, string prefsPath, string desktop, string tokenSid) =>
+        IsVerifiedServiceChild(commandLine, executablePath, prefsPath, tokenSid)
+        && CommandLineDesktopEquals(commandLine, desktop);
 
     /// <summary>
     /// Strict shape check for an interactive user's SID before it is spliced into a
@@ -698,32 +723,177 @@ internal static class ServiceMode
 
     /// <summary>
     /// Which user SID a maintenance command should ask the elevated side to
-    /// grant service/prefs access to. Normally the settings window's own
-    /// user; but in service mode the settings window is the SYSTEM
-    /// default-desktop instance, whose SID (S-1-5-18) is not a user SID and
-    /// used to make repair/install fail validation outright. In that case
-    /// the interactive session user's SID is used instead; when neither is
-    /// a valid user SID the result is empty and the elevated side preserves
-    /// the existing service DACL's user entry (see
-    /// <see cref="ExtractUserSidFromSecurityDescriptor"/>). Pure for tests.
+    /// grant service/prefs access to: only the settings window's own user.
+    /// In service mode the settings window is the SYSTEM default-desktop
+    /// instance, whose SID (S-1-5-18) is not a user SID; it must NOT
+    /// substitute the interactive session user here, because the elevated
+    /// side cannot tell a supplied session user from a supplied installer
+    /// and would grant a third person start/stop + prefs access whenever
+    /// the existing DACL's exact entry could not be extracted (ambiguous
+    /// exact entries, or a DACL someone modified). An empty result lets
+    /// the elevated side apply the evidence rule in
+    /// <see cref="ResolveEffectiveUserSid"/> instead. The session SID
+    /// parameter is retained so callers/tests state the choice explicitly;
+    /// it is deliberately never supplied. Pure for tests.
     /// </summary>
     internal static string ChooseMaintenanceUserSid(string currentUserSid, string sessionUserSid)
     {
-        if (IsValidUserSid(currentUserSid))
+        _ = sessionUserSid;
+        return IsValidUserSid(currentUserSid)
+            ? currentUserSid.Trim()
+            : string.Empty;
+    }
+
+    /// <summary>
+    /// The user SID the elevated maintenance side may grant (install) or
+    /// revoke (uninstall) access for. A valid supplied SID is the
+    /// settings window's own user -- the person asking -- and wins. With
+    /// no supplied SID (SYSTEM settings window) the existing DACL's exact
+    /// installing-user entry is preserved; failing that, the interactive
+    /// session user is used ONLY when the DACL gives no reason to think
+    /// somebody else is the installer: either it has no per-user entry at
+    /// all (fresh install), or the session user already carries an allow
+    /// ACE in it (evidence they are the original installer whose entry
+    /// was modified or is one of several exact entries). When extraction
+    /// failed because exact entries are ambiguous or the DACL was
+    /// modified for another user, granting the session user would hand
+    /// start/stop + prefs access to a third person, so the result is
+    /// null and the DACL simply has no per-user entry. An existing DACL
+    /// that could not be read at all (<paramref name="existingDaclKnown"/>
+    /// false) likewise never falls back: "no entries" cannot be proven.
+    /// Pure for tests.
+    /// </summary>
+    internal static string ResolveEffectiveUserSid(
+        string suppliedUserSid,
+        string existingDaclSddl,
+        string sessionUserSid,
+        bool existingDaclKnown = true)
+    {
+        if (IsValidUserSid(suppliedUserSid))
         {
-            return currentUserSid.Trim();
+            return suppliedUserSid.Trim();
         }
 
-        return IsValidUserSid(sessionUserSid) ? sessionUserSid.Trim() : string.Empty;
+        if (!existingDaclKnown)
+        {
+            return null;
+        }
+
+        string existing = ExtractUserSidFromSecurityDescriptor(existingDaclSddl);
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        if (!IsValidUserSid(sessionUserSid))
+        {
+            return null;
+        }
+
+        string session = sessionUserSid.Trim();
+        AnalyzeDaclUserEntries(
+            existingDaclSddl, session,
+            out bool hasUserEntry, out bool sessionHasAllowEntry, out bool malformed);
+        return (!malformed && !hasUserEntry) || sessionHasAllowEntry
+            ? session
+            : null;
     }
+
+    // Scans the DACL section for per-user entries: any ACE whose trustee
+    // is a valid user SID counts as an existing entry (allow or deny --
+    // a deny for somebody is still a modified DACL), while only an allow
+    // ACE for the session user is evidence they are the original
+    // installer. A non-empty descriptor with no DACL section, or an ACE
+    // that does not parse, is malformed/modified and blocks the
+    // no-entries fallback.
+    private static void AnalyzeDaclUserEntries(
+        string sddl, string sessionUserSid,
+        out bool hasUserEntry, out bool sessionHasAllowEntry, out bool malformed)
+    {
+        hasUserEntry = false;
+        sessionHasAllowEntry = false;
+        malformed = false;
+        if (string.IsNullOrEmpty(sddl))
+        {
+            return; // No existing service/DACL: no entries.
+        }
+
+        int daclStart = FindSddlSection(sddl, 'D');
+        if (daclStart < 0)
+        {
+            malformed = true;
+            return;
+        }
+
+        int saclStart = FindSddlSection(sddl, 'S', daclStart);
+        int daclEnd = saclStart >= 0 ? saclStart : sddl.Length;
+        int index = daclStart;
+        while (index < daclEnd)
+        {
+            int open = sddl.IndexOf('(', index, daclEnd - index);
+            if (open < 0)
+            {
+                break;
+            }
+
+            int close = sddl.IndexOf(')', open + 1, daclEnd - open - 1);
+            if (close < 0)
+            {
+                malformed = true;
+                return;
+            }
+
+            string ace = sddl.Substring(open + 1, close - open - 1);
+            index = close + 1;
+            string[] fields = ace.Split(';');
+            if (fields.Length < 6)
+            {
+                malformed = true;
+                continue;
+            }
+
+            string sid = fields[5].Trim();
+            if (!IsValidUserSid(sid))
+            {
+                continue;
+            }
+
+            hasUserEntry = true;
+            bool isAllow = fields[0] is "A" or "OA" or "XA";
+            if (isAllow
+                && sid.Equals(sessionUserSid, StringComparison.OrdinalIgnoreCase))
+            {
+                sessionHasAllowEntry = true;
+            }
+        }
+    }
+
+    // The exact rights BuildSecurityDescriptor grants the installing user
+    // (SERVICE_START, SERVICE_STOP, SERVICE_PAUSE_CONTINUE,
+    // SERVICE_INTERROGATE in SDDL two-letter codes). Preservation of an
+    // existing DACL entry requires this exact set: no more, no less.
+    private static readonly string[] InstallingUserRights = { "RP", "WP", "DT", "LO" };
 
     /// <summary>
     /// Extracts the installing user's SID from an existing service DACL in
     /// SDDL form, so a repair run from the SYSTEM settings window (which
     /// cannot name the interactive user) preserves that user's
-    /// start/stop entry instead of dropping it. Prefers the ACE carrying
-    /// the RPWP (start/stop) rights we grant; falls back to the first
-    /// valid user SID. Aliases (SY/BA/IU/...) never match
+    /// start/stop entry instead of dropping it.
+    ///
+    /// Only an <em>allow</em> ACE in the DACL section whose rights are
+    /// exactly the set <see cref="BuildSecurityDescriptor"/> grants
+    /// (RPWPDTLO, in any order, no duplicates, no extra rights), with no
+    /// ACE flags and no condition, and whose trustee is a valid user SID,
+    /// is accepted. There is deliberately no fallback to "the first user
+    /// SID in the descriptor": a deny ACE, an audit (SACL) ACE, a
+    /// query-only entry or an entry with broader rights (for example one
+    /// an administrator or another program added for a different person)
+    /// must never be promoted into the installing user who then receives
+    /// start/stop rights and preferences ACL grants. Two different users
+    /// carrying the exact entry are ambiguous and also yield null; the
+    /// caller may then use the session user only under the evidence rule
+    /// in <see cref="ResolveEffectiveUserSid"/>, never by guessing.
+    /// Aliases (SY/BA/IU/...) never match
     /// <see cref="IsValidUserSid"/>. Pure for tests.
     /// </summary>
     internal static string ExtractUserSidFromSecurityDescriptor(string sddl)
@@ -733,17 +903,29 @@ internal static class ServiceMode
             return null;
         }
 
-        string fallback = null;
-        int index = 0;
-        while (index < sddl.Length)
+        // Scan only the DACL section: ACEs before "D:" (owner/group) and in
+        // the SACL ("S:...", audit ACEs) are not grants. A descriptor with
+        // no DACL section has nothing to preserve.
+        int daclStart = FindSddlSection(sddl, 'D');
+        if (daclStart < 0)
         {
-            int open = sddl.IndexOf('(', index);
+            return null;
+        }
+
+        int saclStart = FindSddlSection(sddl, 'S', daclStart);
+        int daclEnd = saclStart >= 0 ? saclStart : sddl.Length;
+
+        string found = null;
+        int index = daclStart;
+        while (index < daclEnd)
+        {
+            int open = sddl.IndexOf('(', index, daclEnd - index);
             if (open < 0)
             {
                 break;
             }
 
-            int close = sddl.IndexOf(')', open + 1);
+            int close = sddl.IndexOf(')', open + 1, daclEnd - open - 1);
             if (close < 0)
             {
                 break;
@@ -752,27 +934,132 @@ internal static class ServiceMode
             string ace = sddl.Substring(open + 1, close - open - 1);
             index = close + 1;
             string[] fields = ace.Split(';');
-            if (fields.Length < 6)
+            // ace_type;ace_flags;rights;object_guid;inherit_object_guid;
+            // account_sid -- exactly the shape we write. Conditional ACEs
+            // carry a seventh field and are rejected by the count.
+            if (fields.Length != 6
+                || fields[0] != "A"
+                || fields[1].Length != 0
+                || fields[3].Length != 0
+                || fields[4].Length != 0
+                || !RightsExactlyMatch(fields[2]))
             {
                 continue;
             }
 
-            string sid = fields[^1].Trim();
+            string sid = fields[5].Trim();
             if (!IsValidUserSid(sid))
             {
                 continue;
             }
 
-            if (fields[2].Contains("RP") && fields[2].Contains("WP"))
+            if (found != null && !found.Equals(sid, StringComparison.OrdinalIgnoreCase))
             {
-                return sid;
+                // Two different users with the exact entry: ambiguous,
+                // preserve neither rather than granting the wrong person.
+                return null;
             }
 
-            fallback ??= sid;
+            found = sid;
         }
 
-        return fallback;
+        return found;
     }
+
+    // Index just past "D:"/"S:" for a top-level SDDL section, or -1. Section
+    // headers only count outside ACE parentheses, so a SID or rights string
+    // containing "D:" cannot fake a section boundary.
+    private static int FindSddlSection(string sddl, char section, int start = 0)
+    {
+        int depth = 0;
+        for (int i = start; i + 1 < sddl.Length; i++)
+        {
+            char c = sddl[i];
+            if (c == '(')
+            {
+                depth++;
+            }
+            else if (c == ')')
+            {
+                depth = Math.Max(0, depth - 1);
+            }
+            else if (depth == 0
+                && (c == section || c == char.ToLowerInvariant(section))
+                && sddl[i + 1] == ':')
+            {
+                // A colon outside ACE parentheses only ever introduces a
+                // section (O:/G:/D:/S:), including after an owner/group
+                // alias such as "O:SYG:BAD:(...)".
+                return i + 2;
+            }
+        }
+
+        return -1;
+    }
+
+    // Rights are concatenated two-letter SDDL codes; compare as a set so a
+    // canonical reordering by Windows still matches, while substring
+    // coincidences ("CRPW..." containing "RP" across a code boundary),
+    // duplicates and any extra or missing right do not.
+    private static bool RightsExactlyMatch(string rights)
+    {
+        if (rights == null || rights.Length != InstallingUserRights.Length * 2)
+        {
+            return false;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < rights.Length; i += 2)
+        {
+            if (!seen.Add(rights.Substring(i, 2)))
+            {
+                return false;
+            }
+        }
+
+        foreach (string required in InstallingUserRights)
+        {
+            if (!seen.Contains(required))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// An established interactive copy the monitor may trust to cover the
+    /// default desktop: the interactive command-line shape and a readable
+    /// interactive-user token (<see cref="IsValidUserSid"/>). A SYSTEM or
+    /// service-account process with an interactive-looking command line
+    /// is not the user's copy (and a token that cannot be read proves
+    /// nothing), so neither suppresses the SYSTEM default instance; the
+    /// monitor fails open and launches it. Pure for tests.
+    /// </summary>
+    internal static bool IsVerifiedInteractiveCopy(
+        string commandLine, string executablePath, string prefsPath, string tokenSid) =>
+        IsValidUserSid(tokenSid?.Trim())
+        && IsInteractiveCopyCommandLine(commandLine, executablePath, prefsPath);
+
+    /// <summary>
+    /// Token-verified variant of the filtered restart termination check:
+    /// besides session/executable/preferences, the target's token must be
+    /// readable and be either LocalSystem (a service-launched desktop
+    /// instance) or an interactive user (the interactive copy). A process
+    /// whose token cannot be read, or a service-account process that
+    /// merely looks like a desktop instance by command line, is never
+    /// terminated. Pure for tests.
+    /// </summary>
+    internal static bool ShouldTerminateOnServiceRestart(
+        int processId, int currentProcessId, string commandLine,
+        int processSessionId, int currentSessionId,
+        string executablePath, string prefsPath, string tokenSid) =>
+        ShouldTerminateOnServiceRestart(
+            processId, currentProcessId, commandLine,
+            processSessionId, currentSessionId, executablePath, prefsPath)
+        && (string.Equals(tokenSid?.Trim(), SystemSid, StringComparison.Ordinal)
+            || IsValidUserSid(tokenSid?.Trim()));
 
     /// <summary>
     /// True when a command line is the interactive (non-service-launched)
@@ -1319,14 +1606,13 @@ internal static class ServiceMode
     }
 
     /// <summary>
-    /// The user SID to hand the elevated maintenance command. When the
-    /// settings window runs as SYSTEM (the service-launched default-desktop
-    /// instance), its own SID is useless for the service DACL/prefs ACL and
-    /// previously made repair/install fail; as SYSTEM it can instead ask
-    /// Windows for the interactive session user's token
-    /// (<c>WTSQueryUserToken</c> needs LocalSystem + SeTcbPrivilege, which
-    /// is exactly this process). An empty result is not fatal: the elevated
-    /// side then preserves the existing DACL's user entry.
+    /// The user SID to hand the elevated maintenance command: this
+    /// settings window's own user, or empty when it runs as SYSTEM (the
+    /// service-launched default-desktop instance). The session user is
+    /// deliberately not substituted here (see
+    /// <see cref="ChooseMaintenanceUserSid"/>): the elevated side
+    /// preserves the existing DACL entry, and falls back to the session
+    /// user only when the DACL evidence rule allows it.
     /// </summary>
     private static string ResolveMaintenanceUserSid()
     {
@@ -1338,51 +1624,18 @@ internal static class ServiceMode
         catch (Exception e) when (e is InvalidOperationException or Win32Exception
             or NotSupportedException or System.Security.SecurityException)
         {
-            // Fall through to the session user.
+            // Treated like the SYSTEM window: no supplied user.
         }
 
-        if (IsValidUserSid(currentSid))
+        string chosen = ChooseMaintenanceUserSid(currentSid, sessionUserSid: null);
+        if (chosen.Length == 0)
         {
-            return currentSid;
+            Logger.Log("Settings window is not running as the interactive user; "
+                + "the elevated maintenance command will preserve the existing "
+                + "service DACL user entry or apply its session-user evidence rule.");
         }
 
-        string sessionSid = TryGetSessionUserSid();
-        string chosen = ChooseMaintenanceUserSid(currentSid, sessionSid);
-        Logger.Log(chosen.Length > 0
-            ? "Settings window is not running as the interactive user; "
-                + "using the session user's SID for the service maintenance command."
-            : "Could not determine the interactive user's SID; the elevated "
-                + "maintenance command will preserve the existing service DACL user entry.");
         return chosen;
-    }
-
-    private static string TryGetSessionUserSid()
-    {
-        IntPtr token = IntPtr.Zero;
-        try
-        {
-            int sessionId = Process.GetCurrentProcess().SessionId;
-            if (!WTSQueryUserToken((uint)sessionId, out token) || token == IntPtr.Zero)
-            {
-                return null;
-            }
-
-            using var identity = new WindowsIdentity(token);
-            return identity.User?.Value;
-        }
-        catch (Exception e) when (e is InvalidOperationException or Win32Exception
-            or NotSupportedException or System.Security.SecurityException
-            or ArgumentException)
-        {
-            return null;
-        }
-        finally
-        {
-            if (token != IntPtr.Zero)
-            {
-                _ = CloseHandle(token);
-            }
-        }
     }
 
     private static void MaintenanceCommandBlocking(string argument, Action<ServiceInstallResult> onCompleted)
@@ -1539,11 +1792,6 @@ internal static class ServiceMode
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(IntPtr handle);
 
-    [DllImport("wtsapi32.dll", SetLastError = true)]
-    private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr token);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr handle);
 }
 
 #endif

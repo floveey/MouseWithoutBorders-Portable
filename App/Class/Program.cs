@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation
+// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -597,7 +597,8 @@ namespace MouseWithoutBorders.Class
                                     pp.Id, me.Id, commandLine,
                                     peerSessionId, me.SessionId,
                                     Application.ExecutablePath,
-                                    PortableApplication.CurrentSettingsPath))
+                                    PortableApplication.CurrentSettingsPath,
+                                    ServiceHost.TryGetProcessUserSid(pp.Id)))
                             {
                                 Logger.LogDebug(
                                     $"Not terminating process {pp.Id}: service, winlogon, other session/path/preferences or unknown command line.");

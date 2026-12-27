@@ -1088,8 +1088,28 @@ internal static class MachineStuff
 
     internal const int OneInstanceWaitMilliseconds = 3000;
 
+    // How long a claiming instance that acquired the (new) mutex but can
+    // still see a peer process waits for that peer to disappear before
+    // concluding it is a genuine second instance. The peer is either an
+    // older copy that predates the mutex (its only guards were a
+    // versioned event name and the window title, so acquiring the new
+    // mutex proves nothing about it) or the predecessor in a restart
+    // handover, which started this replacement and is still exiting.
+    // The handover predecessor needs the wait; the established old copy
+    // simply delays this copy's exit by the same window.
+    internal const int OneInstancePeerWaitMilliseconds = 10_000;
+    internal const int OneInstancePeerPollMilliseconds = 250;
+
+    // Pure peer-wait decision for tests: keep waiting only while a peer
+    // is present and the handover window has not elapsed.
+    internal static bool ShouldKeepWaitingForPeerToDisappear(
+        bool peerRunning, long elapsedMilliseconds) =>
+        peerRunning && elapsedMilliseconds < OneInstancePeerWaitMilliseconds;
+
     internal static string OneInstanceMutexName(string desktop, int sessionId) =>
-        $@"Global\{Application.ProductName}-{FrmAbout.AssemblyVersion}-"
+        // No version in the name: an old and a new copy on the same
+        // desktop/session must still see each other as one instance.
+        $@"Global\{Application.ProductName}-"
         + (string.IsNullOrWhiteSpace(desktop) ? "default" : desktop.Trim())
         + $"-{sessionId}-mutex";
 
@@ -1098,6 +1118,14 @@ internal static class MachineStuff
     // mutex there would make the service instance see a "second instance"
     // and exit, and the poller would never observe it. A service-launched
     // instance carries a desktop argument and claims like a normal copy.
+    // The one-instance event name, like the mutex name, carries no
+    // version: a versioned name let an old and a new copy each create
+    // "their" event and run side by side on the same desktop/session.
+    internal static string OneInstanceEventName(string desktop, int sessionId) =>
+        $@"Global\{Application.ProductName}-"
+        + (string.IsNullOrWhiteSpace(desktop) ? "default" : desktop.Trim())
+        + $"-{sessionId}";
+
     internal static bool IsProbeOnlyInstanceCheck(bool sendMessage, bool hasDesktopArgument) =>
         !sendMessage && !hasDesktopArgument;
 
@@ -1189,9 +1217,33 @@ internal static class MachineStuff
             {
                 if (probeOnly)
                 {
+                    // Probing must still see an older copy that predates
+                    // the mutex: acquiring the new name proves nothing
+                    // while a peer process is on this desktop.
+                    bool peerPresent = HasPeerInstanceOnDesktop(desktop);
                     mutex.ReleaseMutex();
                     mutex.Dispose();
-                    return false;
+                    return peerPresent;
+                }
+
+                // Upgrade coexistence: an older copy on this desktop has
+                // no mutex to contend for, so acquiring the new name
+                // does not prove this is the only instance. A peer that
+                // is still present after the handover wait means this
+                // copy is the second instance: release the mutex again
+                // (the old copy must not be locked out of a later
+                // restart by a name this copy briefly held) and exit.
+                // A peer that disappears inside the window was the
+                // restart predecessor finishing its exit.
+                if (WaitForPeerInstanceToDisappear(desktop))
+                {
+                    Logger.Log("A peer instance is already running on this "
+                        + "desktop (older version without the single-instance "
+                        + "mutex?); treating this copy as the second instance.");
+                    try { mutex.ReleaseMutex(); }
+                    catch (ApplicationException) { /* Process exit releases it. */ }
+                    mutex.Dispose();
+                    return true;
                 }
 
                 oneInstanceMutex = mutex;
@@ -1275,6 +1327,26 @@ internal static class MachineStuff
         }
     }
 
+    // True when a peer instance is still on this desktop after waiting
+    // out the restart-handover window (see
+    // OneInstancePeerWaitMilliseconds); false as soon as no peer is
+    // present, which is the common case and costs one process scan.
+    private static bool WaitForPeerInstanceToDisappear(string desktop)
+    {
+        long started = Environment.TickCount64;
+        while (true)
+        {
+            bool peerRunning = HasPeerInstanceOnDesktop(desktop);
+            long elapsed = Environment.TickCount64 - started;
+            if (!ShouldKeepWaitingForPeerToDisappear(peerRunning, elapsed))
+            {
+                return peerRunning;
+            }
+
+            Thread.Sleep(OneInstancePeerPollMilliseconds);
+        }
+    }
+
     internal static void AssertOneInstancePerDesktopSession()
     {
         // Claim (or re-claim after a failed restart handover) the mutex
@@ -1287,7 +1359,8 @@ internal static class MachineStuff
         }
 
         string desktop = WinAPI.GetMyDesktop();
-        string eventName = $"Global\\{Application.ProductName}-{FrmAbout.AssemblyVersion}-{desktop}-{Process.GetCurrentProcess().SessionId}";
+        string eventName = OneInstanceEventName(
+            desktop, Process.GetCurrentProcess().SessionId);
         oneInstanceCheck = Common.CreateGlobalEvent(eventName, out bool created);
 
         if (created)

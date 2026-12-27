@@ -1,14 +1,14 @@
 {
-  "tag": "mwb-v1.3.3",
-  "title": "Mouse Without Borders Portable 1.3.3",
+  "tag": "mwb-v1.3.4",
+  "title": "Mouse Without Borders Portable 1.3.4",
   "prerelease": false,
-  "summary": "[Download MouseWithoutBorders.exe for Windows x64](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.3/MouseWithoutBorders.exe) · [SHA-256](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.3/MouseWithoutBorders.exe.sha256)\n\nThird review round: service-mode upgrade path, network hardening, usability and a unified visual style for Settings.",
+  "summary": "[Download MouseWithoutBorders.exe for Windows x64](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.4/MouseWithoutBorders.exe) · [SHA-256](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.4/MouseWithoutBorders.exe.sha256)\n\nFourth review round (merged with an external Gemini review): clipboard helper restart loop, service security boundaries, network rate-limit coverage and layout overlaps.",
   "changes": [
-    "Service mode: Repair registration now works from the SYSTEM settings window (the documented upgrade path); coexistence no longer exhausts the crash quota; stopping no longer kills the settings window that asked.",
-    "Fixed a Chinese-mode title suffix bug that threw every second after a transient save failure.",
-    "Network hardening: unauthenticated connection timeouts and concurrency caps, failed-attempt rate limiting, inline clipboard receive timeouts, clipboard helper health recovery.",
-    "Usability: forced notifications for key mismatch/service failure, unsaved-changes confirmation, three-step pairing guide with copy-key button, screen-reader names.",
-    "Visual refresh: unified design tokens (Segoe UI, spacing, palette), bottom Apply/Close bar on all tabs, tab underline selection, flatter machine tiles."
+    "Fixed a clipboard helper restart loop that could permanently kill clipboard sync after a pipe disconnect.",
+    "Service security: DACL fallback no longer grants the wrong principal; desktop coverage now requires a SYSTEM token and matching prefs.",
+    "Network: failed-attempt limiting covers every failure path, absolute handshake/clipboard deadlines stop drip-feeding, accept loop recovers, helper heartbeat.",
+    "Usability: forced notifications work with Settings closed, close-cancel no longer disables Close or opens a second window, pairing guide overlaps fixed, copy-key button themed.",
+    "Self-review pass with ~50 new regression tests."
   ],
   "testing": [
     "Finish transfers and exit MWB from the tray on both PCs. For portable copies, replace just the EXE and keep your preferences; for an installed copy, run the download from another folder and choose **Install for me** with your existing installation folder. Update both PCs to 1.3.0 and confirm **Settings → About** shows **1.3.0**.",

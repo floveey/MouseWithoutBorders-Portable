@@ -47,9 +47,15 @@ internal partial class FrmAbout
             UiLanguage.Text("- Avoids recurring key-expiration prompts and keeps local logs bounded.\r\n\r\n") +
             UiLanguage.Text("PROJECT ORIGINS AND CONTINUING WORK\r\n\r\n") +
             UiLanguage.Text("Mouse Without Borders was created by Truong Do and developed with help from the Microsoft Garage community. It was later incorporated into Microsoft PowerToys, where Microsoft engineers and open-source contributors continued maintaining and improving it.\r\n\r\n") +
-            UiLanguage.Text("This portable fork is maintained by aeae1 and developed through user-directed, ChatGPT-assisted work. It builds on—and does not replace—the work of the original developers and later contributors listed below.\r\n\r\n") +
+            PortableForkCredit() +
             originalCredits;
     }
+
+    // One attribution everywhere (About window, Settings > About,
+    // README): floveey maintains this edition, building on the
+    // portable fork by aeae1.
+    internal static string PortableForkCredit() =>
+        UiLanguage.Text("This portable fork is maintained by floveey, building on the portable fork by aeae1, and developed through user-directed, ChatGPT-assisted work. It builds on\u2014and does not replace\u2014the work of the original developers and later contributors listed below.\r\n\r\n");
 
     internal static void BindUpdateCheck(System.Windows.Forms.Form owner, Button check, LinkLabel result)
     {

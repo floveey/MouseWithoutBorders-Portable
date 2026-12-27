@@ -393,13 +393,28 @@ internal static class Receiver
                     Package.PackageReceived.ClipboardText++;
                 }
 
-                if (tcp != null)
+                if (tcp != null && Clipboard.InlineDepthExceeded(
+                        Clipboard.CurrentInlineClipboardDepth))
+                {
+                    // A second inline clipboard start while one is already
+                    // being received on this thread (dispatched from inside
+                    // its receive loop) would recurse, resetting the total
+                    // deadline/size cap and growing the stack. Continuation
+                    // frames never reach here -- the receive loop consumes
+                    // them -- so this is a protocol violation: close the
+                    // connection and let it reconnect cleanly.
+                    Logger.Log("Nested inline clipboard data received; closing the connection.");
+                    try { tcp.BackingSocket?.Close(); }
+                    catch (Exception e) when (e is System.Net.Sockets.SocketException
+                        or ObjectDisposedException) { /* Already gone. */ }
+                }
+                else if (tcp != null)
                 {
                     // Synchronous by design: this thread is the only reader
                     // of the peer's decrypted stream, and interleaved input
                     // packets are dispatched from inside the receive loop.
-                    // ReceiveClipboardDataUsingTCP bounds the wait with
-                    // socket receive timeouts, so a peer that stops sending
+                    // ReceiveClipboardDataUsingTCP bounds the wait with an
+                    // absolute deadline, so a peer that stops (or trickles)
                     // mid-message cannot block this thread indefinitely.
                     Clipboard.ReceiveClipboardDataUsingTCP(
                         package,

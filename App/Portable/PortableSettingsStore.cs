@@ -62,18 +62,36 @@ internal static class PortableSettingsStore
     /// <summary>
     /// The single shared interpretation of the UseService flag, used by the
     /// settings side and by the service monitor
-    /// (<c>ServiceHost.ReadUseServiceState</c> delegates here), so both agree
-    /// on hand-edited files: property names are case-insensitive at every
-    /// level, the last duplicate wins (matching the deserializer), and the
-    /// value may be a plain boolean, a <c>{"value": bool}</c> wrapper, or a
-    /// stringified <c>"true"</c>/<c>"false"</c> (plain or wrapped; the main
-    /// deserializer accepts those too, so they are accepted here rather than
-    /// rejected). A missing <c>properties</c> object or missing
-    /// <c>UseService</c> field is <em>not</em> an explicit off: it returns
-    /// null (unavailable), exactly like invalid JSON or a non-boolean value,
-    /// so a partially written or older preferences file can never stop the
-    /// service monitor or be mistaken for the user turning service mode off.
-    /// Callers must treat null as "unavailable / keep current state".
+    /// (<c>ServiceHost.ReadUseServiceState</c> delegates here). It mirrors
+    /// the main deserializer exactly (<c>SettingsUtils.SerializerOptions</c>
+    /// with <c>PropertyNameCaseInsensitive</c>, plus
+    /// <c>BoolPropertyJsonConverter</c>), so a hand-edited file can never
+    /// mean "on" to the monitor while the main program rejects the whole
+    /// document (or vice versa):
+    /// <list type="bullet">
+    /// <item><c>properties</c> and <c>UseService</c> names are
+    /// case-insensitive; the wrapper key is not: only exact lowercase
+    /// <c>"value"</c> counts, because the converter looks it up with a
+    /// case-sensitive <c>TryGetProperty("value")</c>.</item>
+    /// <item>The value is a plain boolean or a <c>{"value": bool}</c>
+    /// wrapper (extra wrapper fields are ignored, as the converter ignores
+    /// them). A stringified <c>"true"</c>, a wrapped string, a nested
+    /// wrapper, a number or null are all rejected by the converter, so
+    /// they are unavailable here too.</item>
+    /// <item>Duplicate keys: the deserializer processes every occurrence
+    /// in order and the last one wins, but an invalid earlier occurrence
+    /// still throws. Every <c>properties</c>/<c>UseService</c> occurrence
+    /// is therefore validated, and the last valid one decides. Inside a
+    /// wrapper, only the last exact <c>"value"</c> is read by the
+    /// converter, so only that one is validated.</item>
+    /// </list>
+    /// The one deliberate divergence from the deserializer is a missing
+    /// <c>properties</c> object or missing <c>UseService</c> field: the
+    /// deserializer defaults it to false, but here it returns null
+    /// (unavailable), exactly like invalid JSON, so a partially written or
+    /// older preferences file can never stop the service monitor or be
+    /// mistaken for the user turning service mode off. Callers must treat
+    /// null as "unavailable / keep current state".
     /// </summary>
     internal static bool? TryParseUseService(string json)
     {
@@ -109,17 +127,60 @@ internal static class PortableSettingsStore
             return null;
         }
 
-        if (!TryGetProperty(root, "properties", out var properties)
-            || properties.ValueKind != JsonValueKind.Object
-            || !TryGetProperty(properties, "UseService", out var useService))
+        bool? result = null;
+        bool sawProperties = false;
+        foreach (var property in root.EnumerateObject())
         {
-            // Missing field/object: unavailable, never an explicit off.
-            return null;
+            if (!string.Equals(property.Name, "properties", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            sawProperties = true;
+            JsonElement properties = property.Value;
+            if (properties.ValueKind == JsonValueKind.Null)
+            {
+                // The deserializer assigns null Properties (which Parse
+                // then rejects); a later duplicate may still replace it.
+                result = null;
+                continue;
+            }
+
+            if (properties.ValueKind != JsonValueKind.Object)
+            {
+                // The deserializer throws converting this to the
+                // properties type, even if a later duplicate is valid.
+                return null;
+            }
+
+            // A fresh properties object replaces the previous one whole:
+            // a UseService from an earlier duplicate does not carry over.
+            result = null;
+            foreach (var field in properties.EnumerateObject())
+            {
+                if (!string.Equals(field.Name, "UseService", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool? value = TryReadUseServiceValue(field.Value);
+                if (value == null)
+                {
+                    // The converter throws on this occurrence even when a
+                    // later duplicate would have overwritten it.
+                    return null;
+                }
+
+                result = value;
+            }
         }
 
-        return TryReadUseServiceValue(useService);
+        // Missing properties/field: unavailable, never an explicit off.
+        return sawProperties ? result : null;
     }
 
+    // Exactly BoolPropertyJsonConverter.Read: a plain boolean, or an object
+    // whose last exact-lowercase "value" is a boolean. Nothing else.
     private static bool? TryReadUseServiceValue(JsonElement useService)
     {
         switch (useService.ValueKind)
@@ -128,15 +189,29 @@ internal static class PortableSettingsStore
                 return true;
             case JsonValueKind.False:
                 return false;
-            case JsonValueKind.String:
-                // The main deserializer accepts a stringified boolean.
-                return bool.TryParse(useService.GetString(), out bool parsed)
-                    ? parsed
-                    : null;
             case JsonValueKind.Object:
-                return TryGetProperty(useService, "value", out var value)
-                    ? TryReadUseServiceValue(value)
-                    : null;
+                bool found = false;
+                JsonElement value = default;
+                foreach (var field in useService.EnumerateObject())
+                {
+                    if (field.NameEquals("value"))
+                    {
+                        value = field.Value;
+                        found = true;
+                    }
+                }
+
+                if (!found)
+                {
+                    return null;
+                }
+
+                return value.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    _ => null,
+                };
             default:
                 return null;
         }

@@ -1,4 +1,5 @@
-﻿// Licensed under the MIT license.
+// Licensed under the MIT license.
+using System.Text.Json;
 using Microsoft.PowerToys.Settings.UI.Library;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using MouseWithoutBorders.Class;
@@ -251,6 +252,56 @@ public sealed class ServiceModeTests
         Assert.IsFalse(ServiceMode.IsServiceChildCommandLine(
             child, Exe, @"C:\Users\Other\MouseWithoutBorders.prefs.json"));
         Assert.IsFalse(ServiceMode.IsServiceChildCommandLine(null, Exe, Prefs));
+        // Exactly the launched shape: the --prefs= form is a child, extra
+        // arguments or a second --prefs are not.
+        Assert.IsTrue(ServiceMode.IsServiceChildCommandLine(
+            "\"" + Exe + "\" winlogon --prefs=\"" + Prefs + "\"", Exe, Prefs));
+        Assert.IsFalse(ServiceMode.IsServiceChildCommandLine(
+            child + " --install-service", Exe, Prefs));
+        Assert.IsFalse(ServiceMode.IsServiceChildCommandLine(
+            child + " --prefs \"" + Prefs + "\"", Exe, Prefs));
+    }
+
+    [TestMethod]
+    public void VerifiedServiceChildRequiresSystemTokenAndMatchingPrefs()
+    {
+        string winlogon = ServiceMode.BuildChildCommandLine(Exe, "winlogon", Prefs);
+        const string user = "S-1-5-21-1000-2000-3000-1001";
+
+        // The real service child: exact command line + SYSTEM token.
+        Assert.IsTrue(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, Prefs, "winlogon", ServiceMode.SystemSid));
+        Assert.IsTrue(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, Prefs, ServiceMode.SystemSid));
+
+        // A forged command line from an interactive user must not suppress
+        // the winlogon instance, be adopted, or be swept as a service child.
+        Assert.IsFalse(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, Prefs, "winlogon", user));
+        // An unreadable token proves nothing (coverage fails open and
+        // launches; adoption/sweep fail closed and leave it alone).
+        Assert.IsFalse(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, Prefs, "winlogon", null));
+        Assert.IsFalse(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, Prefs, "winlogon", string.Empty));
+        // SYSTEM token but another copy's preferences / another desktop.
+        Assert.IsFalse(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, @"C:\Users\Other\MouseWithoutBorders.prefs.json",
+            "winlogon", ServiceMode.SystemSid));
+        Assert.IsFalse(ServiceMode.IsVerifiedServiceChild(
+            winlogon, Exe, Prefs, "default", ServiceMode.SystemSid));
+        Assert.IsFalse(ServiceMode.IsVerifiedServiceChild(
+            winlogon, @"C:\Other\MouseWithoutBorders.exe", Prefs,
+            "winlogon", ServiceMode.SystemSid));
+
+        // Established interactive copy: readable non-SYSTEM token only.
+        string interactive = "\"" + Exe + "\" --prefs \"" + Prefs + "\"";
+        Assert.IsTrue(ServiceMode.IsVerifiedInteractiveCopy(
+            interactive, Exe, Prefs, user));
+        Assert.IsFalse(ServiceMode.IsVerifiedInteractiveCopy(
+            interactive, Exe, Prefs, ServiceMode.SystemSid));
+        Assert.IsFalse(ServiceMode.IsVerifiedInteractiveCopy(
+            interactive, Exe, Prefs, null));
     }
 
     [TestMethod]
@@ -406,10 +457,16 @@ public sealed class ServiceModeTests
             // Case-insensitive property names, as the main deserializer.
             File.WriteAllText(path, "{\"Properties\":{\"useservice\":true}}");
             Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
-            File.WriteAllText(path, "{\"properties\":{\"UseService\":{\"Value\":false}}}");
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":{\"value\":false}}}");
             Assert.AreEqual(UseServiceState.Disabled, ServiceHost.ReadUseServiceState(path));
+            // The main converter reads only exact lowercase "value" and
+            // rejects stringified booleans, so the monitor must treat both
+            // as unavailable rather than inventing a meaning the main
+            // program would reject the whole document for.
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":{\"Value\":false}}}");
+            Assert.AreEqual(UseServiceState.Unavailable, ServiceHost.ReadUseServiceState(path));
             File.WriteAllText(path, "{\"properties\":{\"UseService\":\"true\"}}");
-            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+            Assert.AreEqual(UseServiceState.Unavailable, ServiceHost.ReadUseServiceState(path));
 
             // A missing field is not an explicit off.
             File.WriteAllText(path, "{\"properties\":{}}");
@@ -473,6 +530,18 @@ public sealed class ServiceModeTests
         // A screen-saver child is a service child for sweep/adoption.
         Assert.IsTrue(ServiceMode.IsServiceChildCommandLine(
             ServiceMode.BuildChildCommandLine(Exe, "Screen-saver", Prefs), Exe, Prefs));
+
+        // Token-verified variant: SYSTEM child or interactive user only;
+        // an unreadable or service-account token is never terminated.
+        const string user = "S-1-5-21-1000-2000-3000-1001";
+        Assert.IsTrue(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, 1, 1, Exe, Prefs, ServiceMode.SystemSid));
+        Assert.IsTrue(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, 1, 1, Exe, Prefs, user));
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, 1, 1, Exe, Prefs, null));
+        Assert.IsFalse(ServiceMode.ShouldTerminateOnServiceRestart(
+            101, 100, child, 1, 1, Exe, Prefs, "S-1-5-19"));
     }
 
     [TestMethod]
@@ -492,19 +561,21 @@ public sealed class ServiceModeTests
     }
 
     [TestMethod]
-    public void MaintenanceUserSidFallsBackToSessionUserForSystemSettingsWindow()
+    public void MaintenanceUserSidNeverSubstitutesSessionUserForSystemWindow()
     {
         const string user = "S-1-5-21-1000-2000-3000-1001";
         const string other = "S-1-5-21-1000-2000-3000-1002";
 
         // Normal interactive settings window: its own SID.
         Assert.AreEqual(user, ServiceMode.ChooseMaintenanceUserSid(user, other));
-        // SYSTEM settings window (service-launched instance): the session
-        // user's SID instead of S-1-5-18, which used to fail install.
-        Assert.AreEqual(user, ServiceMode.ChooseMaintenanceUserSid("S-1-5-18", user));
-        Assert.AreEqual(user, ServiceMode.ChooseMaintenanceUserSid(null, user));
-        // Neither usable: empty, and the elevated side preserves the
-        // existing DACL entry instead of failing.
+        // SYSTEM settings window (service-launched instance): supplies
+        // nobody. Substituting the session user here let the elevated
+        // side grant a third person whenever the existing DACL's exact
+        // entry was ambiguous or modified; instead the elevated side
+        // preserves the DACL entry or applies its evidence rule
+        // (ResolveEffectiveUserSid, covered in SelfReviewRegressionTests).
+        Assert.AreEqual(string.Empty, ServiceMode.ChooseMaintenanceUserSid("S-1-5-18", user));
+        Assert.AreEqual(string.Empty, ServiceMode.ChooseMaintenanceUserSid(null, user));
         Assert.AreEqual(string.Empty, ServiceMode.ChooseMaintenanceUserSid("S-1-5-18", null));
         Assert.AreEqual(string.Empty, ServiceMode.ChooseMaintenanceUserSid("S-1-1-0", "S-1-5-32-544"));
     }
@@ -521,11 +592,62 @@ public sealed class ServiceModeTests
             ServiceMode.BuildSecurityDescriptor(null)));
         Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(null));
         Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(string.Empty));
-        // A valid user SID without start/stop rights is only a fallback;
-        // the RPWP entry wins when both exist.
+        // A valid user SID without the exact installing-user rights is
+        // never a fallback; only the exact RPWPDTLO allow entry counts.
         const string other = "S-1-5-21-1000-2000-3000-1002";
         string mixed = "D:(A;;CCLCSWLOCRRC;;;" + other + ")(A;;RPWPDTLO;;;" + user + ")";
         Assert.AreEqual(user, ServiceMode.ExtractUserSidFromSecurityDescriptor(mixed));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;CCLCSWLOCRRC;;;" + other + ")"));
+        // Rights order may be canonicalised by Windows; the set must match.
+        Assert.AreEqual(user, ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;DTLORPWP;;;" + user + ")"));
+        // Owner/group prefix and a protected-DACL flag still parse.
+        Assert.AreEqual(user, ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "O:SYG:BAD:P(A;;RPWPDTLO;;;" + user + ")"));
+    }
+
+    [TestMethod]
+    public void DaclPreservationNeverGrantsTheWrongSubject()
+    {
+        const string user = "S-1-5-21-1000-2000-3000-1001";
+        const string other = "S-1-5-21-1000-2000-3000-1002";
+
+        // A deny ACE for a user is not their installing-user entry.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(D;;RPWPDTLO;;;" + user + ")"));
+        // An audit (SACL) ACE is not a grant.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)S:(AU;FA;RPWPDTLO;;;" + user + ")"));
+        // Extra rights (here query + start/stop) are not the exact entry:
+        // an entry someone else added must not be promoted.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;CCLCSWRPWPDTLOCRRC;;;" + user + ")"));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;RPWPDTLOGA;;;" + user + ")"));
+        // Missing rights, duplicated rights and substring coincidences
+        // across two-letter code boundaries do not match.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;RPWP;;;" + user + ")"));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;RPRPDTLO;;;" + user + ")"));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;CRPWDTLO;;;" + user + ")"));
+        // Inherited/conditional ACE shapes are not what we write.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;ID;RPWPDTLO;;;" + user + ")"));
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(XA;;RPWPDTLO;;;" + user + ";(WIN://SYSAPPID))"));
+        // Two different users with the exact entry are ambiguous: neither
+        // is preserved rather than granting the wrong person.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;RPWPDTLO;;;" + user + ")(A;;RPWPDTLO;;;" + other + ")"));
+        // The same user repeated is unambiguous.
+        Assert.AreEqual(user, ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "D:(A;;RPWPDTLO;;;" + user + ")(A;;RPWPDTLO;;;" + user + ")"));
+        // No DACL section at all.
+        Assert.IsNull(ServiceMode.ExtractUserSidFromSecurityDescriptor(
+            "(A;;RPWPDTLO;;;" + user + ")"));
     }
 
     [TestMethod]
@@ -666,9 +788,11 @@ public sealed class ServiceModeTests
         {
             ("{\"properties\":{\"UseService\":true}}", true),
             ("{\"properties\":{\"UseService\":false}}", false),
-            ("{\"properties\":{\"UseService\":\"true\"}}", true),
-            ("{\"properties\":{\"UseService\":{\"value\":\"false\"}}} ", false),
-            ("{\"PROPERTIES\":{\"useservice\":{\"VALUE\":true}}}", true),
+            // Rejected by the main converter, so unavailable here too.
+            ("{\"properties\":{\"UseService\":\"true\"}}", null),
+            ("{\"properties\":{\"UseService\":{\"value\":\"false\"}}} ", null),
+            ("{\"PROPERTIES\":{\"useservice\":{\"VALUE\":true}}}", null),
+            ("{\"PROPERTIES\":{\"useservice\":{\"value\":true}}}", true),
             ("{\"properties\":{}}", null),
             ("{}", null),
             ("{\"properties\":{\"UseService\":\"yes\"}}", null),
@@ -697,6 +821,261 @@ public sealed class ServiceModeTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [TestMethod]
+    public void UseServiceParsingMatchesMainDeserializer()
+    {
+        // Contrast test against the real main deserializer: whenever it
+        // accepts a document with a UseService field, TryParseUseService
+        // must return the same value; whenever it throws, TryParse must
+        // be unavailable (null). The single deliberate divergence is a
+        // missing field/object, where the deserializer defaults to false
+        // but the monitor must keep running (null), asserted explicitly.
+        (string Json, bool? Expected)[] cases =
+        {
+            ("{\"properties\":{\"UseService\":true}}", true),
+            ("{\"properties\":{\"UseService\":false}}", false),
+            ("{\"properties\":{\"UseService\":{\"value\":true}}}", true),
+            ("{\"properties\":{\"UseService\":{\"value\":false,\"extra\":1}}}", false),
+            ("{\"PROPERTIES\":{\"useservice\":true}}", true),
+            ("{\"properties\":{\"UseService\":\"true\"}}", null),
+            ("{\"properties\":{\"UseService\":{\"VALUE\":true}}}", null),
+            ("{\"properties\":{\"UseService\":{\"Value\":true}}}", null),
+            ("{\"properties\":{\"UseService\":{\"value\":\"true\"}}}", null),
+            ("{\"properties\":{\"UseService\":{\"value\":{\"value\":true}}}}", null),
+            ("{\"properties\":{\"UseService\":1}}", null),
+            ("{\"properties\":{\"UseService\":null}}", null),
+            ("{\"properties\":{\"UseService\":{}}}", null),
+            ("{\"properties\":\"x\"}", null),
+            ("[]", null),
+            ("not json", null),
+            // Duplicates: last wins, but an invalid earlier occurrence
+            // still throws in the deserializer and is unavailable here.
+            ("{\"properties\":{\"UseService\":true,\"useservice\":false}}", false),
+            ("{\"properties\":{\"UseService\":false,\"UseService\":true}}", true),
+            ("{\"properties\":{\"UseService\":\"true\",\"UseService\":false}}", null),
+            ("{\"properties\":{\"UseService\":true},\"PROPERTIES\":{\"UseService\":false}}", false),
+            ("{\"properties\":{\"UseService\":\"true\"},\"properties\":{\"UseService\":false}}", null),
+            ("{\"properties\":{\"UseService\":{\"value\":true,\"value\":false}}}", false),
+            ("{\"properties\":{\"UseService\":{\"value\":\"x\",\"value\":true}}}", true),
+            ("{\"properties\":{\"UseService\":{\"value\":true,\"Value\":false}}}", true),
+        };
+
+        foreach (var (json, expected) in cases)
+        {
+            Assert.AreEqual(expected, PortableSettingsStore.TryParseUseService(json), json);
+
+            bool? main = null;
+            try
+            {
+                var settings = JsonSerializer.Deserialize<MouseWithoutBordersSettings>(
+                    json, SettingsUtils.SerializerOptions);
+                main = settings?.Properties?.UseService;
+            }
+            catch (JsonException)
+            {
+                main = null;
+            }
+
+            // main == null covers both "deserializer threw" and a null
+            // Properties object, which Parse rejects: both are
+            // unavailable, never an explicit off.
+            Assert.AreEqual(expected, main, "main deserializer: " + json);
+        }
+
+        // Deliberate divergence: missing field/object defaults to false
+        // in the deserializer but is unavailable for the monitor.
+        foreach (string json in new[]
+        {
+            "{}", "{\"properties\":{}}", "{\"properties\":null}",
+            "{\"properties\":{\"UseService\":true},\"properties\":{}}",
+        })
+        {
+            Assert.IsNull(PortableSettingsStore.TryParseUseService(json), json);
+        }
+    }
+
+    [TestMethod]
+    public void WriteUseServiceFlagCanonicalisesWrapperKey()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "mwb-service-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "MouseWithoutBorders.prefs.json");
+            // Hand-edited shapes the main deserializer rejects: writing the
+            // flag must leave a document both sides can read, not report
+            // success while preserving the unreadable wrapper key.
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":{\"VALUE\":\"false\"},\"MyKey\":\"k\"}}");
+            Assert.IsNull(PortableSettingsStore.TryParseUseService(File.ReadAllText(path)));
+            Assert.IsTrue(ServiceHost.WriteUseServiceFlag(path, enabled: true));
+            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+            Assert.IsFalse(File.ReadAllText(path).Contains("VALUE", StringComparison.Ordinal));
+
+            File.WriteAllText(path, "{\"properties\":{\"UseService\":\"false\"}}");
+            Assert.IsTrue(ServiceHost.WriteUseServiceFlag(path, enabled: true));
+            Assert.AreEqual(UseServiceState.Enabled, ServiceHost.ReadUseServiceState(path));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void QuotaRefundUsesRealExitTimeNotDetectionTime()
+    {
+        var launched = new DateTime(2026, 12, 27, 12, 0, 0, DateTimeKind.Utc);
+
+        // Crashed after 10 s, noticed 10 minutes later (sleep/resume):
+        // not a healthy lifetime, no refund, feeds the backoff.
+        Assert.AreEqual(
+            ServiceHost.ChildExitKind.ShortLived,
+            ServiceHost.ClassifyChildExit(
+                launched, launched.AddSeconds(10), false, launched.AddMinutes(10)));
+        Assert.IsFalse(ServiceHost.ShouldRefundLaunch(
+            launched, launched.AddSeconds(10), false, launched.AddMinutes(10)));
+
+        // Lived healthily, noticed late: still refunded.
+        Assert.AreEqual(
+            ServiceHost.ChildExitKind.Healthy,
+            ServiceHost.ClassifyChildExit(
+                launched, launched.AddMinutes(5), false, launched.AddMinutes(10)));
+
+        // Coexistence refund only when noticed promptly; an interactive
+        // copy that appeared long after the crash explains nothing.
+        Assert.AreEqual(
+            ServiceHost.ChildExitKind.Coexistence,
+            ServiceHost.ClassifyChildExit(
+                launched, launched.AddSeconds(10), true, launched.AddSeconds(15)));
+        Assert.AreEqual(
+            ServiceHost.ChildExitKind.ShortLived,
+            ServiceHost.ClassifyChildExit(
+                launched, launched.AddSeconds(10), true, launched.AddMinutes(10)));
+
+        // Unknown real exit time is never refunded on lifetime.
+        Assert.AreEqual(
+            ServiceHost.ChildExitKind.UnknownExitTime,
+            ServiceHost.ClassifyChildExit(launched, default, true, launched.AddMinutes(10)));
+        Assert.IsFalse(ServiceHost.ShouldRefundLaunch(
+            launched, default, true, launched.AddMinutes(10)));
+    }
+
+    [TestMethod]
+    public void WinlogonRelaunchBackoffGrowsAndCapsAtOneMinute()
+    {
+        Assert.AreEqual(TimeSpan.FromSeconds(10), ServiceHost.RelaunchBackoff(0));
+        Assert.AreEqual(TimeSpan.FromSeconds(10), ServiceHost.RelaunchBackoff(1));
+        Assert.AreEqual(TimeSpan.FromSeconds(20), ServiceHost.RelaunchBackoff(2));
+        Assert.AreEqual(TimeSpan.FromSeconds(40), ServiceHost.RelaunchBackoff(3));
+        Assert.AreEqual(TimeSpan.FromSeconds(60), ServiceHost.RelaunchBackoff(4));
+        Assert.AreEqual(TimeSpan.FromSeconds(60), ServiceHost.RelaunchBackoff(100));
+
+        var now = new DateTime(2026, 12, 27, 12, 0, 0, DateTimeKind.Utc);
+        // With a failure streak, the flat 10 s spacing no longer suffices.
+        Assert.IsFalse(ServiceHost.ShouldAllowLaunch(
+            Array.Empty<DateTime>(), now.AddSeconds(-15), now, "winlogon",
+            consecutiveFailures: 2));
+        Assert.IsTrue(ServiceHost.ShouldAllowLaunch(
+            Array.Empty<DateTime>(), now.AddSeconds(-21), now, "winlogon",
+            consecutiveFailures: 2));
+        // However long the streak, winlogon is retried at least once a
+        // minute: the sign-in screen is never stranded indefinitely.
+        Assert.IsTrue(ServiceHost.ShouldAllowLaunch(
+            Array.Empty<DateTime>(), now.AddSeconds(-61), now, "winlogon",
+            consecutiveFailures: 100));
+    }
+
+    [TestMethod]
+    public void MonitorWatchdogExitsNonzeroOnlyOnStaleHeartbeat()
+    {
+        long timeout = ServiceHost.MonitorHeartbeatTimeoutMilliseconds;
+        Assert.IsFalse(ServiceHost.ShouldWatchdogExit(1_000, 1_000 + timeout, false));
+        Assert.IsTrue(ServiceHost.ShouldWatchdogExit(1_000, 1_001 + timeout, false));
+        // An intentional stop that is merely slow must not become a restart.
+        Assert.IsFalse(ServiceHost.ShouldWatchdogExit(1_000, 1_001 + timeout, true));
+        // No heartbeat yet / tick anomaly never fires.
+        Assert.IsFalse(ServiceHost.ShouldWatchdogExit(0, long.MaxValue / 2, false));
+        Assert.IsFalse(ServiceHost.ShouldWatchdogExit(10_000, 1_000, false));
+
+        Assert.IsFalse(ServiceHost.ShouldExitMonitorAfterFailures(1));
+        Assert.IsFalse(ServiceHost.ShouldExitMonitorAfterFailures(
+            ServiceHost.MaxConsecutiveMonitorFailures - 1));
+        Assert.IsTrue(ServiceHost.ShouldExitMonitorAfterFailures(
+            ServiceHost.MaxConsecutiveMonitorFailures));
+    }
+
+    [TestMethod]
+    public void InstallRollbackPlanUndoesPartialInstall()
+    {
+        // Fresh install failing after everything was written: removed
+        // whole, flag/registry/grant undone, nothing restarted.
+        Assert.AreEqual(
+            InstallRollbackSteps.StopService | InstallRollbackSteps.DeleteService
+                | InstallRollbackSteps.RestoreRegistryMirror
+                | InstallRollbackSteps.RestoreUseServiceFlag
+                | InstallRollbackSteps.RevokePrefsGrant,
+            ServiceHost.PlanInstallRollback(
+                created: true, configChanged: true, registryWritten: true,
+                flagWritten: true, prefsGranted: true, prefsPathChanged: true,
+                wasRunning: false, hasPriorBinaryPath: false, hasPriorDacl: false));
+
+        // Fresh install failing at configuration: just stop + delete.
+        Assert.AreEqual(
+            InstallRollbackSteps.StopService | InstallRollbackSteps.DeleteService,
+            ServiceHost.PlanInstallRollback(
+                true, true, false, false, false, true, false, false, false));
+
+        // Repair of a running service failing after reconfiguration:
+        // prior registration/DACL/registry/flag restored and restarted;
+        // the prefs grant is kept because the restored service needs it.
+        Assert.AreEqual(
+            InstallRollbackSteps.StopService
+                | InstallRollbackSteps.RestoreRegistration
+                | InstallRollbackSteps.RestoreDacl
+                | InstallRollbackSteps.RestoreRegistryMirror
+                | InstallRollbackSteps.RestoreUseServiceFlag
+                | InstallRollbackSteps.RestartService,
+            ServiceHost.PlanInstallRollback(
+                created: false, configChanged: true, registryWritten: true,
+                flagWritten: true, prefsGranted: true, prefsPathChanged: false,
+                wasRunning: true, hasPriorBinaryPath: true, hasPriorDacl: true));
+
+        // Repair that moved the preferences path revokes the new grant.
+        Assert.IsTrue(ServiceHost.PlanInstallRollback(
+                false, true, false, false, true, true, false, true, true)
+            .HasFlag(InstallRollbackSteps.RevokePrefsGrant));
+
+        // Registration update itself failed: nothing to restore, but the
+        // service that was stopped for the attempt is restarted.
+        Assert.AreEqual(
+            InstallRollbackSteps.RestartService,
+            ServiceHost.PlanInstallRollback(
+                false, false, false, false, false, false, true, true, true));
+
+        // Prior registration unknown: never restart an unrestored config.
+        Assert.IsFalse(ServiceHost.PlanInstallRollback(
+                false, true, false, false, false, false, true, false, false)
+            .HasFlag(InstallRollbackSteps.RestartService));
+    }
+
+    [TestMethod]
+    public void ServiceSecuritySidIsResolvedOnceWithoutFallback()
+    {
+        const string user = "S-1-5-21-1000-2000-3000-1001";
+        Assert.AreEqual(user, ServiceHost.ResolveServiceSecuritySid(user));
+        Assert.AreEqual(user, ServiceHost.ResolveServiceSecuritySid(" " + user + " "));
+        // No implicit substitution of SYSTEM / the elevated account /
+        // anyone else when the resolved SID is absent or invalid: the
+        // DACL simply has no per-user entry.
+        Assert.IsNull(ServiceHost.ResolveServiceSecuritySid(null));
+        Assert.IsNull(ServiceHost.ResolveServiceSecuritySid(string.Empty));
+        Assert.IsNull(ServiceHost.ResolveServiceSecuritySid("S-1-5-18"));
+        Assert.IsNull(ServiceHost.ResolveServiceSecuritySid("S-1-5-32-544"));
+        Assert.IsFalse(
+            ServiceMode.BuildSecurityDescriptor(ServiceHost.ResolveServiceSecuritySid(null))
+                .Contains("RPWPDTLO;;;S-", StringComparison.Ordinal));
     }
 
     [TestMethod]

@@ -28,6 +28,20 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
     private readonly Label preferencesPathLabel;
     private readonly ComboBox languageSelector;
     private readonly Label computerNameLabel;
+    private Label languageLabel;
+    private Label titleLabel;
+    private Label descriptionLabel;
+    private Label pairingStepsLabel;
+    private GroupBox installOptionsGroup;
+    private Label locationLabel;
+    private Button browseButton;
+    private Label preferencesHeadingLabel;
+    private Label preferencesExplanationLabel;
+    private Label privacyLabel;
+    private Button installButton;
+    private Button portableButton;
+    private Button cancelButton;
+    private bool layingOutContent;
     private readonly bool installingExistingPreferences;
     private readonly List<Font> ownedFonts = new();
 
@@ -87,7 +101,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             // The dialog still works if Windows cannot read the executable icon.
         }
 
-        var languageLabel = new Label
+        languageLabel = new Label
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
@@ -121,7 +135,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             RefreshLanguage();
         };
 
-        var titleLabel = new Label
+        titleLabel = new Label
         {
             AutoSize = true,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont.FontFamily, 14F, FontStyle.Bold)),
@@ -130,7 +144,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Text = installingExistingPreferences ? "Install this portable copy" : "How would you like to run it?",
         };
 
-        var descriptionLabel = new Label
+        descriptionLabel = new Label
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
@@ -151,7 +165,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Text = UiLanguage.Format("This computer: {0}", Environment.MachineName),
         };
 
-        var pairingStepsLabel = new Label
+        pairingStepsLabel = new Label
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
@@ -163,7 +177,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
                 : "Pairing steps: 1) Finish this setup on the first PC and copy its security key from Settings. 2) Install or run Mouse Without Borders on every other PC and enter exactly the same key. 3) Arrange the computer tiles to match your desk, then click Apply on every PC.",
         };
 
-        var installOptionsGroup = new GroupBox
+        installOptionsGroup = new GroupBox
         {
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
             Location = new Point(30, 204),
@@ -171,7 +185,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Text = "Install options (used only with Install for me)",
         };
 
-        var locationLabel = new Label
+        locationLabel = new Label
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
@@ -188,7 +202,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             AccessibleName = "Install location",
         };
 
-        var browseButton = new Button
+        browseButton = new Button
         {
             Font = SystemFonts.MessageBoxFont,
             Location = new Point(477, 52),
@@ -218,7 +232,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             UseVisualStyleBackColor = true,
         };
 
-        var preferencesHeadingLabel = new Label
+        preferencesHeadingLabel = new Label
         {
             AutoSize = true,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
@@ -236,7 +250,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Size = new Size(575, 48),
         };
 
-        var preferencesExplanationLabel = new Label
+        preferencesExplanationLabel = new Label
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
@@ -248,7 +262,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
                 : "This JSON file stores your shared security key, computer layout, and options. Keep it private. Deleting it resets first-run setup.",
         };
 
-        var privacyLabel = new Label
+        privacyLabel = new Label
         {
             AutoSize = true,
             ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
@@ -258,9 +272,9 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Text = "No service is installed by default. An optional system service for the sign-in, lock and UAC screens can be enabled later in Settings > Installation.",
         };
 
-        var installButton = new Button
+        installButton = new Button
         {
-            BackColor = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(34, 139, 72),
+            BackColor = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(30, 122, 63),
             FlatStyle = FlatStyle.Flat,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
             ForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : Color.White,
@@ -269,11 +283,15 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Text = "Install for me",
             UseVisualStyleBackColor = false,
         };
+        installButton.FlatAppearance.MouseOverBackColor =
+            SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(23, 99, 50);
+        installButton.FlatAppearance.MouseDownBackColor =
+            SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(20, 83, 45);
         installButton.FlatAppearance.BorderSize = SystemInformation.HighContrast ? 1 : 0;
         installButton.FlatAppearance.BorderColor = SystemColors.WindowText;
         installButton.Click += InstallButton_Click;
 
-        var portableButton = new Button
+        portableButton = new Button
         {
             Location = new Point(245, 589),
             Size = new Size(180, 36),
@@ -283,7 +301,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         };
         portableButton.Click += PortableButton_Click;
 
-        var cancelButton = new Button
+        cancelButton = new Button
         {
             DialogResult = DialogResult.Cancel,
             Location = new Point(30, 589),
@@ -331,18 +349,257 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Math.Max(1, Math.Min(desired.Height, workingArea.Height - frame.Height)));
     }
 
-    private void ClampToWorkingArea()
+    // Pure vertical stack: top of each block given the start, the gap
+    // between blocks and each block's measured height. The wizard used
+    // fixed designer tops, so at large text every wrapped label grew
+    // into the next control; stacking measured heights cannot overlap
+    // at any scale.
+    internal static int[] StackTops(
+        int start, IReadOnlyList<int> heights, IReadOnlyList<int> gapsAfter)
+    {
+        var tops = new int[heights.Count];
+        int y = start;
+        for (int i = 0; i < heights.Count; i++)
+        {
+            tops[i] = y;
+            y += Math.Max(1, heights[i]) + Math.Max(0, gapsAfter[i]);
+        }
+
+        return tops;
+    }
+
+    // Whether Cancel / Run portable / Install still share one row at
+    // the given content width (portableWidth 0 when that choice is
+    // hidden); otherwise they wrap to a second row instead of
+    // overlapping or running off the edge.
+    internal static bool ButtonRowWraps(
+        int contentWidth, int cancelWidth, int portableWidth, int installWidth, int gap)
+    {
+        int needed = cancelWidth + installWidth + gap
+            + (portableWidth > 0 ? portableWidth + gap : 0);
+        return needed > contentWidth;
+    }
+
+    private int Scaled(int logical)
+    {
+        int fontHeight = languageSelector?.Font.Height ?? 16;
+        return Math.Max(
+            LogicalToDeviceUnits(logical),
+            (int)Math.Ceiling(logical * fontHeight / 16.0));
+    }
+
+    private static int WrappedHeight(Control control, int width) =>
+        TextRenderer.MeasureText(
+            control.Text, control.Font, new Size(Math.Max(1, width), int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+
+    private static int SingleLineWidth(Control control) =>
+        TextRenderer.MeasureText(
+            control.Text, control.Font, Size.Empty,
+            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width;
+
+    // Sequential layout of the whole wizard from measured text heights.
+    // Returns the content height (including the bottom margin) so the
+    // caller can size the dialog to it, clamped to the working area,
+    // with AutoScroll as the fallback when it still does not fit.
+    private int LayoutContent()
+    {
+        if (layingOutContent || titleLabel == null || ClientSize.Width <= 0)
+        {
+            return ClientSize.Height;
+        }
+
+        layingOutContent = true;
+        try
+        {
+            int margin = Scaled(30);
+            int contentWidth = Math.Max(Scaled(240), ClientSize.Width - (margin * 2));
+            int x = margin;
+            int y = Scaled(22);
+
+            // Title + language row: share the row only while both fit.
+            int titleWidth = SingleLineWidth(titleLabel);
+            int titleHeight = Math.Max(titleLabel.Font.Height, WrappedHeight(titleLabel, contentWidth));
+            int languageLabelWidth = SingleLineWidth(languageLabel);
+            int selectorWidth = Math.Max(Scaled(100),
+                Math.Max(
+                    TextRenderer.MeasureText("简体中文", languageSelector.Font).Width,
+                    TextRenderer.MeasureText("English", languageSelector.Font).Width)
+                + Scaled(32));
+            int selectorHeight = Math.Max(Scaled(25), languageSelector.Font.Height + Scaled(8));
+            int languageWidth = languageLabelWidth + Scaled(8) + selectorWidth;
+            titleLabel.AutoSize = false;
+            if (titleWidth + Scaled(16) + languageWidth <= contentWidth)
+            {
+                titleLabel.SetBounds(x, y, Math.Min(titleWidth, contentWidth), titleHeight);
+                languageLabel.AutoSize = false;
+                languageLabel.SetBounds(
+                    x + contentWidth - languageWidth,
+                    y + Math.Max(0, (selectorHeight - languageLabel.Font.Height) / 2),
+                    languageLabelWidth, languageLabel.Font.Height);
+                languageSelector.SetBounds(
+                    x + contentWidth - selectorWidth, y, selectorWidth, selectorHeight);
+                y += Math.Max(titleHeight, selectorHeight) + Scaled(14);
+            }
+            else
+            {
+                titleLabel.SetBounds(x, y, contentWidth, titleHeight);
+                y += titleHeight + Scaled(8);
+                languageLabel.AutoSize = false;
+                languageLabel.SetBounds(
+                    x + contentWidth - languageWidth,
+                    y + Math.Max(0, (selectorHeight - languageLabel.Font.Height) / 2),
+                    languageLabelWidth, languageLabel.Font.Height);
+                languageSelector.SetBounds(
+                    x + contentWidth - selectorWidth, y, selectorWidth, selectorHeight);
+                y += selectorHeight + Scaled(14);
+            }
+
+            void StackGroup(params (Label Label, int GapAfter)[] items)
+            {
+                var heights = new int[items.Length];
+                var gaps = new int[items.Length];
+                for (int i = 0; i < items.Length; i++)
+                {
+                    items[i].Label.AutoSize = false;
+                    heights[i] = WrappedHeight(items[i].Label, contentWidth);
+                    gaps[i] = Scaled(items[i].GapAfter);
+                }
+
+                int[] tops = StackTops(y, heights, gaps);
+                for (int i = 0; i < items.Length; i++)
+                {
+                    items[i].Label.SetBounds(x, tops[i], contentWidth, heights[i]);
+                }
+
+                y = tops[^1] + heights[^1] + gaps[^1];
+            }
+
+            computerNameLabel.AutoEllipsis = true;
+            StackGroup((descriptionLabel, 12), (computerNameLabel, 6), (pairingStepsLabel, 16));
+
+            // Install options group, sized from its own stacked rows.
+            int innerMargin = Scaled(16);
+            int innerWidth = Math.Max(1, contentWidth - (innerMargin * 2));
+            int innerY = Scaled(30);
+            locationLabel.AutoSize = false;
+            int locationHeight = WrappedHeight(locationLabel, innerWidth);
+            locationLabel.SetBounds(innerMargin, innerY, innerWidth, locationHeight);
+            innerY += locationHeight + Scaled(6);
+            int browseWidth = Math.Max(Scaled(87),
+                SingleLineWidth(browseButton) + Scaled(24));
+            int rowHeight = Math.Max(Scaled(29), browseButton.Font.Height + Scaled(10));
+            installDirectoryTextBox.SetBounds(
+                innerMargin, innerY,
+                Math.Max(Scaled(80), innerWidth - browseWidth - Scaled(8)),
+                Math.Max(Scaled(25), installDirectoryTextBox.Font.Height + Scaled(8)));
+            browseButton.SetBounds(
+                innerMargin + innerWidth - browseWidth, innerY, browseWidth, rowHeight);
+            innerY += rowHeight + Scaled(12);
+            foreach (var checkBox in new[] { startWithWindowsCheckBox, createDesktopShortcutCheckBox })
+            {
+                checkBox.AutoSize = false;
+                int height = WrappedHeight(checkBox, innerWidth - Scaled(20)) + Scaled(4);
+                checkBox.SetBounds(innerMargin, innerY, innerWidth, height);
+                innerY += height + Scaled(8);
+            }
+
+            int groupHeight = innerY + Scaled(8);
+            installOptionsGroup.SetBounds(x, y, contentWidth, groupHeight);
+            y += groupHeight + Scaled(18);
+
+            StackGroup(
+                (preferencesHeadingLabel, 6), (preferencesPathLabel, 6),
+                (preferencesExplanationLabel, 12), (privacyLabel, 16));
+
+            int buttonHeight = Math.Max(Scaled(36), installButton.Font.Height + Scaled(16));
+            int ButtonWidth(Button button, int minimum) => Math.Max(
+                Scaled(minimum), SingleLineWidth(button) + Scaled(32));
+            int cancelWidth = ButtonWidth(cancelButton, 92);
+            int portableWidth = portableButton.Visible ? ButtonWidth(portableButton, 150) : 0;
+            int installWidth = ButtonWidth(installButton, 150);
+            int gap = Scaled(12);
+            if (!ButtonRowWraps(contentWidth, cancelWidth, portableWidth, installWidth, gap))
+            {
+                cancelButton.SetBounds(x, y, cancelWidth, buttonHeight);
+                installButton.SetBounds(
+                    x + contentWidth - installWidth, y, installWidth, buttonHeight);
+                if (portableButton.Visible)
+                {
+                    portableButton.SetBounds(
+                        x + contentWidth - installWidth - gap - portableWidth,
+                        y, portableWidth, buttonHeight);
+                }
+
+                y += buttonHeight;
+            }
+            else
+            {
+                // Wrap: primary choices on the first row, Cancel below.
+                installButton.SetBounds(
+                    x + contentWidth - Math.Min(installWidth, contentWidth),
+                    y, Math.Min(installWidth, contentWidth), buttonHeight);
+                if (portableButton.Visible)
+                {
+                    int portableTop = installWidth + gap + portableWidth <= contentWidth
+                        ? y
+                        : y + buttonHeight + gap;
+                    portableButton.SetBounds(
+                        portableTop == y
+                            ? x + contentWidth - installWidth - gap - portableWidth
+                            : x + contentWidth - Math.Min(portableWidth, contentWidth),
+                        portableTop, Math.Min(portableWidth, contentWidth), buttonHeight);
+                    y = portableTop + buttonHeight + gap;
+                }
+                else
+                {
+                    y += buttonHeight + gap;
+                }
+
+                cancelButton.SetBounds(x, y, Math.Min(cancelWidth, contentWidth), buttonHeight);
+                y += buttonHeight;
+            }
+
+            return y + Scaled(14);
+        }
+        finally { layingOutContent = false; }
+    }
+
+    // Size to the measured content, clamped to the working area; when
+    // the content is still taller (200% on a small screen) the dialog
+    // scrolls instead of pushing the buttons off screen.
+    private void FitToContentAndWorkingArea()
     {
         var screen = IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen;
         if (screen == null)
         {
+            LayoutContent();
             return;
         }
 
         var work = screen.WorkingArea;
         var frame = new Size(Width - ClientSize.Width, Height - ClientSize.Height);
-        ClientSize = ClampClientSize(ClientSize, work.Size, frame);
-        if (WindowState == FormWindowState.Normal)
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            int contentHeight = LayoutContent();
+            var desired = new Size(ClientSize.Width, contentHeight);
+            var clamped = ClampClientSize(desired, work.Size, frame);
+            bool widthChanged = clamped.Width != ClientSize.Width;
+            if (clamped != ClientSize)
+            {
+                ClientSize = clamped;
+            }
+
+            AutoScrollMinSize = contentHeight > ClientSize.Height
+                ? new Size(0, contentHeight)
+                : Size.Empty;
+            if (!widthChanged)
+            {
+                break;
+            }
+        }
+
+        if (WindowState == FormWindowState.Normal && IsHandleCreated)
         {
             Location = new Point(
                 Math.Clamp(Left, work.Left, Math.Max(work.Left, work.Right - Width)),
@@ -353,13 +610,20 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        ClampToWorkingArea();
+        FitToContentAndWorkingArea();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
-        ClampToWorkingArea();
+        FitToContentAndWorkingArea();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        // CenterScreen centers on the screen, not the working area.
+        FitToContentAndWorkingArea();
     }
 
     private void RefreshLanguage()
@@ -368,6 +632,11 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         installDirectoryTextBox.AccessibleName = UiLanguage.Text("Install location");
         UpdatePreferencesPathText();
         UiLanguage.Apply(this);
+        // Translated captions wrap to different heights; restack.
+        if (titleLabel != null)
+        {
+            FitToContentAndWorkingArea();
+        }
     }
 
     private void RefreshInstallChoices()

@@ -83,6 +83,13 @@ namespace MouseWithoutBorders
             InitializePortableMenu();
             Disposed += (_, _) => statusIcon?.Dispose();
 #endif
+            // A forced balloon (key mismatch, service failure) is an
+            // action prompt: clicking it opens Settings, where the
+            // problem can be fixed. Closing it ends that prompt and
+            // restores a temporarily shown tray icon right away.
+            NotifyIcon.BalloonTipClicked += NotifyIcon_BalloonTipClicked;
+            NotifyIcon.BalloonTipClosed += NotifyIcon_BalloonTipClosed;
+            Disposed += (_, _) => DisposeForcedNotificationRestoreTimer();
 
             Helper.WndProcCounter++;
 
@@ -114,6 +121,8 @@ namespace MouseWithoutBorders
 
         internal void Destroy()
         {
+            DisposeForcedNotificationRestoreTimer();
+            pendingBalloonOpensSettings = false;
             if (helperTimer != null)
             {
                 helperTimer.Stop();
@@ -154,7 +163,7 @@ namespace MouseWithoutBorders
                 if (!isFormClosing)
                 {
                     Tag = null;
-                    TransferDialogs.Alert("Preferences could not be saved. The app will stay open so you can fix the preferences file or folder and try Exit again.",
+                    TransferDialogs.Alert(UiLanguage.Text("Preferences could not be saved. The app will stay open so you can fix the preferences file or folder and try Exit again."),
                         Application.ProductName);
                     return;
                 }
@@ -163,14 +172,14 @@ namespace MouseWithoutBorders
             catch (Exception error)
             {
                 Logger.Log(error);
-                if (!isFormClosing) { DurableTransfers.ResumeService(); Tag = null; TransferDialogs.Alert("Transfer recovery information could not be saved. Please check available disk space and try Exit again.", Application.ProductName); return; }
+                if (!isFormClosing) { DurableTransfers.ResumeService(); Tag = null; TransferDialogs.Alert(UiLanguage.Text("Transfer recovery information could not be saved. Please check available disk space and try Exit again."), Application.ProductName); return; }
             }
             if (!FileTransferRegistry.StopAndWait(TimeSpan.FromSeconds(2)) && !isFormClosing)
             {
                 FileTransferRegistry.ResumeAccepting();
                 DurableTransfers.ResumeService();
                 Tag = null;
-                TransferDialogs.Alert("A file transfer is still finishing its cleanup. Please try Exit again in a moment.",
+                TransferDialogs.Alert(UiLanguage.Text("A file transfer is still finishing its cleanup. Please try Exit again in a moment."),
                     Application.ProductName, MessageBoxIcon.Information);
                 return;
             }
@@ -204,7 +213,7 @@ namespace MouseWithoutBorders
             catch (Exception e)
             {
                 Logger.Log(e);
-                TransferDialogs.Alert(UiLanguage.Text("MWB could not finish cleanup. ") + e.Message, Application.ProductName);
+                TransferDialogs.Alert(UiLanguage.Format("MWB could not finish cleanup. {0}", e.Message), Application.ProductName);
             }
 
             Common.MMSleep(1);
@@ -371,6 +380,7 @@ namespace MouseWithoutBorders
             try
             {
                 RefreshTray();
+                CheckKeyMismatchNotification();
                 if (!WinAPI.IsMyDesktopActive() || Common.CurrentProcess.SessionId != NativeMethods.WTSGetActiveConsoleSessionId())
                 {
                     myDesktopNotActive = true;
@@ -437,8 +447,7 @@ namespace MouseWithoutBorders
                                     if (Encryption.KeyCorrupted && !Setting.Values.FirstRun)
                                     {
                                         Encryption.KeyCorrupted = false;
-                                        string msg = "The security key is corrupted for some reason, please re-setup.";
-                                        TransferDialogs.Alert(msg, Application.ProductName, MessageBoxIcon.Warning);
+                                        TransferDialogs.Alert(UiLanguage.Text("The security key is corrupted for some reason, please re-setup."), Application.ProductName, MessageBoxIcon.Warning);
                                     }
                                 }
                             }
@@ -933,6 +942,183 @@ namespace MouseWithoutBorders
 
         private readonly NotificationGate notificationGate = new();
         private Timer forcedNotificationRestoreTimer;
+        private bool pendingBalloonOpensSettings;
+        private readonly KeyMismatchReminder keyMismatchReminder = new();
+        private bool trayShowsKeyMismatch;
+
+        // Repeats a forced warning while its cause persists, instead of
+        // the old one-shot latch that never showed it again after a
+        // missed balloon. Clearing the cause re-arms it immediately.
+        internal sealed class KeyMismatchReminder
+        {
+            internal const long RepeatIntervalMilliseconds = 5 * 60 * 1000;
+            private long? lastNotifiedAt;
+
+            internal bool ShouldNotify(bool keyMismatch, long nowMilliseconds)
+            {
+                if (!keyMismatch)
+                {
+                    lastNotifiedAt = null;
+                    return false;
+                }
+
+                if (lastNotifiedAt.HasValue &&
+                    nowMilliseconds - lastNotifiedAt.Value < RepeatIntervalMilliseconds)
+                {
+                    return false;
+                }
+
+                lastNotifiedAt = nowMilliseconds;
+                return true;
+            }
+        }
+
+        // The tray hover text distinguishes a key mismatch from a plain
+        // disconnect, within the shell's 127-character limit and without
+        // stacking the marker on repeated refreshes.
+        internal static string TrayTextWithKeyMismatch(string baseText, bool keyMismatch)
+        {
+            string marker = "\n" + UiLanguage.Text("\u25CF Key mismatch");
+            string text = baseText ?? string.Empty;
+            // Strip a marker in either language before deciding, so a
+            // language switch cannot leave the old one behind.
+            foreach (string known in new[] { "\n\u25CF Key mismatch", "\n\u25CF \u5BC6\u94A5\u4E0D\u5339\u914D" })
+            {
+                if (text.EndsWith(known, StringComparison.Ordinal))
+                {
+                    text = text[..^known.Length];
+                }
+            }
+
+            if (!keyMismatch)
+            {
+                return text;
+            }
+
+            if (text.Length + marker.Length > 127)
+            {
+                text = text[..(127 - marker.Length)];
+            }
+
+            return text + marker;
+        }
+
+        internal static int ClampNotificationTimeout(bool forceShow, int timeOutInMilliseconds) =>
+            forceShow
+                ? Math.Clamp(timeOutInMilliseconds, 1000, 30000)
+                : Math.Clamp(timeOutInMilliseconds, 1000, 5000);
+
+        // Owned here, not by the settings window, so the warning works
+        // after Settings is closed. Runs on the UI thread from the
+        // helper timer.
+        private void CheckKeyMismatchNotification()
+        {
+            bool keyMismatch = SocketStuff.InvalidKeyFound &&
+                !Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop;
+            if (keyMismatch != trayShowsKeyMismatch)
+            {
+                trayShowsKeyMismatch = keyMismatch;
+                if (keyMismatch)
+                {
+                    SetTrayIconText(TrayTextWithKeyMismatch(NotifyIcon.Text, keyMismatch: true));
+                }
+                else
+                {
+                    RefreshTray(force: true);
+                }
+            }
+            else if (keyMismatch)
+            {
+                // RefreshTray may have rewritten the hover text.
+                SetTrayIconText(TrayTextWithKeyMismatch(NotifyIcon.Text, keyMismatch: true));
+            }
+
+            if (!keyMismatchReminder.ShouldNotify(keyMismatch, Environment.TickCount64))
+            {
+                return;
+            }
+
+            // A key mismatch blocks pairing entirely, so it is shown
+            // even when background notifications are off (their
+            // default); otherwise first pairing fails silently apart
+            // from the tray/tile status. Clicking the balloon opens
+            // Settings (see NotifyIcon_BalloonTipClicked).
+            Common.ShowToolTip(
+                UiLanguage.Format("Security Keys not matched.\r\nVerify that you entered the same key in all machines.\r\nAnd make sure you run the same version of {0} in all machines.\r\n{1}\r\nThis version: {2}",
+                    Application.ProductName, KeyNotMatchedMachines(), FrmAbout.AssemblyVersion),
+                20000,
+                ToolTipIcon.Warning,
+                showBalloonTip: true,
+                forceShow: true);
+        }
+
+        private static string KeyNotMatchedMachines()
+        {
+            var names = new System.Collections.Generic.List<string>();
+            SocketStuff sk = Common.Sk;
+            if (sk != null)
+            {
+                lock (sk.TcpSocketsLock)
+                {
+                    if (sk.TcpSockets != null)
+                    {
+                        foreach (TcpSk t in sk.TcpSockets)
+                        {
+                            if (t.Status == SocketStatus.InvalidKey &&
+                                !names.Contains(t.MachineName))
+                            {
+                                names.Add(t.MachineName);
+                            }
+                        }
+                    }
+                }
+            }
+
+            return string.Join(" ", names.ConvertAll(name => "[" + name + "]"));
+        }
+
+        private void NotifyIcon_BalloonTipClicked(object sender, EventArgs e)
+        {
+            if (!pendingBalloonOpensSettings)
+            {
+                return;
+            }
+
+            pendingBalloonOpensSettings = false;
+            if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
+            {
+                MachineStuff.ShowMachineMatrix();
+            }
+        }
+
+        private void NotifyIcon_BalloonTipClosed(object sender, EventArgs e)
+        {
+            pendingBalloonOpensSettings = false;
+            // The balloon is gone; a tray icon shown only to anchor it
+            // does not need to linger for the rest of the timeout.
+            RestoreForcedNotificationTrayIcon();
+        }
+
+        private void DisposeForcedNotificationRestoreTimer()
+        {
+            forcedNotificationRestoreTimer?.Stop();
+            forcedNotificationRestoreTimer?.Dispose();
+            forcedNotificationRestoreTimer = null;
+        }
+
+        private void RestoreForcedNotificationTrayIcon()
+        {
+            if (forcedNotificationRestoreTimer == null)
+            {
+                return;
+            }
+
+            DisposeForcedNotificationRestoreTimer();
+            if (!IsDisposed && !Disposing)
+            {
+                NotifyIcon.Visible = Setting.Values.ShowOriginalUI;
+            }
+        }
 
         // forceShow is for failures the user must see even with background
         // notifications off (the default): a security-key mismatch or a
@@ -949,29 +1135,33 @@ namespace MouseWithoutBorders
                 (!NotifyIcon.Visible || !notificationGate.Allow(Setting.Values.ShowClipNetStatus, txt, Environment.TickCount64)))
                 return;
 
-            int timeout = forceShow
-                ? Math.Clamp(timeOutInMilliseconds, 1000, 30000)
-                : Math.Clamp(timeOutInMilliseconds, 1000, 5000);
-            if (!NotifyIcon.Visible)
+            int timeout = ClampNotificationTimeout(forceShow, timeOutInMilliseconds);
+            pendingBalloonOpensSettings = forceShow;
+            if (forceShow && (!NotifyIcon.Visible || forcedNotificationRestoreTimer != null))
             {
                 // A forced warning still needs a tray icon to anchor to.
                 // Show it only for the balloon, then restore the user's
-                // tray visibility choice.
+                // tray visibility choice. A second forced balloon while
+                // the icon is temporarily shown resets the restore
+                // timer, so the icon cannot vanish mid-balloon.
                 NotifyIcon.Visible = true;
-                forcedNotificationRestoreTimer?.Stop();
-                forcedNotificationRestoreTimer?.Dispose();
-                forcedNotificationRestoreTimer = new Timer { Interval = timeout };
-                forcedNotificationRestoreTimer.Tick += (_, _) =>
+                DisposeForcedNotificationRestoreTimer();
+                var restoreTimer = new Timer { Interval = timeout };
+                forcedNotificationRestoreTimer = restoreTimer;
+                restoreTimer.Tick += (_, _) =>
                 {
-                    forcedNotificationRestoreTimer.Stop();
-                    forcedNotificationRestoreTimer.Dispose();
-                    forcedNotificationRestoreTimer = null;
-                    if (!IsDisposed && !Disposing)
+                    restoreTimer.Stop();
+                    restoreTimer.Dispose();
+                    if (ReferenceEquals(forcedNotificationRestoreTimer, restoreTimer))
                     {
-                        NotifyIcon.Visible = Setting.Values.ShowOriginalUI;
+                        forcedNotificationRestoreTimer = null;
+                        if (!IsDisposed && !Disposing)
+                        {
+                            NotifyIcon.Visible = Setting.Values.ShowOriginalUI;
+                        }
                     }
                 };
-                forcedNotificationRestoreTimer.Start();
+                restoreTimer.Start();
             }
 
             NotifyIcon.ShowBalloonTip(timeout, Application.ProductName, txt, icon);
@@ -1013,7 +1203,7 @@ namespace MouseWithoutBorders
             if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
             {
                 try { DurableTransfers.Initialize(); }
-                catch (Exception error) { Logger.Log(error); TransferDialogs.Alert(UiLanguage.Text("Transfer recovery could not be loaded: ") + error.Message, Application.ProductName); }
+                catch (Exception error) { Logger.Log(error); TransferDialogs.Alert(UiLanguage.Format("Transfer recovery could not be loaded: {0}", error.Message), Application.ProductName); }
             }
             if (!Common.RunOnLogonDesktop && !Common.RunOnScrSaverDesktop)
             {
@@ -1290,13 +1480,17 @@ namespace MouseWithoutBorders
                     }
                     else
                     {
-                        Common.ShowToolTip("Dump file created: " + logFile + " and placed in the Clipboard.", 10000);
+                        Common.ShowToolTip(UiLanguage.Format("Dump file created: {0} and placed in the Clipboard.", logFile), 10000);
                         Clipboard.SetText(logFile);
                     }
                 }
                 catch (Exception ex)
                 {
-                    _ = MessageBox.Show(ex.Message + "\r\n" + ex.StackTrace, Application.ProductName);
+                    // The stack trace goes to the log, not to the user.
+                    Logger.Log(ex);
+                    _ = MessageBox.Show(
+                        UiLanguage.Format("The dump file could not be created. Details were written to the log.\r\n\r\n{0}", ex.Message),
+                        Application.ProductName);
                 }
             }
         }

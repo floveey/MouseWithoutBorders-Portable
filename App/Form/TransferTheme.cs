@@ -48,6 +48,7 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
         button.FlatAppearance.BorderSize = outline ? 1 : 0;
         button.FlatAppearance.BorderColor = Border;
         button.FlatAppearance.MouseOverBackColor = Contrast ? SystemColors.Window : Tint(true);
+        button.FlatAppearance.MouseDownBackColor = Contrast ? SystemColors.Window : Tint(false);
         button.BackColor = outline ? Canvas : Color.Empty;
         button.ForeColor = Text;
         button.UseVisualStyleBackColor = false;
@@ -60,18 +61,54 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     internal static TransferTheme SettingsPalette =>
         new(false, SystemInformation.HighContrast);
 
-    // Primary action (Apply): accent fill, canvas text. In high contrast
-    // the system Highlight pair keeps the button distinguishable.
+    // Primary action (Apply): accent fill, canvas text. Hover/pressed
+    // darken the fill instead of lightening it to Fill: white text on
+    // Fill (#00a571) is only 3.17:1, below the 4.5:1 floor for button
+    // captions, while the darker steps stay above it in both themes
+    // (light: 5.48/6.98/8.03:1 against white; dark: canvas text on the
+    // mint steps is 8:1 or better). In high contrast the system
+    // Highlight pair keeps the button distinguishable.
+    internal Color PrimaryBack => Pick(SystemColors.Highlight, 0x00785a, 0x74e6bc);
+    internal Color PrimaryHover => Pick(SystemColors.Highlight, 0x00664d, 0x5fd3a5);
+    internal Color PrimaryDown => Pick(SystemColors.Highlight, 0x005c44, 0x47d6a8);
+    internal Color PrimaryText => Pick(SystemColors.HighlightText, 0xffffff, 0x20272e);
+
     internal void StylePrimary(Button button)
     {
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderSize = 1;
-        button.FlatAppearance.BorderColor = Contrast ? SystemColors.Highlight : Green;
-        button.FlatAppearance.MouseOverBackColor = Contrast ? SystemColors.Highlight : Fill;
-        button.FlatAppearance.MouseDownBackColor = Contrast ? SystemColors.Highlight : Green;
-        button.BackColor = Contrast ? SystemColors.Highlight : Green;
-        button.ForeColor = Contrast ? SystemColors.HighlightText : Canvas;
+        button.FlatAppearance.BorderColor = Contrast ? SystemColors.Highlight : PrimaryBack;
+        button.FlatAppearance.MouseOverBackColor = PrimaryHover;
+        button.FlatAppearance.MouseDownBackColor = PrimaryDown;
+        button.BackColor = PrimaryBack;
+        button.ForeColor = PrimaryText;
         button.UseVisualStyleBackColor = false;
+    }
+
+    // Settings tab strip: the hovered unselected tab lifts to the blue
+    // tint with full-strength text (Secondary on the tint is 5.54:1,
+    // Text 13.2:1), so hover is visible without dropping below 4.5:1.
+    internal Color TabHoverBack => Tint(true);
+    internal Color TabHoverText => Text;
+
+    // WCAG contrast ratio, exposed so layout tests can pin the 4.5:1
+    // floor for primary-button and tab-hover text in both themes.
+    internal static double ContrastRatio(Color first, Color second)
+    {
+        static double Luminance(Color color)
+        {
+            static double Channel(int value)
+            {
+                double scaled = value / 255.0;
+                return scaled <= 0.03928 ? scaled / 12.92 : Math.Pow((scaled + 0.055) / 1.055, 2.4);
+            }
+
+            return (0.2126 * Channel(color.R)) + (0.7152 * Channel(color.G)) + (0.0722 * Channel(color.B));
+        }
+
+        double a = Luminance(first);
+        double b = Luminance(second);
+        return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
     }
 
     [DllImport("dwmapi.dll")]

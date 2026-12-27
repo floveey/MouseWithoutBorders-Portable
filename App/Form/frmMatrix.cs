@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation
+// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
 using System.Globalization;
+using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
@@ -65,11 +66,19 @@ namespace MouseWithoutBorders
             Activated += (_, _) => toolTip.Active = true;
             labelExitMM.Text = "Exit the application, Ctrl+Alt+Shift+:";
             textBoxMachineName2IP.Text = Setting.Values.Name2IP;
-            FormClosing += (_, args) => { if (formShown && !SaveIpMappings()) args.Cancel = true; };
-            FormClosing += ConfirmDiscardUnsavedChanges;
+            ipMappingsSnapshot = textBoxMachineName2IP.Text;
+            FormClosing += FrmMatrix_FormClosing;
             ConfigureKeyCopyAndPairingSteps();
-            textBoxEnc.AccessibleName = UiLanguage.Text("Security key");
-            textBoxMachineName2IP.AccessibleName = UiLanguage.Text("Machine name to IP address mappings");
+            RefreshAccessibleNames();
+            // Accessible names are not covered by UiLanguage.Apply, so
+            // refresh them here when the language switches; the static
+            // event must not keep a closed settings window alive.
+            UiLanguage.Changed += UiLanguage_ChangedForAccessibleNames;
+            Disposed += (_, _) =>
+            {
+                UiLanguage.Changed -= UiLanguage_ChangedForAccessibleNames;
+                DisposeCopyKeyFeedbackTimer();
+            };
         }
 
         // The key box and its neighbours live in the Designer; the copy
@@ -111,20 +120,27 @@ namespace MouseWithoutBorders
                 }
 
                 copyKeyButton.Text = UiLanguage.Text("Copied!");
-                copyKeyFeedbackTimer?.Stop();
-                copyKeyFeedbackTimer?.Dispose();
-                copyKeyFeedbackTimer = new Timer { Interval = 2000 };
-                copyKeyFeedbackTimer.Tick += (_, _) =>
+                DisposeCopyKeyFeedbackTimer();
+                // Capture this timer instance: the field may already
+                // point at a newer timer (or null after the form closes)
+                // by the time Tick runs.
+                var feedbackTimer = new Timer { Interval = 2000 };
+                copyKeyFeedbackTimer = feedbackTimer;
+                feedbackTimer.Tick += (_, _) =>
                 {
-                    copyKeyFeedbackTimer.Stop();
-                    copyKeyFeedbackTimer.Dispose();
-                    copyKeyFeedbackTimer = null;
-                    if (!copyKeyButton.IsDisposed)
+                    feedbackTimer.Stop();
+                    feedbackTimer.Dispose();
+                    if (ReferenceEquals(copyKeyFeedbackTimer, feedbackTimer))
+                    {
+                        copyKeyFeedbackTimer = null;
+                    }
+
+                    if (!IsDisposed && !copyKeyButton.IsDisposed)
                     {
                         copyKeyButton.Text = UiLanguage.Text("Copy key");
                     }
                 };
-                copyKeyFeedbackTimer.Start();
+                feedbackTimer.Start();
             };
             groupBoxKeySetup.Controls.Add(copyKeyButton);
 
@@ -146,15 +162,49 @@ namespace MouseWithoutBorders
                     Text = "First pairing: 1) On one PC, click New Key (or keep the generated key) and copy it. 2) On every other PC, enter exactly the same key. 3) Check the computer names below match each PC, then click Apply on every PC.",
                 };
                 groupBoxKeySetup.Controls.Add(steps);
-                groupBoxKeySetup.SizeChanged += (_, _) =>
-                {
-                    steps.Width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - 14);
-                    steps.Top = groupBoxKeySetup.Height - stepsHeight - Font.Height - 6;
-                };
+                // Bounds are owned by the standalone layout (D group):
+                // it measures the wrapped height after the token font is
+                // applied and hides the one-line guide while steps show.
             }
         }
 
-        // ---- Unsaved-changes tracking (key, layout, row mode) ----
+        private void DisposeCopyKeyFeedbackTimer()
+        {
+            copyKeyFeedbackTimer?.Stop();
+            copyKeyFeedbackTimer?.Dispose();
+            copyKeyFeedbackTimer = null;
+        }
+
+        // Screen-reader names for the controls created in this file, in
+        // the current language. Kept as one list so the constructor and
+        // the language-switch handler can never drift apart.
+        internal static string[] AccessibleNames() => new[]
+        {
+            UiLanguage.Text("Security key"),
+            UiLanguage.Text("Machine name to IP address mappings"),
+            UiLanguage.Text("Copy security key"),
+        };
+
+        private void RefreshAccessibleNames()
+        {
+            string[] names = AccessibleNames();
+            textBoxEnc.AccessibleName = names[0];
+            textBoxMachineName2IP.AccessibleName = names[1];
+            if (copyKeyButton != null)
+            {
+                copyKeyButton.AccessibleName = names[2];
+            }
+        }
+
+        private void UiLanguage_ChangedForAccessibleNames(object sender, EventArgs e)
+        {
+            if (!IsDisposed)
+            {
+                RefreshAccessibleNames();
+            }
+        }
+
+        // ---- Unsaved-changes tracking (key, layout, row mode, IP mappings) ----
         // Other pages save instantly; the main page only applies on the
         // Apply button, so edits there need a dirty marker and a close
         // confirmation. The baseline is the UI state after load/Apply,
@@ -178,39 +228,69 @@ namespace MouseWithoutBorders
             return state.ToString();
         }
 
+        // The IP editor text as loaded from settings (or last saved).
+        // Comparing the editor against this snapshot - not against the
+        // current setting - is what tells a local edit apart from a
+        // remote/settings change that arrived while the window was open:
+        // a stale editor must never overwrite the newer setting on close.
+        private string ipMappingsSnapshot;
+
+        internal static bool IpMappingsEdited(string loadedSnapshot, string editorText, bool editorEnabled) =>
+            editorEnabled &&
+            !string.Equals(loadedSnapshot ?? string.Empty, editorText ?? string.Empty, StringComparison.Ordinal);
+
+        private bool HasUnsavedIpMappings =>
+            IpMappingsEdited(ipMappingsSnapshot, textBoxMachineName2IP.Text, textBoxMachineName2IP.Enabled);
+
         private bool HasUnsavedChanges =>
-            formShown && appliedStateSnapshot != null &&
-            !string.Equals(appliedStateSnapshot, CurrentEditableState(), StringComparison.Ordinal);
+            formShown && ((appliedStateSnapshot != null &&
+            !string.Equals(appliedStateSnapshot, CurrentEditableState(), StringComparison.Ordinal)) ||
+            HasUnsavedIpMappings);
 
         private void CaptureAppliedState() => appliedStateSnapshot = CurrentEditableState();
 
-        private void ConfirmDiscardUnsavedChanges(object sender, FormClosingEventArgs args)
+        // One closing path, in this order: a user close with unsaved
+        // edits asks first (Yes applies, No discards - including IP
+        // mapping edits, which must not be saved before the question),
+        // and only a close that is not discarding edits saves the IP
+        // mappings (for example when the app itself is exiting).
+        private void FrmMatrix_FormClosing(object sender, FormClosingEventArgs args)
         {
-            if (args.Cancel || args.CloseReason != CloseReason.UserClosing || !HasUnsavedChanges)
+            if (args.Cancel)
             {
                 return;
             }
 
-            DialogResult choice = MessageBox.Show(
-                this,
-                UiLanguage.Text("You have unsaved changes to the security key or computer layout.\r\n\r\nYes: apply them now.\r\nNo: discard them and close.\r\nCancel: keep editing."),
-                UiLanguage.Text("Unsaved changes"),
-                MessageBoxButtons.YesNoCancel,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button3);
-            if (choice == DialogResult.Cancel)
+            if (args.CloseReason == CloseReason.UserClosing && HasUnsavedChanges)
             {
-                args.Cancel = true;
-            }
-            else if (choice == DialogResult.Yes)
-            {
-                ButtonOK_Click(buttonOK, EventArgs.Empty);
-                // Validation or a save failure leaves the form dirty;
-                // keep it open so the user can fix the problem.
-                if (HasUnsavedChanges)
+                DialogResult choice = MessageBox.Show(
+                    this,
+                    UiLanguage.Text("You have unsaved changes to the security key, computer layout or IP address mappings.\r\n\r\nYes: apply them now.\r\nNo: discard them and close.\r\nCancel: keep editing."),
+                    UiLanguage.Text("Unsaved changes"),
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button3);
+                if (choice == DialogResult.Cancel)
                 {
                     args.Cancel = true;
                 }
+                else if (choice == DialogResult.Yes)
+                {
+                    ButtonOK_Click(buttonOK, EventArgs.Empty);
+                    // Validation or a save failure leaves the form dirty;
+                    // keep it open so the user can fix the problem.
+                    if (HasUnsavedChanges)
+                    {
+                        args.Cancel = true;
+                    }
+                }
+
+                return;
+            }
+
+            if (formShown && !SaveIpMappings())
+            {
+                args.Cancel = true;
             }
         }
 
@@ -275,24 +355,54 @@ namespace MouseWithoutBorders
             }
         }
 
+        // After Close() returns, a disposed form really closed; a live
+        // form means FormClosing cancelled the close (the user chose
+        // "keep editing", or saving failed).
+        internal static bool CloseWasCancelled(bool formDisposed) => !formDisposed;
+
+        // Only the window that is still registered may clear the
+        // registration; clearing it for a cancelled close (or from an
+        // older window) made the next tray click open a second
+        // settings window next to the one still on screen.
+        internal static bool ShouldClearMatrixForm(object registered, object closing) =>
+            ReferenceEquals(registered, closing);
+
         private void ButtonCancel_Click(object sender, EventArgs e)
         {
             buttonCancel.Enabled = false;
             Close();
-            Common.MatrixForm = null;
+            if (CloseWasCancelled(IsDisposed))
+            {
+                // The close was cancelled: the button must work again,
+                // and Common.MatrixForm still points at this window
+                // (FormClosed clears it when the window really closes).
+                buttonCancel.Enabled = true;
+            }
         }
+
+        // Apply order, pure for tests: every validation runs before
+        // anything is persisted, so a rejected key (or machine name)
+        // cannot leave the IP mappings half-applied behind it.
+        internal static bool TryApplyInOrder(
+            Func<bool> validateMachineNames,
+            Func<bool> validateKey,
+            Func<bool> saveIpMappings,
+            Func<bool> updateKey) =>
+            validateMachineNames()
+            && validateKey()
+            && saveIpMappings()
+            && updateKey();
 
         private void ButtonOK_Click(object sender, EventArgs e)
         {
             buttonOK.Enabled = false;
 
-            if (!ValidateMachineNames() || !SaveIpMappings())
-            {
-                buttonOK.Enabled = true;
-                return;
-            }
-
-            if (!UpdateKey(Regex.Replace(textBoxEnc.Text, @"\s+", string.Empty)))
+            string newKey = Regex.Replace(textBoxEnc.Text, @"\s+", string.Empty);
+            if (!TryApplyInOrder(
+                    ValidateMachineNames,
+                    () => ValidateKey(newKey),
+                    SaveIpMappings,
+                    () => UpdateKey(newKey)))
             {
                 buttonOK.Enabled = true;
                 return;
@@ -322,7 +432,6 @@ namespace MouseWithoutBorders
             else
             {
                 SocketStuff.InvalidKeyFound = false;
-                showInvalidKeyMessage = false;
                 InitAndCleanup.ReopenSocketDueToReadError = true;
                 Common.ReopenSockets(true);
 
@@ -363,20 +472,20 @@ namespace MouseWithoutBorders
                 string machineName = machine.MachineName.Trim();
                 if (string.IsNullOrEmpty(machineName))
                 {
-                    ShowMachineNameError(machine, "Enter a computer name or clear its checkbox before applying the layout.");
+                    ShowMachineNameError(machine, UiLanguage.Text("Enter a computer name or clear its checkbox before applying the layout."));
                     return false;
                 }
 
                 if (!MachineStuff.ValidTileName(machineName))
                 {
-                    ShowMachineNameError(machine, "Computer names cannot contain commas or control characters. Enter the Windows device name.");
+                    ShowMachineNameError(machine, UiLanguage.Text("Computer names cannot contain commas or control characters. Enter the Windows device name."));
                     return false;
                 }
 
                 if (!configuredNames.Add(machineName))
                 {
                     string message = machineName.Equals(Common.MachineName, StringComparison.OrdinalIgnoreCase)
-                        ? "This computer can appear only once in the layout."
+                        ? UiLanguage.Text("This computer can appear only once in the layout.")
                         : UiLanguage.Format("The computer name '{0}' appears more than once.", machineName);
                     ShowMachineNameError(machine, message);
                     return false;
@@ -388,12 +497,16 @@ namespace MouseWithoutBorders
 
         private bool SaveIpMappings()
         {
-            if (!textBoxMachineName2IP.Enabled || Setting.Values.Name2IP == textBoxMachineName2IP.Text) return true;
+            // Only a local edit is saved. If the setting changed while
+            // this window was open and the editor was not touched, the
+            // editor is stale and saving it would undo that change.
+            if (!HasUnsavedIpMappings) return true;
             var old = Setting.Values.Name2IP;
             try
             {
                 Setting.Values.Name2IP = textBoxMachineName2IP.Text;
                 Setting.Values.SaveSettingsSynchronously();
+                ipMappingsSnapshot = textBoxMachineName2IP.Text;
                 return true;
             }
             catch (Exception error)
@@ -404,12 +517,15 @@ namespace MouseWithoutBorders
             }
         }
 
+        // Callers pass an already-translated message (Text/Format at
+        // the call site, where any placeholders are known); translating
+        // again here could only match by accident.
         private void ShowMachineNameError(Machine machine, string message)
         {
             buttonOK.Enabled = true;
             _ = MessageBox.Show(
                 this,
-                UiLanguage.Text(message),
+                message,
                 UiLanguage.Text("Check computer names"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
@@ -553,8 +669,13 @@ namespace MouseWithoutBorders
                 helperTimer = null;
             }
 
+            DisposeCopyKeyFeedbackTimer();
+
             // if (logoBitmap != null) logoBitmap.Dispose();
-            Common.MatrixForm = null;
+            if (ShouldClearMatrixForm(Common.MatrixForm, this))
+            {
+                Common.MatrixForm = null;
+            }
         }
 
         private int pivot;
@@ -657,7 +778,36 @@ namespace MouseWithoutBorders
         }
 
         private int helperTimerCounter;
-        private bool showInvalidKeyMessage;
+
+        // A settings change from another PC (or a preferences reload)
+        // must not silently overwrite edits the user has not applied
+        // yet. With unsaved edits the local tiles win and the dirty
+        // baseline stays put; without them the remote layout is shown.
+        internal static (bool Enabled, string Name, bool LocalHost)[] MergeRemoteTiles(
+            (bool Enabled, string Name, bool LocalHost)[] localTiles,
+            (bool Enabled, string Name, bool LocalHost)[] remoteTiles,
+            bool preserveLocalEdits) =>
+            preserveLocalEdits && localTiles != null ? localTiles : remoteTiles;
+
+        private (bool Enabled, string Name, bool LocalHost)[] CaptureTiles() =>
+            machines.Select(machine => machine == null
+                ? (false, string.Empty, false)
+                : (machine.MachineEnabled, machine.MachineName, machine.LocalHost)).ToArray();
+
+        private void RestoreTiles((bool Enabled, string Name, bool LocalHost)[] tiles)
+        {
+            for (int i = 0; i < machines.Length && i < tiles.Length; i++)
+            {
+                if (machines[i] == null)
+                {
+                    continue;
+                }
+
+                machines[i].MachineName = tiles[i].Name;
+                machines[i].MachineEnabled = tiles[i].Enabled;
+                machines[i].LocalHost = tiles[i].LocalHost;
+            }
+        }
 
         private void HelperTimer_Tick(object sender, EventArgs e)
         {
@@ -666,11 +816,38 @@ namespace MouseWithoutBorders
             if (Setting.Values.Changed)
             {
                 Setting.Values.Changed = false;
+                bool preserveLocalEdits = HasUnsavedChanges;
+                var localTiles = preserveLocalEdits ? CaptureTiles() : null;
+                bool localTwoRow = checkBoxTwoRow.Checked;
                 matrixOneRow = Setting.Values.MatrixOneRow;
                 LoadSettingsToUI();
-                if (formShown)
+                if (preserveLocalEdits)
                 {
-                    CaptureAppliedState();
+                    // Keep the user's unapplied layout, row mode and key;
+                    // only the instant-save options above were refreshed.
+                    // The baseline is not recaptured, so the dirty marker
+                    // and the close confirmation still see the edits.
+                    RestoreTiles(MergeRemoteTiles(localTiles, CaptureTiles(), preserveLocalEdits: true));
+                    checkBoxTwoRow.Checked = localTwoRow;
+                    matrixOneRow = !localTwoRow;
+                }
+                else
+                {
+                    // No local edits to protect: follow the new key too,
+                    // so Apply cannot resurrect the previous one.
+                    UpdateKeyTextBox();
+                    if (formShown)
+                    {
+                        CaptureAppliedState();
+                    }
+                }
+
+                if (!HasUnsavedIpMappings)
+                {
+                    // Untouched editor follows the setting; an edited
+                    // one keeps the user's text (and stays dirty).
+                    textBoxMachineName2IP.Text = Setting.Values.Name2IP;
+                    ipMappingsSnapshot = textBoxMachineName2IP.Text;
                 }
 
                 /*
@@ -775,45 +952,41 @@ namespace MouseWithoutBorders
 
 #endif
 
-            if (SocketStuff.InvalidKeyFound)
-            {
-                if (!showInvalidKeyMessage)
-                {
-                    showInvalidKeyMessage = true;
-
-                    Common.ShowToolTip(
-                        UiLanguage.Format("Security Keys not matched.\r\nVerify that you entered the same key in all machines.\r\nAnd make sure you run the same version of {0} in all machines.\r\n{1}\r\nThis version: {2}",
-                            Application.ProductName, keyNotMatchedMachines, FrmAbout.AssemblyVersion),
-                        20000,
-                        ToolTipIcon.Warning,
-                        showBalloonTip: true,
-                        // A key mismatch blocks pairing entirely, so it is
-                        // shown even when background notifications are off
-                        // (their default); otherwise first pairing fails
-                        // silently apart from the tile status.
-                        forceShow: true);
-                }
-            }
-            else
-            {
-                showInvalidKeyMessage = false;
-            }
+            // The key-mismatch balloon is owned by FrmScreen, which is
+            // always running: owning it here meant closing Settings
+            // silenced the warning, and the one-shot latch meant a
+            // missed balloon never came back while the mismatch lasted.
+            _ = keyNotMatchedMachines;
 
             PaintMyLogo();
         }
 
         private void ShowKeyErrorMsg(string msg)
         {
-            MessageBox.Show(this, UiLanguage.Text(msg), UiLanguage.Text("Check the security key"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            // msg arrives already translated (Encryption.IsKeyValid
+            // formats it); only the caption is translated here.
+            MessageBox.Show(this, msg, UiLanguage.Text("Check the security key"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             _ = textBoxEnc.Focus();
             textBoxEnc.SelectAll();
         }
 
-        private bool UpdateKey(string newKey)
+        // Key validation on its own, so Apply can run it before
+        // persisting anything else (see TryApplyInOrder).
+        private bool ValidateKey(string newKey)
         {
             if (!Encryption.IsKeyValid(newKey, out string rv))
             {
                 ShowKeyErrorMsg(rv);
+                return false;
+            }
+
+            return true;
+        }
+
+        private bool UpdateKey(string newKey)
+        {
+            if (!ValidateKey(newKey))
+            {
                 return false;
             }
 
@@ -826,7 +999,7 @@ namespace MouseWithoutBorders
                 catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException)
                 {
                     _ = MessageBox.Show(this,
-                        UiLanguage.Text("The new key could not be saved. The previous key remains active.\r\n\r\n") + ex.Message,
+                        UiLanguage.Format("The new key could not be saved. The previous key remains active.\r\n\r\n{0}", ex.Message),
                         UiLanguage.Text("Preferences could not be saved"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return false;
                 }
@@ -1409,7 +1582,10 @@ namespace MouseWithoutBorders
 
         private void ButtonNewKey_Click(object sender, EventArgs e)
         {
-            if (!ValidateMachineNames() || !SaveIpMappings()) return;
+            // No SaveIpMappings here: cancelling the confirmation must
+            // not persist the IP edits. ButtonOK_Click below saves them
+            // as part of the apply, after key validation.
+            if (!ValidateMachineNames()) return;
             string message = UiLanguage.Text("Do you really want to generate a new key?\r\n(You would need to enter this key in all other machines to re-establish the connections)");
 
             if (MessageBox.Show(this, message, Application.ProductName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)

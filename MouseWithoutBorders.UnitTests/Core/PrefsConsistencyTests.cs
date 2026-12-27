@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using Microsoft.PowerToys.Settings.UI.Library;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using MouseWithoutBorders.Core;
@@ -231,24 +231,33 @@ public sealed class PrefsConsistencyTests
         Assert.IsNull(PortableSettingsStore.TryParseUseService(
             "{\"properties\":null}"));
 
-        // Case-insensitive at every level, plain or wrapped boolean.
+        // properties/UseService names are case-insensitive, plain or
+        // wrapped boolean; the wrapper key is exact lowercase "value",
+        // exactly as the main deserializer's converter reads it.
         Assert.AreEqual(true, PortableSettingsStore.TryParseUseService(
             "{\"PROPERTIES\":{\"useservice\":true}}"));
-        Assert.AreEqual(true, PortableSettingsStore.TryParseUseService(
+        Assert.IsNull(PortableSettingsStore.TryParseUseService(
             "{\"properties\":{\"UseService\":{\"VALUE\":true}}}"));
         Assert.AreEqual(false, PortableSettingsStore.TryParseUseService(
             "{\"properties\":{\"UseService\":{\"value\":false}}}"));
 
-        // Duplicate keys: last wins, matching the deserializer.
+        // Duplicate keys: last wins, matching the deserializer, but an
+        // invalid earlier occurrence still makes the document unavailable
+        // because the deserializer throws on it.
         Assert.AreEqual(false, PortableSettingsStore.TryParseUseService(
             "{\"properties\":{\"UseService\":true,\"useservice\":false}}"));
+        Assert.IsNull(PortableSettingsStore.TryParseUseService(
+            "{\"properties\":{\"UseService\":\"true\",\"UseService\":false}}"));
 
-        // Stringified booleans are accepted (plain and wrapped), matching
-        // the main deserializer; other strings are unavailable.
-        Assert.AreEqual(true, PortableSettingsStore.TryParseUseService(
+        // Stringified booleans (plain, wrapped or nested) are rejected by
+        // the main deserializer, so they are unavailable here too, never
+        // an invented on/off the main program would refuse to load.
+        Assert.IsNull(PortableSettingsStore.TryParseUseService(
             "{\"properties\":{\"UseService\":\"true\"}}"));
-        Assert.AreEqual(false, PortableSettingsStore.TryParseUseService(
+        Assert.IsNull(PortableSettingsStore.TryParseUseService(
             "{\"properties\":{\"UseService\":{\"value\":\"False\"}}}"));
+        Assert.IsNull(PortableSettingsStore.TryParseUseService(
+            "{\"properties\":{\"UseService\":{\"value\":{\"value\":true}}}}"));
 
         // Uninterpretable documents are unavailable, never an explicit off.
         Assert.IsNull(PortableSettingsStore.TryParseUseService("broken {"));

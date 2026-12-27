@@ -124,11 +124,23 @@ namespace MouseWithoutBorders
 
         void PublishCopy(ByteArrayOrString data, uint sequence);
         void InvalidateCopy(uint sequence);
+
+        // Liveness ping from the helper's UI thread (see
+        // IpcHelper.StartHeartbeat): a connected pipe alone does not prove
+        // the helper is responsive.
+        void Heartbeat();
     }
 
 #if !MM_HELPER
     public class ClipboardHelper : IClipboardHelper
     {
+        // The pipe-health generation this RPC connection belongs to,
+        // captured when the accept loop creates this instance (just
+        // after OnPipeConnected advanced the generation). Heartbeats
+        // arriving on a superseded connection are ignored instead of
+        // refreshing the new child's health stamps.
+        private readonly int pipeHealthGeneration =
+            IpcHelper.CurrentPipeHealthGeneration;
         public void SendLog(string log)
         {
             Logger.LogDebug("FROM HELPER: " + log);
@@ -182,6 +194,8 @@ namespace MouseWithoutBorders
 #endif
             }
         }
+
+        public void Heartbeat() => IpcHelper.NotePipeHeartbeat(pipeHealthGeneration);
 
         public void InvalidateCopy(uint sequence)
         {
@@ -310,21 +324,36 @@ namespace MouseWithoutBorders
             }
         }
 
+        // Restart backoff for the accept loop: a persistent fault (pipe
+        // name squatted, ACL failure) must neither spin nor flood the log.
+        // A healthy connection resets the failure count, so the normal
+        // helper-exit/reconnect cycle still retries after one second.
+        internal static int RestartDelayMilliseconds(int consecutiveFailures) =>
+            Math.Min(30_000, 1000 << Math.Clamp(consecutiveFailures - 1, 0, 5));
+
+        internal static bool ShouldLogFailure(int consecutiveFailures) =>
+            consecutiveFailures == 1 || consecutiveFailures % 5 == 0;
+
         // Returns the accept-loop task so callers can tell a dead loop from
         // a live one and restart it; previously the task was discarded and
         // a faulted loop left clipboard sync silently dead. The optional
-        // callbacks report pipe connection state for health checks.
+        // callbacks report pipe connection state for health checks:
+        // onConnected returns the health generation for this connection
+        // and onDisconnected receives it back, so a late disconnect from
+        // a superseded connection cannot clear the new one's stamps.
         public static Task StartIpcServer(
             string pipeName,
             CancellationToken cancellationToken,
-            Action onConnected = null,
-            Action onDisconnected = null)
+            Func<int> onConnected = null,
+            Action<int> onDisconnected = null)
         {
             return Task.Run(async () =>
             {
+                int consecutiveFailures = 0;
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     bool connected = false;
+                    int connectionGeneration = 0;
                     try
                     {
                         using var server = CreateServer(pipeName);
@@ -332,7 +361,9 @@ namespace MouseWithoutBorders
                         VerifyClientSid(server);
                         LocalSelection.VerifyClient(server, typeof(T) == typeof(ClipboardHelper));
                         connected = true;
-                        onConnected?.Invoke();
+                        consecutiveFailures = 0;
+                        try { connectionGeneration = onConnected?.Invoke() ?? 0; }
+                        catch { /* Health reporting must not kill the loop. */ }
                         using var rpc = JsonRpc.Attach(server, new T());
                         await rpc.Completion.WaitAsync(cancellationToken).ConfigureAwait(false);
                         Logger.Log("Local IPC disconnected: client closed the pipe.");
@@ -340,20 +371,29 @@ namespace MouseWithoutBorders
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
                     catch (Exception e)
                     {
-                        Logger.Log("Local IPC disconnected: " + e.Message);
+                        consecutiveFailures++;
+                        if (ShouldLogFailure(consecutiveFailures))
+                        {
+                            Logger.Log($"Local IPC disconnected ({consecutiveFailures} consecutive "
+                                + $"failures, retrying in {RestartDelayMilliseconds(consecutiveFailures)} ms): "
+                                + e.Message);
+                        }
                     }
                     finally
                     {
                         if (connected)
                         {
-                            try { onDisconnected?.Invoke(); }
+                            try { onDisconnected?.Invoke(connectionGeneration); }
                             catch { /* Health reporting must not kill the loop. */ }
                         }
                     }
 
+                    int delay = consecutiveFailures == 0
+                        ? 1000
+                        : RestartDelayMilliseconds(consecutiveFailures);
                     try
                     {
-                        await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+                        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -392,30 +432,121 @@ namespace MouseWithoutBorders
         // is alive but whose pipe disconnected (or never connected) cannot
         // sync the clipboard, and nothing else would notice until the user
         // copies something. Tick values are Environment.TickCount64.
-        private static int pipeConnected;
+        // Every stamp belongs to a generation: connecting, disconnecting
+        // and resetting for a new child each advance it, and writes
+        // carrying an older generation (a heartbeat or disconnect from
+        // the previous child's connection arriving after the new child
+        // connected) are dropped instead of being attributed to the new
+        // child. All fields are guarded by PipeHealthLock so a stamp and
+        // its generation can never be observed torn.
+        private static readonly object PipeHealthLock = new();
+        private static int pipeHealthGeneration;
+        private static bool pipeConnected;
         private static long pipeConnectedTick;
         private static long pipeDisconnectedTick;
+        private static long pipeHeartbeatTick;
 
-        internal static bool PipeConnected => Volatile.Read(ref pipeConnected) != 0;
+        internal static int CurrentPipeHealthGeneration
+        {
+            get { lock (PipeHealthLock) { return pipeHealthGeneration; } }
+        }
 
-        internal static long PipeConnectedTick => Volatile.Read(ref pipeConnectedTick);
+        internal static bool PipeConnected
+        {
+            get { lock (PipeHealthLock) { return pipeConnected; } }
+        }
+
+        internal static long PipeConnectedTick
+        {
+            get { lock (PipeHealthLock) { return pipeConnectedTick; } }
+        }
 
         // When the pipe last went from connected to disconnected, or 0 if
         // it has not disconnected since the server (re)started.
-        internal static long PipeDisconnectedTick => Volatile.Read(ref pipeDisconnectedTick);
-
-        private static void OnPipeConnected()
+        internal static long PipeDisconnectedTick
         {
-            Volatile.Write(ref pipeConnectedTick, Environment.TickCount64);
-            Volatile.Write(ref pipeDisconnectedTick, 0);
-            Volatile.Write(ref pipeConnected, 1);
-            Logger.LogDebug("Clipboard helper pipe connected.");
+            get { lock (PipeHealthLock) { return pipeDisconnectedTick; } }
         }
 
-        private static void OnPipeDisconnected()
+        // Last heartbeat from the helper's UI thread, or 0 if none since
+        // the pipe (re)connected. A connected pipe with a stale heartbeat
+        // means a hung helper, which the supervisor restarts.
+        internal static long PipeHeartbeatTick
         {
-            Volatile.Write(ref pipeConnected, 0);
-            Volatile.Write(ref pipeDisconnectedTick, Environment.TickCount64);
+            get { lock (PipeHealthLock) { return pipeHeartbeatTick; } }
+        }
+
+        internal static void NotePipeHeartbeat() =>
+            NotePipeHeartbeat(CurrentPipeHealthGeneration);
+
+        internal static void NotePipeHeartbeat(int generation)
+        {
+            lock (PipeHealthLock)
+            {
+                if (generation == pipeHealthGeneration)
+                {
+                    pipeHeartbeatTick = Environment.TickCount64;
+                }
+            }
+        }
+
+        // Called by the supervisor immediately before launching a fresh
+        // helper, so health stamps left by the previous child (above all
+        // an old disconnect tick) cannot make the new child look stale
+        // before it has had a chance to connect.
+        internal static void ResetPipeHealthForNewChild()
+        {
+            lock (PipeHealthLock)
+            {
+                // Advance the generation so any stamp still in flight
+                // from the previous child is dropped on arrival.
+                pipeHealthGeneration++;
+                pipeConnected = false;
+                pipeConnectedTick = 0;
+                pipeDisconnectedTick = 0;
+                pipeHeartbeatTick = 0;
+            }
+        }
+
+        // Returns the generation for this connection; the matching
+        // disconnect and its heartbeats must present it.
+        internal static int OnPipeConnected()
+        {
+            long now = Environment.TickCount64;
+            int generation;
+            lock (PipeHealthLock)
+            {
+                generation = ++pipeHealthGeneration;
+                pipeConnectedTick = now;
+                pipeDisconnectedTick = 0;
+                // Grace starts at connect: the first heartbeat is due
+                // within one heartbeat interval of the helper hooking
+                // its UI.
+                pipeHeartbeatTick = now;
+                pipeConnected = true;
+            }
+
+            Logger.LogDebug("Clipboard helper pipe connected.");
+            return generation;
+        }
+
+        internal static void OnPipeDisconnected(int generation)
+        {
+            lock (PipeHealthLock)
+            {
+                if (generation != pipeHealthGeneration)
+                {
+                    // A superseded connection disconnecting late must
+                    // not mark the current child disconnected.
+                    return;
+                }
+
+                pipeHealthGeneration++;
+                pipeConnected = false;
+                pipeDisconnectedTick = Environment.TickCount64;
+                pipeHeartbeatTick = 0;
+            }
+
             Logger.Log("Clipboard helper pipe disconnected; clipboard sync is paused until the helper reconnects.");
         }
 
@@ -429,8 +560,12 @@ namespace MouseWithoutBorders
             }
 
             _serverTask = null;
-            Volatile.Write(ref pipeConnected, 0);
-            Volatile.Write(ref pipeDisconnectedTick, 0);
+            ResetPipeHealthForNewChild();
+            // Invalidate any scheduled automatic retry: a cleanup during
+            // shutdown must not be undone by a pending restart.
+            Interlocked.Increment(ref serverGeneration);
+            serverRestartFailures = 0;
+            nextServerRestartTick = 0;
             IpcChannelHelper.IpcChannelCreated = false;
         }
 
@@ -443,6 +578,64 @@ namespace MouseWithoutBorders
         internal static bool IpcServerRunning =>
             _serverTask is { IsCompleted: false };
 
+        // Restart discipline for a faulting server loop: exponential
+        // backoff between restarts and at most one error balloon per
+        // throttle window, so a persistent fault cannot spin restarts or
+        // spam the user. A loop found running resets the failure count.
+        private static int serverRestartFailures;
+        private static long nextServerRestartTick;
+        private static long lastServerTooltipTick;
+
+        internal const long ServerTooltipThrottleMilliseconds = 5 * 60_000;
+
+        internal static long ServerRestartDelayMilliseconds(int consecutiveFailures) =>
+            Math.Min(60_000, 1000 << Math.Clamp(consecutiveFailures - 1, 0, 6));
+
+        internal static bool ShouldRestartIpcServer(long nowTick, long nextAllowedTick) =>
+            nowTick >= nextAllowedTick;
+
+        internal static bool ShouldShowServerTooltip(long nowTick, long lastShownTick) =>
+            lastShownTick == 0
+            || nowTick - lastShownTick >= ServerTooltipThrottleMilliseconds;
+
+        // Automatic retries are bounded: after this many consecutive
+        // restarts the loop stays down until the next explicit socket
+        // reopen, instead of restarting forever in the background.
+        internal const int MaxAutomaticServerRestarts = 10;
+        private static int serverRetryScheduled;
+        private static int serverGeneration;
+
+        internal static bool ShouldScheduleServerRetry(int consecutiveFailures) =>
+            consecutiveFailures <= MaxAutomaticServerRestarts;
+
+        private static void ScheduleIpcServerRetry(long delayMilliseconds)
+        {
+            if (!ShouldScheduleServerRetry(serverRestartFailures)
+                || Interlocked.Exchange(ref serverRetryScheduled, 1) != 0)
+            {
+                return;
+            }
+
+            int generation = Volatile.Read(ref serverGeneration);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(
+                        (int)Math.Clamp(delayMilliseconds, 1, 60_000)).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref serverRetryScheduled, 0);
+                }
+
+                if (Volatile.Read(ref serverGeneration) == generation)
+                {
+                    CreateIpcServer(cleanup: false);
+                }
+            });
+        }
+
         internal static void CreateIpcServer(bool cleanup)
         {
             try
@@ -453,17 +646,45 @@ namespace MouseWithoutBorders
                     return;
                 }
 
-                if (IpcServerRunning) return;
+                if (IpcServerRunning)
+                {
+                    serverRestartFailures = 0;
+                    return;
+                }
+
+                long now = Environment.TickCount64;
                 if (_serverTask != null)
                 {
-                    Logger.Log("Clipboard IPC server loop had stopped; restarting it.");
+                    if (!ShouldRestartIpcServer(now, nextServerRestartTick))
+                    {
+                        // Nobody may call again after the backoff expires;
+                        // schedule the retry so IPC recovers on its own.
+                        Logger.LogDebug("Clipboard IPC server loop restart is backing off.");
+                        ScheduleIpcServerRetry(nextServerRestartTick - now);
+                        return;
+                    }
+
+                    serverRestartFailures++;
+                    nextServerRestartTick = now
+                        + ServerRestartDelayMilliseconds(serverRestartFailures);
+                    if (serverRestartFailures == 1 || serverRestartFailures % 5 == 0)
+                    {
+                        Logger.Log($"Clipboard IPC server loop had stopped; restarting it "
+                            + $"({serverRestartFailures} consecutive restarts).");
+                    }
+
+                    int failures = serverRestartFailures;
                     CleanupStream();
+                    // CleanupStream resets the backoff state; restore it so
+                    // repeated instant faults keep backing off.
+                    serverRestartFailures = failures;
+                    nextServerRestartTick = now
+                        + ServerRestartDelayMilliseconds(serverRestartFailures);
                 }
 
                 _serverTaskCancellationSource = new CancellationTokenSource();
                 CancellationToken cancellationToken = _serverTaskCancellationSource.Token;
-                Volatile.Write(ref pipeConnected, 0);
-                Volatile.Write(ref pipeDisconnectedTick, 0);
+                ResetPipeHealthForNewChild();
 
                 _serverTask = IpcChannel<ClipboardHelper>.StartIpcServer(
                     CurrentPipeName, cancellationToken, OnPipeConnected, OnPipeDisconnected);
@@ -472,8 +693,18 @@ namespace MouseWithoutBorders
             catch (Exception e)
             {
                 IpcChannelHelper.IpcChannelCreated = false;
-                Common.ShowToolTip("Error setting up clipboard sharing, clipboard sharing will not work!", 5000, ToolTipIcon.Error);
+                long now = Environment.TickCount64;
+                serverRestartFailures++;
+                nextServerRestartTick = now
+                    + ServerRestartDelayMilliseconds(serverRestartFailures);
+                if (ShouldShowServerTooltip(now, lastServerTooltipTick))
+                {
+                    lastServerTooltipTick = now;
+                    Common.ShowToolTip("Error setting up clipboard sharing, clipboard sharing will not work!", 5000, ToolTipIcon.Error);
+                }
+
                 Logger.Log(e);
+                ScheduleIpcServerRetry(ServerRestartDelayMilliseconds(serverRestartFailures));
             }
         }
 #endif
@@ -489,7 +720,9 @@ namespace MouseWithoutBorders
                     stream.Connect(10000);
                     IpcChannel<object>.VerifyServerOwner(stream);
                     LocalSelection.VerifyServer(stream);
-                    return JsonRpc.Attach<IClipboardHelper>(stream);
+                    IClipboardHelper proxy = JsonRpc.Attach<IClipboardHelper>(stream);
+                    StartHeartbeat(proxy);
+                    return proxy;
                 }
                 catch
                 {
@@ -503,6 +736,134 @@ namespace MouseWithoutBorders
             }
 
             return null;
+        }
+
+        internal const int HeartbeatIntervalMilliseconds = 5000;
+
+        // The proxy the running heartbeat loop pings, or null. The latch
+        // is per proxy, not a one-shot for the process: CreateIpcClient
+        // can hand out a fresh proxy after a reconnect, and the old
+        // one-shot latch left that proxy unpinged (its loop had stopped
+        // on the dead channel, or kept pinging the dead proxy), so the
+        // supervisor saw a connected pipe with a stale heartbeat and
+        // restarted a healthy helper.
+        private static object heartbeatProxy;
+
+        // Claims the heartbeat loop for this proxy. False only when a
+        // loop for this same proxy is already running; a different
+        // proxy supersedes the old loop, which notices it is no longer
+        // current and stops.
+        internal static bool TryClaimHeartbeat(object proxy)
+        {
+            if (proxy == null)
+            {
+                return false;
+            }
+
+            while (true)
+            {
+                object current = Volatile.Read(ref heartbeatProxy);
+                if (ReferenceEquals(current, proxy))
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref heartbeatProxy, proxy, current)
+                    == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        internal static bool IsCurrentHeartbeat(object proxy) =>
+            ReferenceEquals(Volatile.Read(ref heartbeatProxy), proxy);
+
+        // Releases the latch, but only for the proxy that owns it: after
+        // an exception the same proxy can claim a fresh loop instead of
+        // heartbeats being dead for the process lifetime.
+        internal static void ReleaseHeartbeat(object proxy) =>
+            Interlocked.CompareExchange(ref heartbeatProxy, null, proxy);
+
+        // The ping is posted to the helper's UI thread: if that thread is
+        // hung, the queued ping never runs, the server's heartbeat goes
+        // stale, and the supervisor restarts the helper. A background-only
+        // ping would keep succeeding while clipboard sync is dead. At most
+        // one ping is ever queued, so a hung UI does not accumulate posts.
+        private static void StartHeartbeat(IClipboardHelper proxy)
+        {
+            if (!TryClaimHeartbeat(proxy))
+            {
+                return;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                int pingQueued = 0;
+                int stopped = 0;
+                try
+                {
+                while (Volatile.Read(ref stopped) == 0
+                    && IsCurrentHeartbeat(proxy))
+                {
+                    await Task.Delay(HeartbeatIntervalMilliseconds).ConfigureAwait(false);
+                    FormHelper form = ClipboardMMHelper.HelperForm;
+                    if (form == null || form.IsDisposed || !form.IsHandleCreated)
+                    {
+                        // UI not hooked yet (startup grace on the server)
+                        // or shutting down.
+                        continue;
+                    }
+
+                    if (Interlocked.Exchange(ref pingQueued, 1) != 0)
+                    {
+                        continue; // Previous ping still queued: UI is hung.
+                    }
+
+                    try
+                    {
+                        form.BeginInvoke(new Action(() =>
+                        {
+                            Interlocked.Exchange(ref pingQueued, 0);
+                            if (!IsCurrentHeartbeat(proxy))
+                            {
+                                return; // Superseded by a newer proxy.
+                            }
+
+                            try
+                            {
+                                proxy.Heartbeat();
+                            }
+                            catch (Exception)
+                            {
+                                // Pipe is gone; the helper's other RPC paths
+                                // own quitting. Stop pinging a dead channel
+                                // and release the latch so a later client
+                                // (or this proxy again) can restart the
+                                // heartbeat instead of it staying latched
+                                // off for the process lifetime.
+                                Volatile.Write(ref stopped, 1);
+                                ReleaseHeartbeat(proxy);
+                            }
+                        }));
+                    }
+                    catch (Exception e) when (e is InvalidOperationException
+                        or ObjectDisposedException)
+                    {
+                        Interlocked.Exchange(ref pingQueued, 0);
+                        return;
+                    }
+                }
+                }
+                finally
+                {
+                    // However the loop ends -- superseded, dead channel,
+                    // UI gone -- the latch must not stay claimed by a
+                    // loop that no longer runs. CompareExchange inside
+                    // keeps a newer proxy's claim intact.
+                    ReleaseHeartbeat(proxy);
+                }
+            });
         }
 #endif
 
@@ -539,6 +900,9 @@ namespace MouseWithoutBorders
     {
         internal static IntPtr NextClipboardViewer = IntPtr.Zero;
         private static FormHelper helperForm;
+
+        // For the heartbeat sender: pings must run on this form's UI thread.
+        internal static FormHelper HelperForm => helperForm;
         private static bool addClipboardFormatListenerResult;
 
         private static void Log(string log)

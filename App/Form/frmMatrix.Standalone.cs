@@ -36,6 +36,101 @@ internal partial class FrmMatrix
     private bool arrangingFooter;
     private bool placingPairingGuide;
     private Action placePairingGuide;
+    private bool arrangingKeyRow;
+    private int hoveredTabIndex = -1;
+    private bool clampingToWorkingArea;
+
+    // Pure working-area clamp: shrink (never grow) to fit, then pull the
+    // origin inside so every edge - in particular the docked footer at
+    // the bottom - stays on screen at 200% / large text scaling.
+    internal static Rectangle ClampBoundsToWorkingArea(Rectangle bounds, Rectangle workingArea)
+    {
+        int width = Math.Max(1, Math.Min(bounds.Width, workingArea.Width));
+        int height = Math.Max(1, Math.Min(bounds.Height, workingArea.Height));
+        int left = Math.Clamp(bounds.Left, workingArea.Left,
+            Math.Max(workingArea.Left, workingArea.Right - width));
+        int top = Math.Clamp(bounds.Top, workingArea.Top,
+            Math.Max(workingArea.Top, workingArea.Bottom - height));
+        return new Rectangle(left, top, width, height);
+    }
+
+    // How much of a desired growth still fits under the working-area
+    // ceiling; the remainder is handled by scrolling the tab page
+    // instead of pushing the footer off screen.
+    internal static int CappedGrowth(int desired, int currentSize, int maxSize) =>
+        Math.Clamp(Math.Min(desired, maxSize - currentSize), 0, Math.Max(0, desired));
+
+    private Rectangle SettingsWorkingArea =>
+        (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen)?.WorkingArea
+        ?? new Rectangle(0, 0, int.MaxValue, int.MaxValue);
+
+    // True once the window already spans the working-area height: any
+    // further content growth must scroll inside the tab page rather
+    // than grow the form (and its footer) past the screen edge.
+    private bool SettingsHeightAtWorkingAreaLimit =>
+        Height >= SettingsWorkingArea.Height - 1;
+
+    private void ClampSettingsToWorkingArea()
+    {
+        if (clampingToWorkingArea || IsDisposed
+            || WindowState != FormWindowState.Normal)
+        {
+            return;
+        }
+
+        var work = SettingsWorkingArea;
+        var clamped = ClampBoundsToWorkingArea(Bounds, work);
+        if (clamped == Bounds)
+        {
+            return;
+        }
+
+        clampingToWorkingArea = true;
+        try
+        {
+            Bounds = clamped;
+            if (formOrgHeight > Height)
+            {
+                // The two-row toggle restores formOrgHeight; keep it
+                // inside the working area too.
+                formOrgHeight = Height;
+            }
+        }
+        finally { clampingToWorkingArea = false; }
+
+        ArrangeSettingsFooter();
+    }
+
+    // Scroll fallback for the Machine Setup page: when the form is
+    // clamped to the working area, the key/matrix groups keep their
+    // measured heights and the page scrolls to them; the footer stays
+    // docked and visible. No-op (no scrollbars) while content fits.
+    private void UpdateMainPageScrollFallback()
+    {
+        if (tabPageMain == null || IsDisposed)
+        {
+            return;
+        }
+
+        int margin = LogicalToDeviceUnits(UiTokens.Space8);
+        // Child bounds are reported in scrolled coordinates; convert
+        // back to content coordinates so an active scroll position
+        // does not shrink the scroll range out from under the user.
+        int offsetX = -tabPageMain.AutoScrollPosition.X;
+        int offsetY = -tabPageMain.AutoScrollPosition.Y;
+        int contentRight = Math.Max(groupBoxKeySetup.Right, groupBoxMachineMatrix.Right) + offsetX;
+        int contentBottom = groupBoxMachineMatrix.Bottom + offsetY;
+        tabPageMain.AutoScroll = true;
+        // Only engage scrolling when content truly exceeds the page;
+        // a margin-sized overflow at 100% must not summon scrollbars.
+        var minSize = new Size(
+            contentRight > tabPageMain.ClientSize.Width ? contentRight + margin : 0,
+            contentBottom > tabPageMain.ClientSize.Height ? contentBottom + margin : 0);
+        if (tabPageMain.AutoScrollMinSize != minSize)
+        {
+            tabPageMain.AutoScrollMinSize = minSize;
+        }
+    }
 
     protected override void OnLoad(EventArgs e)
     {
@@ -99,6 +194,27 @@ internal partial class FrmMatrix
         RefreshLanguage();
         UiLanguage.Changed += UiLanguage_Changed;
         Disposed += (_, _) => UiLanguage.Changed -= UiLanguage_Changed;
+        // Every growth above (language bar, footer, pairing steps,
+        // tiles, Other Options fit) is unbounded on its own; at 200% /
+        // large text the sum can exceed the working area and push the
+        // docked footer off screen. Clamp last, and again whenever DPI
+        // scaling re-grows the window; the tab pages scroll instead.
+        DpiChanged += (_, _) => ClampSettingsToWorkingArea();
+        // CenterScreen centers on the screen, not the working area, so
+        // a clamped-to-work-height window can still land half a taskbar
+        // too low; re-clamp once the shown position is final.
+        Shown += (_, _) =>
+        {
+            // First display is the first moment the pairing steps/guide
+            // have their real visibility, font and width: re-place them
+            // before clamping, so a first-run window grows for the steps
+            // instead of showing them overlapped or truncated.
+            placePairingGuide?.Invoke();
+            ClampSettingsToWorkingArea();
+            UpdateMainPageScrollFallback();
+        };
+        ClampSettingsToWorkingArea();
+        UpdateMainPageScrollFallback();
     }
 
     private void UiLanguage_Changed(object sender, EventArgs e)
@@ -130,13 +246,51 @@ internal partial class FrmMatrix
     internal static int PairingGuideRequiredHeight(int guideTop, int guideHeight, int bottomClearance = 6) =>
         guideTop + guideHeight + bottomClearance;
 
+    // One layout decision for the text under the key row. On first run
+    // the numbered steps (created in frmMatrix.cs, found here by name)
+    // replace the one-line guide: they are a superset of it, and the
+    // old arrangement pinned the steps to the group bottom at exactly
+    // the guide's top, so the two overlapped and the steps truncated
+    // to a fixed two lines. Whichever label shows is measured wrapped
+    // at the real width/font and the group grows to fit it.
+    internal readonly record struct PairingTextLayout(
+        bool ShowGuide, int TextTop, int TextHeight, int RequiredGroupHeight);
+
+    // Whether the first-pairing steps replace the one-line guide.
+    // Existence + FirstRun, never Control.Visible: before the form is
+    // first shown every child reports Visible == false (visibility is
+    // inherited from the hidden parent), so the old Visible check
+    // measured and placed the guide on first run and left the steps --
+    // which then appeared on Shown -- overlapped and truncated.
+    internal static bool ShouldShowPairingSteps(bool stepsExist, bool firstRun) =>
+        stepsExist && firstRun;
+
+    internal static PairingTextLayout PairingTextLayoutFor(
+        int keyRowBottom, int? stepsMeasuredHeight, int guideMeasuredHeight,
+        int gap, int bottomClearance)
+    {
+        int top = keyRowBottom + gap;
+        if (stepsMeasuredHeight is > 0)
+        {
+            return new PairingTextLayout(
+                ShowGuide: false, top, stepsMeasuredHeight.Value,
+                top + stepsMeasuredHeight.Value + bottomClearance);
+        }
+
+        int height = Math.Max(1, guideMeasuredHeight);
+        return new PairingTextLayout(
+            ShowGuide: true, top, height, top + height + bottomClearance);
+    }
+
     private void ConfigurePairingGuide()
     {
         var guide = new Label
         {
             Name = "pairingGuide",
             AutoSize = false,
-            AutoEllipsis = true,
+            // Height is measured wrapped in Place(), so no ellipsis:
+            // truncating the one line that explains pairing is the bug.
+            AutoEllipsis = false,
             UseMnemonic = false,
             ForeColor = TransferTheme.SettingsPalette.Secondary,
             Text = "Pairing: use the same security key on every PC, then click Apply.",
@@ -162,30 +316,87 @@ internal partial class FrmMatrix
                     (int)Math.Ceiling(logical * guide.Font.Height / 16.0));
                 int inset = Spacing(UiTokens.Space8);
                 int width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - (inset * 2));
-                int height = guide.Font.Height + 2;
-                int buttonBottom = buttonNewKey.Bottom;
+                int buttonBottom = Math.Max(buttonNewKey.Bottom, checkBoxShowKey.Bottom);
                 if (copyKeyButton != null)
                 {
                     buttonBottom = Math.Max(buttonBottom, copyKeyButton.Bottom);
                 }
 
-                int top = PairingGuideTop(textBoxEnc.Bottom, buttonBottom, Spacing(UiTokens.Space4));
-                guide.SetBounds(inset, top, width, height);
-                int deficit = PairingGuideRequiredHeight(top, height, Spacing(6))
+                int keyRowBottom = Math.Max(textBoxEnc.Bottom, buttonBottom);
+                // Interface with frmMatrix.cs (group C): the first-run
+                // steps label is created there as Name="pairingSteps"
+                // inside groupBoxKeySetup; this side owns its placement.
+                // Its constructor-side SizeChanged handler re-pins it to
+                // the group bottom whenever the group resizes, so the
+                // bounds are re-applied after any group growth below.
+                var steps = groupBoxKeySetup.Controls["pairingSteps"] as Label;
+                bool showSteps = ShouldShowPairingSteps(
+                    steps != null, Setting.Values.FirstRun);
+                if (steps != null)
+                {
+                    // Keep the label's own flag in step with the layout
+                    // decision (e.g. FirstRun cleared by Apply), rather
+                    // than reading it back as the decision.
+                    steps.Visible = showSteps;
+                }
+                int? stepsHeight = null;
+                if (showSteps)
+                {
+                    steps.AutoEllipsis = false;
+                    steps.UseMnemonic = false;
+                    steps.ForeColor = TransferTheme.SettingsPalette.Secondary;
+                    // Measure after ApplyTokenFont / translation: the
+                    // real wrapped height at the final width and font,
+                    // not the constructor's fixed two lines.
+                    stepsHeight = TextRenderer.MeasureText(
+                        steps.Text, steps.Font, new Size(width, int.MaxValue),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+                }
+
+                int guideHeight = TextRenderer.MeasureText(
+                    guide.Text, guide.Font, new Size(width, int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+                var layout = PairingTextLayoutFor(
+                    keyRowBottom, stepsHeight, guideHeight,
+                    Spacing(UiTokens.Space4), Spacing(6));
+                guide.Visible = layout.ShowGuide;
+                void ApplyBounds()
+                {
+                    if (showSteps)
+                    {
+                        steps.SetBounds(inset, layout.TextTop, width, layout.TextHeight);
+                    }
+                    else
+                    {
+                        guide.SetBounds(inset, layout.TextTop, width, layout.TextHeight);
+                    }
+                }
+
+                ApplyBounds();
+                int deficit = layout.RequiredGroupHeight
                     - groupBoxKeySetup.ClientSize.Height;
                 if (deficit > 0)
                 {
                     // Grow the key group and push the matrix down instead
-                    // of letting the guide overlap the key row or clip
-                    // against the group border.
+                    // of letting the text overlap the key row or clip
+                    // against the group border. Form growth is capped at
+                    // the working area; past that the page scrolls and
+                    // the footer stays on screen.
                     groupBoxKeySetup.Height += deficit;
                     groupBoxMachineMatrix.Top = groupBoxKeySetup.Bottom
                         + Spacing(UiTokens.Space8);
-                    Height += deficit;
+                    int growForm = CappedGrowth(
+                        deficit, Height, SettingsWorkingArea.Height);
+                    Height += growForm;
                     if (formOrgHeight > 0)
                     {
-                        formOrgHeight += deficit;
+                        formOrgHeight += growForm;
                     }
+
+                    // Group resize fired the constructor-side handler,
+                    // which re-pinned the steps to the group bottom.
+                    ApplyBounds();
+                    UpdateMainPageScrollFallback();
                 }
             }
             finally { placingPairingGuide = false; }
@@ -210,6 +421,14 @@ internal partial class FrmMatrix
         }
 
         guide.FontChanged += (_, _) => Place();
+        guide.TextChanged += (_, _) => Place();
+        if (groupBoxKeySetup.Controls["pairingSteps"] is Label stepsLabel)
+        {
+            // Translated steps wrap to a different height; re-measure.
+            stepsLabel.FontChanged += (_, _) => Place();
+            stepsLabel.TextChanged += (_, _) => Place();
+        }
+
         placePairingGuide = Place;
         Place();
     }
@@ -476,12 +695,18 @@ internal partial class FrmMatrix
         // The translated caption can be wider than the old one; re-measure
         // and reposition the File Transfers button for the new language.
         arrangeFileTransfersButton?.Invoke();
+        // Translated key-row captions have different widths; re-run the
+        // whole LabelEnc -> textBoxEnc -> copy -> show -> New Key chain
+        // before placing the guide/steps under it.
+        ArrangeKeyRow();
         // Final settle: token font / translated captions above may have
         // moved the key row after ConfigurePairingGuide first placed it.
         placePairingGuide?.Invoke();
         ArrangeSettingsFooter();
         tabControlSetting.Invalidate();
         EnsureOtherOptionsFits();
+        ClampSettingsToWorkingArea();
+        UpdateMainPageScrollFallback();
     }
 
     private void ApplyTokenFont()
@@ -524,35 +749,224 @@ internal partial class FrmMatrix
         textBoxEnc.BackColor = palette.Canvas;
         textBoxEnc.ForeColor = palette.Text;
         textBoxEnc.BorderStyle = BorderStyle.FixedSingle;
-        palette.Style(buttonNewKey);
-        buttonNewKey.Height = TokenButtonHeight(UiTokens.SmallButtonHeight);
-        buttonNewKey.Top = Math.Max(0,
-            textBoxEnc.Top + ((textBoxEnc.Height - buttonNewKey.Height) / 2));
-        UiTokens.ApplyRoundedCorners(buttonNewKey, UiTokens.ButtonRadius);
-        // The 9pt token font widens the auto-sized key-row labels; keep
-        // them clear of the key box and the New Key button.
-        int labelClearance = LogicalToDeviceUnits(UiTokens.Space8);
-        if (LabelEnc.Right + labelClearance > textBoxEnc.Left)
+        ArrangeKeyRow();
+    }
+
+    // Spacing scaled by whichever signal is larger: real DPI or font
+    // height (large-text scaling without a DPI change). Same rule the
+    // pairing guide uses, shared by the key row.
+    private int ScaledSpacing(int logical) => Math.Max(
+        LogicalToDeviceUnits(logical),
+        (int)Math.Ceiling(logical * Font.Height / 16.0));
+
+    internal static int KeyRowButtonWidth(int textWidth, int padding, int minimum) =>
+        Math.Max(minimum, textWidth + padding);
+
+    // Pure chain layout for the key row, left to right:
+    // LabelEnc -> textBoxEnc -> copyKeyButton -> checkBoxShowKey ->
+    // buttonNewKey, one scaled gap between neighbours, New Key flush
+    // to the right inset. The text box takes the slack; RequiredWidth
+    // is the group width at which it still gets its minimum, so the
+    // caller can grow the window instead of overlapping neighbours
+    // (the old code placed Show text without accounting for the copy
+    // button at all, and the two overlapped).
+    internal readonly record struct KeyRowLayoutResult(
+        int LabelLeft, int TextBoxLeft, int TextBoxWidth,
+        int CopyLeft, int ShowLeft, int NewKeyLeft, int RequiredWidth);
+
+    internal static KeyRowLayoutResult KeyRowLayout(
+        int clientWidth, int inset, int gap, int labelWidth,
+        int copyWidth, int showWidth, int newKeyWidth, int minTextBoxWidth)
+    {
+        int required = inset + labelWidth + gap + minTextBoxWidth + gap
+            + copyWidth + gap + showWidth + gap + newKeyWidth + inset;
+        int newKeyLeft = clientWidth - inset - newKeyWidth;
+        int showLeft = newKeyLeft - gap - showWidth;
+        int copyLeft = showLeft - gap - copyWidth;
+        int textBoxLeft = inset + labelWidth + gap;
+        int textBoxWidth = Math.Max(1, copyLeft - gap - textBoxLeft);
+        return new KeyRowLayoutResult(
+            inset, textBoxLeft, textBoxWidth, copyLeft, showLeft,
+            newKeyLeft, required);
+    }
+
+    private bool keyRowStyled;
+
+    // Token styling + chain placement for the whole key row, including
+    // copyKeyButton (created in frmMatrix.cs with visual-style defaults
+    // that ignored the palette, radius and button-height tokens).
+    // Re-run on language change: translated captions change widths.
+    private void ArrangeKeyRow()
+    {
+        if (arrangingKeyRow || IsDisposed)
         {
-            int shift = LabelEnc.Right + labelClearance - textBoxEnc.Left;
-            textBoxEnc.Left += shift;
-            textBoxEnc.Width = Math.Max(1, textBoxEnc.Width - shift);
+            return;
         }
 
-        checkBoxShowKey.Left = Math.Max(textBoxEnc.Right + labelClearance,
-            buttonNewKey.Left - checkBoxShowKey.Width - labelClearance);
-        checkBoxShowKey.Top = textBoxEnc.Top
-            + Math.Max(0, (textBoxEnc.Height - checkBoxShowKey.Height) / 2);
+        arrangingKeyRow = true;
+        try
+        {
+            var palette = TransferTheme.SettingsPalette;
+            if (!keyRowStyled)
+            {
+                palette.Style(buttonNewKey);
+                UiTokens.ApplyRoundedCorners(buttonNewKey, UiTokens.ButtonRadius);
+                if (copyKeyButton != null)
+                {
+                    palette.Style(copyKeyButton);
+                    UiTokens.ApplyRoundedCorners(copyKeyButton, UiTokens.ButtonRadius);
+                }
+
+                keyRowStyled = true;
+            }
+
+            int buttonHeight = TokenButtonHeight(UiTokens.SmallButtonHeight);
+            int buttonTop = Math.Max(0,
+                textBoxEnc.Top + ((textBoxEnc.Height - buttonHeight) / 2));
+            int padding = ScaledSpacing(24);
+            int MeasureButton(string text, Font font) => TextRenderer.MeasureText(
+                text, font, Size.Empty, TextFormatFlags.NoPrefix).Width;
+            int newKeyWidth = KeyRowButtonWidth(
+                MeasureButton(buttonNewKey.Text, buttonNewKey.Font),
+                padding, ScaledSpacing(84));
+            int copyWidth = 0;
+            if (copyKeyButton != null)
+            {
+                // Size for the wider of the two captions so the
+                // "Copied!" feedback never clips or shifts the row.
+                int copyText = Math.Max(
+                    MeasureButton(UiLanguage.Text("Copy key"), copyKeyButton.Font),
+                    MeasureButton(UiLanguage.Text("Copied!"), copyKeyButton.Font));
+                copyWidth = KeyRowButtonWidth(copyText, padding, ScaledSpacing(74));
+            }
+
+            int inset = ScaledSpacing(UiTokens.Space8);
+            int gap = ScaledSpacing(UiTokens.Space8);
+            int minTextBoxWidth = ScaledSpacing(140);
+            var layout = KeyRowLayout(
+                groupBoxKeySetup.ClientSize.Width, inset, gap, LabelEnc.Width,
+                copyWidth, checkBoxShowKey.Width, newKeyWidth, minTextBoxWidth);
+            if (layout.RequiredWidth > groupBoxKeySetup.ClientSize.Width)
+            {
+                // Grow the groups (and the form, capped at the working
+                // area) rather than squeeze the key box or overlap the
+                // chain; past the cap the page scrolls horizontally.
+                int delta = layout.RequiredWidth - groupBoxKeySetup.ClientSize.Width;
+                groupBoxKeySetup.Width += delta;
+                groupBoxMachineMatrix.Width += delta;
+                Width += CappedGrowth(delta, Width, SettingsWorkingArea.Width);
+                layout = KeyRowLayout(
+                    groupBoxKeySetup.ClientSize.Width, inset, gap, LabelEnc.Width,
+                    copyWidth, checkBoxShowKey.Width, newKeyWidth, minTextBoxWidth);
+                UpdateMainPageScrollFallback();
+            }
+
+            LabelEnc.Left = layout.LabelLeft;
+            LabelEnc.Top = textBoxEnc.Top
+                + Math.Max(0, (textBoxEnc.Height - LabelEnc.Height) / 2);
+            textBoxEnc.Left = layout.TextBoxLeft;
+            textBoxEnc.Width = layout.TextBoxWidth;
+            if (copyKeyButton != null)
+            {
+                copyKeyButton.SetBounds(layout.CopyLeft, buttonTop, copyWidth, buttonHeight);
+                // Tab order follows the visual chain.
+                copyKeyButton.TabIndex = textBoxEnc.TabIndex + 1;
+                checkBoxShowKey.TabIndex = copyKeyButton.TabIndex + 1;
+            }
+
+            checkBoxShowKey.Left = layout.ShowLeft;
+            checkBoxShowKey.Top = textBoxEnc.Top
+                + Math.Max(0, (textBoxEnc.Height - checkBoxShowKey.Height) / 2);
+            buttonNewKey.SetBounds(layout.NewKeyLeft, buttonTop, newKeyWidth, buttonHeight);
+        }
+        finally { arrangingKeyRow = false; }
     }
 
     // Selected tab gets an accent underline instead of the flat-button
-    // pressed look. OwnerDrawFixed only: tab rectangles, keyboard
-    // navigation and mnemonics stay with the native control.
+    // pressed look; the hovered tab lifts to the tint. OwnerDrawFixed
+    // only: tab rectangles and arrow-key navigation stay native.
+    // TabControl has no native tab mnemonics (an & in TabPage.Text is
+    // inert and would break translation lookup), so Alt+1..Alt+9
+    // selects a tab directly and the digit hint is drawn, underlined,
+    // while keyboard cues are shown - the same moment Windows reveals
+    // every other mnemonic underline.
+    internal static int TabIndexForMnemonicKey(Keys keyData, int tabCount)
+    {
+        if ((keyData & Keys.Alt) == 0 || (keyData & (Keys.Control | Keys.Shift)) != 0)
+        {
+            return -1;
+        }
+
+        int code = (int)(keyData & Keys.KeyCode);
+        int digit = code switch
+        {
+            >= (int)Keys.D1 and <= (int)Keys.D9 => code - (int)Keys.D1,
+            >= (int)Keys.NumPad1 and <= (int)Keys.NumPad9 => code - (int)Keys.NumPad1,
+            _ => -1,
+        };
+        return digit >= 0 && digit < tabCount ? digit : -1;
+    }
+
+    internal static int TabHoverIndex(Rectangle[] tabRects, Point location)
+    {
+        for (int i = 0; i < tabRects.Length; i++)
+        {
+            if (tabRects[i].Contains(location))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
     private void ConfigureTabStrip()
     {
         tabControlSetting.DrawMode = TabDrawMode.OwnerDrawFixed;
         tabControlSetting.DrawItem += DrawSettingsTab;
         tabControlSetting.SelectedIndexChanged += (_, _) => tabControlSetting.Invalidate();
+        tabControlSetting.MouseMove += (_, e) =>
+        {
+            if (!tabControlSetting.IsHandleCreated)
+            {
+                return;
+            }
+
+            var rects = new Rectangle[tabControlSetting.TabCount];
+            for (int i = 0; i < rects.Length; i++)
+            {
+                rects[i] = tabControlSetting.GetTabRect(i);
+            }
+
+            int hovered = TabHoverIndex(rects, e.Location);
+            if (hovered != hoveredTabIndex)
+            {
+                hoveredTabIndex = hovered;
+                tabControlSetting.Invalidate();
+            }
+        };
+        tabControlSetting.MouseLeave += (_, _) =>
+        {
+            if (hoveredTabIndex != -1)
+            {
+                hoveredTabIndex = -1;
+                tabControlSetting.Invalidate();
+            }
+        };
+        KeyPreview = true;
+        KeyDown += (_, e) =>
+        {
+            int index = TabIndexForMnemonicKey(e.KeyData, tabControlSetting.TabCount);
+            if (index >= 0)
+            {
+                tabControlSetting.SelectedIndex = index;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        };
+        // Alt reveals keyboard cues; repaint so the digit hints appear
+        // and disappear with the other mnemonic underlines.
+        ChangeUICues += (_, _) => tabControlSetting.Invalidate();
     }
 
     private void DrawSettingsTab(object sender, DrawItemEventArgs e)
@@ -564,19 +978,48 @@ internal partial class FrmMatrix
 
         var palette = TransferTheme.SettingsPalette;
         bool selected = e.Index == tabControlSetting.SelectedIndex;
-        using (var background = new SolidBrush(selected ? palette.Canvas : palette.Surface))
+        bool hovered = e.Index == hoveredTabIndex;
+        Color back = selected ? palette.Canvas
+            : hovered ? palette.TabHoverBack : palette.Surface;
+        Color fore = selected || hovered ? palette.TabHoverText : palette.Secondary;
+        if (palette.Contrast)
+        {
+            back = selected || hovered ? SystemColors.Highlight : SystemColors.Window;
+            fore = selected || hovered ? SystemColors.HighlightText : SystemColors.WindowText;
+        }
+
+        using (var background = new SolidBrush(back))
         {
             e.Graphics.FillRectangle(background, e.Bounds);
         }
 
+        string text = tabControlSetting.TabPages[e.Index].Text;
+        // Mnemonic hint only while keyboard cues show, and only when it
+        // fits beside the caption without ellipsizing either.
+        string hint = ShowKeyboardCues && e.Index < 9 ? " &" + (e.Index + 1) : null;
+        if (hint != null)
+        {
+            int needed = TextRenderer.MeasureText(
+                text + hint.Replace("&", string.Empty), tabControlSetting.Font).Width
+                + LogicalToDeviceUnits(UiTokens.Space8);
+            if (needed > e.Bounds.Width)
+            {
+                hint = null;
+            }
+        }
+
+        // NoPrefix for the caption itself (translated tab names carry
+        // no mnemonic marker); the hint is drawn with its prefix so
+        // the digit is underlined like a real access key.
         TextRenderer.DrawText(
             e.Graphics,
-            tabControlSetting.TabPages[e.Index].Text,
+            hint == null ? text : text + hint,
             tabControlSetting.Font,
             e.Bounds,
-            selected ? palette.Text : palette.Secondary,
+            fore,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
-                | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                | (hint == null ? TextFormatFlags.NoPrefix : default)
+                | TextFormatFlags.EndEllipsis);
         if (selected)
         {
             int thickness = Math.Max(2, LogicalToDeviceUnits(2));
@@ -663,14 +1106,20 @@ internal partial class FrmMatrix
             {
                 int maxBottom = tabPageMain.ClientSize.Height
                     - LogicalToDeviceUnits(UiTokens.Space8);
-                if (groupBoxMachineMatrix.Bottom > maxBottom)
+                if (groupBoxMachineMatrix.Bottom > maxBottom
+                    && !SettingsHeightAtWorkingAreaLimit)
                 {
                     groupBoxMachineMatrix.Height = Math.Max(1,
                         maxBottom - groupBoxMachineMatrix.Top);
                 }
 
+                // At the working-area limit the matrix keeps its
+                // measured height and the page scrolls to it instead of
+                // squeezing the tiles; the footer itself is docked, so
+                // clamping the form already keeps it on screen.
                 checkBoxTwoRow.Top = Math.Max(0, groupBoxMachineMatrix.Height
                     - checkBoxTwoRow.Height - LogicalToDeviceUnits(UiTokens.Space8));
+                UpdateMainPageScrollFallback();
             }
         }
         finally { arrangingFooter = false; }
@@ -714,17 +1163,18 @@ internal partial class FrmMatrix
     // the bar, right-aligned, and never wider than the space right of the
     // selector (so it cannot overlap the selector or stretch the window).
     internal static Rectangle FileTransfersButtonBounds(
-        int clientWidth, Rectangle languageBar, int selectorRight, int selectorHeight, Size textSize, int gap,
-        int minLeft = 0)
+        int clientWidth, Rectangle languageBar, int selectorRight, int selectorHeight, Size textSize, int gap)
     {
         int height = Math.Max(1, Math.Min(selectorHeight, languageBar.Height));
         int top = languageBar.Top + Math.Max(0, (languageBar.Height - height) / 2);
         int desiredWidth = textSize.Width + gap * 3;
-        // minLeft is the tab strip's right edge (+ clearance): at 200%
-        // text scaling the six tabs reach almost to the right margin,
-        // and a full-width button would touch the last tab. Capping the
-        // width moves the left edge right instead of overlapping.
-        int available = clientWidth - gap - Math.Max(selectorRight + gap, minLeft);
+        // No tab-strip constraint: the button lives in the language bar
+        // (Dock Top) and the tab strip is the next row down inside the
+        // Dock Fill tab control, so the two are vertically disjoint at
+        // every scale. The old minLeft = tabStripRight + 2 cap squeezed
+        // the button at 200% - where the six tabs nearly reach the
+        // right margin - even though it could never touch a tab.
+        int available = clientWidth - gap - (selectorRight + gap);
         int width = Math.Max(1, Math.Min(desiredWidth, available));
         return new Rectangle(clientWidth - gap - width, top, width, height);
     }
@@ -757,18 +1207,8 @@ internal partial class FrmMatrix
                 var text = TextRenderer.MeasureText(transfers.Text, transfers.Font);
                 // Selector bounds are panel-relative; convert to form space.
                 int selectorRight = languagePanel.Left + languageSelector.Right;
-                int tabStripRight = 0;
-                if (tabs.IsHandleCreated)
-                {
-                    for (int i = 0; i < tabs.TabCount; i++)
-                    {
-                        tabStripRight = Math.Max(tabStripRight, tabs.Left + tabs.GetTabRect(i).Right);
-                    }
-                }
-
                 transfers.Bounds = FileTransfersButtonBounds(
-                    ClientSize.Width, languagePanel.Bounds, selectorRight, languageSelector.Height, text, gap,
-                    minLeft: tabStripRight + 2);
+                    ClientSize.Width, languagePanel.Bounds, selectorRight, languageSelector.Height, text, gap);
             }
             finally { arranging = false; }
         }
@@ -823,8 +1263,12 @@ internal partial class FrmMatrix
         try
         {
             matrixOneRow = !checkBoxTwoRow.Checked;
-            Height = matrixOneRow ? formOrgHeight : formOrgHeight + 60;
+            Height = matrixOneRow ? formOrgHeight : formOrgHeight + ScaledSpacing(60);
+            // Two rows at 200% can exceed the working area; clamp and
+            // let the page scroll instead of losing the footer.
+            ClampSettingsToWorkingArea();
             LayoutPortableMachineTiles();
+            UpdateMainPageScrollFallback();
         }
         finally
         {
@@ -891,9 +1335,31 @@ internal partial class FrmMatrix
             int requiredHeight = minimumTileHeight * rows + rowGap * (rows - 1);
             if (availableHeight < requiredHeight)
             {
-                Height += requiredHeight - availableHeight;
+                int deficit = requiredHeight - availableHeight;
+                // Grow the form only up to the working area; any
+                // remainder extends the matrix group and the tab page
+                // scrolls to it, keeping the footer on screen.
+                int growForm = CappedGrowth(deficit, Height, SettingsWorkingArea.Height);
+                if (growForm > 0)
+                {
+                    Height += growForm;
+                    if (formOrgHeight > 0)
+                    {
+                        formOrgHeight += growForm;
+                    }
+                }
+
                 contentBottom = checkBoxTwoRow.Top - rowGap;
                 availableHeight = Math.Max(1, contentBottom - contentTop);
+                if (availableHeight < requiredHeight)
+                {
+                    int extend = requiredHeight - availableHeight;
+                    groupBoxMachineMatrix.Height += extend;
+                    checkBoxTwoRow.Top += extend;
+                    contentBottom = checkBoxTwoRow.Top - rowGap;
+                    availableHeight = Math.Max(1, contentBottom - contentTop);
+                    UpdateMainPageScrollFallback();
+                }
             }
             int maximumTileHeight = rows == 1
                 ? availableHeight

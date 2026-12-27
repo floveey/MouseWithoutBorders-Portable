@@ -1,6 +1,7 @@
 // Copyright (c) Mouse Without Borders Portable contributors
 // Licensed under the MIT license.
 
+using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using MouseWithoutBorders.Class;
 
@@ -97,5 +98,154 @@ public sealed class UiGroupCTests
 
         Assert.AreEqual("\u542F\u7528 PC1", UiLanguage.Format("Enable {0}", "PC1"));
         Assert.AreEqual("PC1\uFF1A\u5DF2\u8FDE\u63A5", UiLanguage.Format("{0}: {1}", "PC1", "\u5DF2\u8FDE\u63A5"));
+    }
+
+    // Item 9: a cancelled close (user picks "keep editing") must leave
+    // the close button usable and must not unregister the still-open
+    // settings window, or the next tray click opens a second one.
+    [TestMethod]
+    public void CancelledCloseReenablesButtonAndKeepsRegistration()
+    {
+        Assert.IsTrue(FrmMatrix.CloseWasCancelled(formDisposed: false));
+        Assert.IsFalse(FrmMatrix.CloseWasCancelled(formDisposed: true));
+
+        var registered = new object();
+        Assert.IsTrue(FrmMatrix.ShouldClearMatrixForm(registered, registered));
+        Assert.IsFalse(FrmMatrix.ShouldClearMatrixForm(registered, new object()));
+        Assert.IsFalse(FrmMatrix.ShouldClearMatrixForm(null, registered));
+    }
+
+    // Item 10: the key-mismatch warning repeats while the mismatch
+    // persists (no one-shot latch) and re-arms once it clears.
+    [TestMethod]
+    public void KeyMismatchReminderRepeatsAndRearms()
+    {
+        var reminder = new FrmScreen.KeyMismatchReminder();
+        Assert.IsFalse(reminder.ShouldNotify(keyMismatch: false, nowMilliseconds: 0));
+        Assert.IsTrue(reminder.ShouldNotify(keyMismatch: true, nowMilliseconds: 0));
+        Assert.IsFalse(reminder.ShouldNotify(keyMismatch: true, nowMilliseconds: 60_000));
+        Assert.IsTrue(reminder.ShouldNotify(
+            keyMismatch: true,
+            nowMilliseconds: FrmScreen.KeyMismatchReminder.RepeatIntervalMilliseconds));
+        Assert.IsFalse(reminder.ShouldNotify(keyMismatch: false, nowMilliseconds: 400_000));
+        Assert.IsTrue(reminder.ShouldNotify(keyMismatch: true, nowMilliseconds: 400_001));
+    }
+
+    [TestMethod]
+    public void TrayTextDistinguishesKeyMismatchWithinShellLimit()
+    {
+        UiLanguage.SetLanguage(UiLanguage.Chinese);
+        string marked = FrmScreen.TrayTextWithKeyMismatch("Mouse Without Borders", keyMismatch: true);
+        StringAssert.EndsWith(marked, "\u25CF \u5BC6\u94A5\u4E0D\u5339\u914D");
+        // Idempotent, and switching language replaces the marker.
+        Assert.AreEqual(marked, FrmScreen.TrayTextWithKeyMismatch(marked, keyMismatch: true));
+        UiLanguage.SetLanguage(UiLanguage.English);
+        StringAssert.EndsWith(
+            FrmScreen.TrayTextWithKeyMismatch(marked, keyMismatch: true), "\u25CF Key mismatch");
+        Assert.AreEqual("Mouse Without Borders",
+            FrmScreen.TrayTextWithKeyMismatch(marked, keyMismatch: false));
+
+        string longText = new('W', 200);
+        Assert.IsTrue(FrmScreen.TrayTextWithKeyMismatch(longText, keyMismatch: true).Length <= 127);
+    }
+
+    [TestMethod]
+    public void ForcedNotificationsKeepTheirDisplayTime()
+    {
+        Assert.AreEqual(20000, FrmScreen.ClampNotificationTimeout(forceShow: true, 20000));
+        Assert.AreEqual(30000, FrmScreen.ClampNotificationTimeout(forceShow: true, 60000));
+        Assert.AreEqual(5000, FrmScreen.ClampNotificationTimeout(forceShow: false, 20000));
+        Assert.AreEqual(1000, FrmScreen.ClampNotificationTimeout(forceShow: true, 10));
+    }
+
+    // G-P3: one attribution everywhere - floveey maintains, aeae1 is
+    // credited for the portable fork it builds on.
+    [TestMethod]
+    public void AboutCreditNamesFloveeyMaintainer()
+    {
+        UiLanguage.SetLanguage(UiLanguage.English);
+        string english = FrmAbout.PortableForkCredit();
+        StringAssert.Contains(english, "maintained by floveey");
+        StringAssert.Contains(english, "portable fork by aeae1");
+        Assert.IsFalse(english.Contains("maintained by aeae1"));
+
+        UiLanguage.SetLanguage(UiLanguage.Chinese);
+        string chinese = FrmAbout.PortableForkCredit();
+        StringAssert.Contains(chinese, "floveey");
+        StringAssert.Contains(chinese, "aeae1");
+        Assert.AreNotEqual(english, chinese);
+    }
+
+    // IP mappings: only a local edit counts as dirty; a stale editor
+    // (setting changed remotely, editor untouched) is not an edit and
+    // must not be saved back over the newer setting.
+    [TestMethod]
+    public void IpMappingsDirtyOnlyForLocalEdits()
+    {
+        Assert.IsFalse(FrmMatrix.IpMappingsEdited("PC1 10.0.0.2", "PC1 10.0.0.2", editorEnabled: true));
+        Assert.IsTrue(FrmMatrix.IpMappingsEdited("PC1 10.0.0.2", "PC1 10.0.0.3", editorEnabled: true));
+        Assert.IsFalse(FrmMatrix.IpMappingsEdited("PC1 10.0.0.2", "PC1 10.0.0.3", editorEnabled: false));
+        Assert.IsFalse(FrmMatrix.IpMappingsEdited(null, null, editorEnabled: true));
+        Assert.IsTrue(FrmMatrix.IpMappingsEdited(null, "PC1 10.0.0.2", editorEnabled: true));
+    }
+
+    // A remote layout change must not overwrite unapplied local edits.
+    [TestMethod]
+    public void RemoteTilesDoNotOverwriteUnsavedEdits()
+    {
+        var local = new[] { (true, "LOCAL-PC", true), (true, "OFFICE", false) };
+        var remote = new[] { (true, "OFFICE", false), (false, string.Empty, false) };
+        CollectionAssert.AreEqual(local,
+            FrmMatrix.MergeRemoteTiles(local, remote, preserveLocalEdits: true));
+        CollectionAssert.AreEqual(remote,
+            FrmMatrix.MergeRemoteTiles(local, remote, preserveLocalEdits: false));
+        CollectionAssert.AreEqual(remote,
+            FrmMatrix.MergeRemoteTiles(null, remote, preserveLocalEdits: true));
+    }
+
+    // Screen-reader names follow the selected language.
+    [TestMethod]
+    public void AccessibleNamesFollowLanguage()
+    {
+        UiLanguage.SetLanguage(UiLanguage.Chinese);
+        string[] chinese = FrmMatrix.AccessibleNames();
+        Assert.IsTrue(chinese.All(name => !string.IsNullOrWhiteSpace(name)));
+        Assert.AreEqual("\u5B89\u5168\u5BC6\u94A5", chinese[0]);
+
+        UiLanguage.SetLanguage(UiLanguage.English);
+        CollectionAssert.AreEqual(
+            new[] { "Security key", "Machine name to IP address mappings", "Copy security key" },
+            FrmMatrix.AccessibleNames());
+    }
+
+    // Translation entry points: whole-path and prefix concatenations
+    // became Format templates, so they translate with their argument.
+    [TestMethod]
+    public void FormattedMessagesTranslateWithTheirArguments()
+    {
+        UiLanguage.SetLanguage(UiLanguage.Chinese);
+        StringAssert.Contains(
+            UiLanguage.Format("Dump file created: {0} and placed in the Clipboard.", @"C:\logs\MagicMouse.log"),
+            @"C:\logs\MagicMouse.log");
+        Assert.AreNotEqual(
+            "Dump file created: C:\\logs\\MagicMouse.log and placed in the Clipboard.",
+            UiLanguage.Format("Dump file created: {0} and placed in the Clipboard.", @"C:\logs\MagicMouse.log"));
+        foreach (string template in new[]
+        {
+            "MWB could not finish cleanup. {0}",
+            "Transfer recovery could not be loaded: {0}",
+            "The new key could not be saved. The previous key remains active.\r\n\r\n{0}",
+            "The dump file could not be created. Details were written to the log.\r\n\r\n{0}",
+            "You have unsaved changes to the security key, computer layout or IP address mappings.\r\n\r\nYes: apply them now.\r\nNo: discard them and close.\r\nCancel: keep editing.",
+        })
+        {
+            Assert.AreNotEqual(template, UiLanguage.Text(template), template);
+        }
+
+        // Service status: enabled-but-not-running says so in Chinese
+        // instead of only describing when it would start.
+        StringAssert.Contains(
+            UiLanguage.Text("Service mode is on. The service starts with Windows and when this app starts."),
+            "\u672A\u8FD0\u884C");
     }
 }

@@ -223,6 +223,42 @@ internal static partial class Clipboard
     internal static bool InlineClipboardTooLarge(long bufferedBytes) =>
         bufferedBytes > MaxInlineClipboardBytes;
 
+    // Recursion guard: interleaved non-clipboard packages are dispatched
+    // from inside the inline receive loop (Receiver.ProcessPackage), so a
+    // nested ClipboardText/Image start would re-enter this method on the
+    // same thread, resetting the total deadline and the size cap each
+    // time and growing the stack without bound. One level is the whole
+    // protocol: continuation frames are consumed by the loop itself, a
+    // second start frame before ClipboardDataEnd is a protocol violation.
+    internal const int MaxInlineClipboardDepth = 1;
+
+    [ThreadStatic]
+    private static int inlineClipboardDepth;
+
+    internal static int CurrentInlineClipboardDepth => inlineClipboardDepth;
+
+    internal static bool InlineDepthExceeded(int depth) =>
+        depth >= MaxInlineClipboardDepth;
+
+    internal static bool TryEnterInlineClipboard()
+    {
+        if (InlineDepthExceeded(inlineClipboardDepth))
+        {
+            return false;
+        }
+
+        inlineClipboardDepth++;
+        return true;
+    }
+
+    internal static void ExitInlineClipboard()
+    {
+        if (inlineClipboardDepth > 0)
+        {
+            inlineClipboardDepth--;
+        }
+    }
+
     // Abandoning a half-read inline message leaves the decrypted stream at
     // an unknown frame boundary, so the connection cannot be reused: close
     // it and let the normal reconnect path rebuild it instead of resuming
@@ -237,8 +273,17 @@ internal static partial class Clipboard
 
     internal static void ReceiveClipboardDataUsingTCP(DATA data, bool image, TcpSk tcp)
     {
+        if (!TryEnterInlineClipboard())
+        {
+            // Nested inline clipboard start: abort the connection rather
+            // than recurse (see MaxInlineClipboardDepth). The throw is
+            // caught by the outer receive, which owns the stream state.
+            AbortInlineClipboard(tcp, "Nested inline clipboard data received.");
+        }
+
         int previousReceiveTimeout = 0;
         bool timeoutArmed = false;
+        SocketDeadlineWatchdog deadlineWatchdog = null;
         try
         {
             if (Common.Sk == null || Common.RunOnLogonDesktop || Common.RunOnScrSaverDesktop)
@@ -251,6 +296,15 @@ internal static partial class Clipboard
             int dataStart = Package.PACKAGE_SIZE_EX - DATA_SIZE;
             if (accept) m.Write(data.Bytes, dataStart, DATA_SIZE);
             long deadline = Environment.TickCount64 + InlineClipboardTotalTimeoutMilliseconds;
+
+            // Absolute total deadline: the per-frame receive timeout alone
+            // does not stop a peer trickling bytes inside one frame (each
+            // sub-read gets a fresh idle window). The watchdog closes the
+            // socket at the deadline whatever the peer is doing.
+            if (tcp?.BackingSocket != null)
+            {
+                deadlineWatchdog = SocketDeadlineWatchdog.Arm(tcp.BackingSocket, deadline);
+            }
 
             bool done = false;
             bool complete = false;
@@ -345,6 +399,8 @@ internal static partial class Clipboard
         }
         finally
         {
+            deadlineWatchdog?.Dispose();
+            ExitInlineClipboard();
             if (timeoutArmed)
             {
                 try { tcp.BackingSocket.ReceiveTimeout = previousReceiveTimeout; }
@@ -555,7 +611,17 @@ internal static partial class Clipboard
             int rv;
             long receivedCount = 0;
 
-            if ((rv = deStream.ReadEx(header, 0, header.Length)) < header.Length)
+            // The header is one fixed-size frame: bound it absolutely so a
+            // trickling peer cannot hold the single clipboard-receive gate
+            // forever. The payload that follows keeps its idle timeouts
+            // (a large legitimate file may take far longer in total).
+            using (SocketDeadlineWatchdog.Arm(
+                s, Environment.TickCount64 + ClipboardFrameDeadlineMilliseconds))
+            {
+                rv = deStream.ReadEx(header, 0, header.Length);
+            }
+
+            if (rv < header.Length)
             {
                 Logger.Log("Reading header failed: " + rv.ToString(CultureInfo.CurrentCulture));
                 Common.SetToggleIcon(new int[Common.TOGGLE_ICONS_SIZE]
@@ -929,15 +995,38 @@ internal static partial class Clipboard
         return bytesReceived;
     }
 
-    internal static bool ShakeHand(ref string remoteName, Socket s, out Stream enStream, out Stream deStream, ref bool clientPushData, ref ClipboardPostAction postAction)
+    // Absolute bound for one clipboard frame/handshake phase. The socket
+    // idle timeouts alone let a peer trickle a byte per window forever.
+    internal const long ClipboardFrameDeadlineMilliseconds = 30_000;
+
+    internal static bool ShakeHand(ref string remoteName, Socket s, out Stream enStream, out Stream deStream, ref bool clientPushData, ref ClipboardPostAction postAction) =>
+        ShakeHand(
+            ref remoteName, s, out enStream, out deStream,
+            ref clientPushData, ref postAction, out _);
+
+    // noTrustedMainConnection distinguishes "the header decrypted with
+    // the shared key and named a machine, but no trusted main connection
+    // to it is active" (a key holder arriving while the main socket
+    // reconnects -- not a guessing attempt, see
+    // UnauthenticatedFailureKind.ClipboardNoTrustedMainConnection) from
+    // every other handshake failure.
+    internal static bool ShakeHand(ref string remoteName, Socket s, out Stream enStream, out Stream deStream, ref bool clientPushData, ref ClipboardPostAction postAction, out bool noTrustedMainConnection)
     {
-        const int CLIPBOARD_HANDSHAKE_TIMEOUT = 30;
-        s.ReceiveTimeout = s.SendTimeout = CLIPBOARD_HANDSHAKE_TIMEOUT * 1000;
+        noTrustedMainConnection = false;
+        long deadlineTick = Environment.TickCount64 + ClipboardFrameDeadlineMilliseconds;
+        s.ReceiveTimeout = s.SendTimeout = (int)ClipboardFrameDeadlineMilliseconds;
         s.NoDelay = true;
         s.SendBufferSize = s.ReceiveBufferSize = 1024000;
 
         bool handShaken = false;
+        int handshakeDone = 0;
         enStream = deStream = null;
+
+        // Closes the socket at the absolute deadline unless the handshake
+        // completed; disposed on return so the transfer that follows is
+        // not cut off.
+        using SocketDeadlineWatchdog handshakeWatchdog = SocketDeadlineWatchdog.Arm(
+            s, deadlineTick, () => Volatile.Read(ref handshakeDone) == 0);
 
         try
         {
@@ -960,6 +1049,18 @@ internal static partial class Clipboard
             Logger.LogDebug($"{nameof(ShakeHand)}: Sent: clientPush={clientPushData}, postAction={postAction}.");
 
             deStream = Encryption.GetDecryptedStream(ns);
+
+            // Remaining-budget timeouts for the read phase; the watchdog
+            // above enforces the absolute deadline inside the frame.
+            long remaining = SocketDeadlineWatchdog.RemainingMilliseconds(
+                deadlineTick, Environment.TickCount64);
+            if (remaining <= 0)
+            {
+                throw new IOException("Clipboard handshake timed out.");
+            }
+
+            s.ReceiveTimeout = s.SendTimeout = (int)Math.Min(
+                ClipboardFrameDeadlineMilliseconds, remaining);
             Common.SendOrReceiveARandomDataBlockPerInitialIV(deStream, false);
 
             Logger.LogDebug($"{nameof(ShakeHand)}: Reading header package.");
@@ -982,10 +1083,12 @@ internal static partial class Clipboard
                         clientPushData = package.Type == PackageType.ClipboardPush;
                         postAction = package.PostAction;
                         handShaken = true;
+                        Volatile.Write(ref handshakeDone, 1);
                         Logger.LogDebug($"{nameof(ShakeHand)}: Received: clientPush={clientPushData}, postAction={postAction}.");
                     }
                     else
                     {
+                        noTrustedMainConnection = true;
                         Logger.LogDebug($"{nameof(ShakeHand)}: No active connection to the machine: {name}.");
                     }
                 }

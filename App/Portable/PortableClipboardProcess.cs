@@ -38,19 +38,57 @@ internal static class PortableClipboardProcess
     internal const long PipeConnectGraceMilliseconds = 20000;
     internal const long PipeReconnectGraceMilliseconds = 10000;
 
+    // The helper heartbeats from its UI thread every few seconds; a
+    // connected pipe whose heartbeat is older than this is a hung helper,
+    // not a healthy one.
+    internal const long PipeHeartbeatTimeoutMilliseconds = 20000;
+
     internal static bool IsPipeStale(
         bool childAlive,
         long childStartedTick,
         bool pipeConnected,
         long pipeDisconnectedTick,
+        long nowTick) =>
+        // No heartbeat information: treat it as fresh so this overload
+        // keeps its original connected/disconnected semantics.
+        IsPipeStale(
+            childAlive, childStartedTick, pipeConnected,
+            pipeDisconnectedTick, pipeHeartbeatTick: nowTick, nowTick);
+
+    internal static bool IsPipeStale(
+        bool childAlive,
+        long childStartedTick,
+        bool pipeConnected,
+        long pipeDisconnectedTick,
+        long pipeHeartbeatTick,
         long nowTick)
     {
-        if (!childAlive || pipeConnected)
+        if (!childAlive)
         {
             return false;
         }
 
-        if (pipeDisconnectedTick > 0)
+        if (pipeConnected)
+        {
+            // Only a heartbeat stamped by this child counts. One left over
+            // from a previous child (before this launch) must not make the
+            // new child look hung; without a heartbeat from this child yet,
+            // the connect grace from launch applies.
+            if (pipeHeartbeatTick > 0 && pipeHeartbeatTick >= childStartedTick)
+            {
+                return nowTick - pipeHeartbeatTick >= PipeHeartbeatTimeoutMilliseconds;
+            }
+
+            return childStartedTick > 0
+                && nowTick - childStartedTick >= PipeConnectGraceMilliseconds;
+        }
+
+        // The reconnect grace only applies to a disconnect that happened
+        // during this child's lifetime. A disconnect tick from before this
+        // child was launched (the previous helper's death) must not kill
+        // the fresh child immediately -- that was a restart loop: kill at
+        // T+10s, relaunch, instantly stale again from the same old tick.
+        if (pipeDisconnectedTick > 0 && pipeDisconnectedTick >= childStartedTick)
         {
             return nowTick - pipeDisconnectedTick >= PipeReconnectGraceMilliseconds;
         }
@@ -65,7 +103,17 @@ internal static class PortableClipboardProcess
             childStartedTick: started,
             pipeConnected: IpcHelper.PipeConnected,
             pipeDisconnectedTick: IpcHelper.PipeDisconnectedTick,
+            pipeHeartbeatTick: IpcHelper.PipeHeartbeatTick,
             nowTick: now);
+
+    // The stale-helper balloon is throttled: restarts already back off,
+    // and a helper that keeps dying must not pop a balloon every cycle.
+    internal const long StaleTooltipThrottleMilliseconds = 5 * 60_000;
+    private static long lastStaleTooltipTick;
+
+    internal static bool ShouldShowStaleTooltip(long nowTick, long lastShownTick) =>
+        lastShownTick == 0
+        || nowTick - lastShownTick >= StaleTooltipThrottleMilliseconds;
 
     internal static bool NeedsLaunch
     {
@@ -90,10 +138,14 @@ internal static class PortableClipboardProcess
                 // Alive but unreachable over the pipe: terminate and let
                 // the backoff below schedule a fresh helper. Verify the
                 // PID still belongs to the child we launched first.
-                Logger.Log("Clipboard helper is running but its pipe is disconnected; restarting it.");
-                Common.ShowToolTip(
-                    UiLanguage.Text("Clipboard sharing could not start. Mouse Without Borders will retry."),
-                    5000, System.Windows.Forms.ToolTipIcon.Error);
+                Logger.Log("Clipboard helper is running but its pipe is disconnected or its heartbeat is stale; restarting it.");
+                if (ShouldShowStaleTooltip(now, lastStaleTooltipTick))
+                {
+                    lastStaleTooltipTick = now;
+                    Common.ShowToolTip(
+                        UiLanguage.Text("Clipboard sharing could not start. Mouse Without Borders will retry."),
+                        5000, System.Windows.Forms.ToolTipIcon.Error);
+                }
                 long expectedStartTicks = childStartTicks;
                 long actualStartTicks = TryGetStartTicks(child);
                 if (expectedStartTicks <= 0 || actualStartTicks <= 0
@@ -131,6 +183,11 @@ internal static class PortableClipboardProcess
             }
 
             if (now < nextLaunch) return false;
+
+            // Clear the previous child's pipe-health stamps before the new
+            // child exists, so an old disconnect/heartbeat tick cannot be
+            // attributed to it (see IsPipeStale).
+            IpcHelper.ResetPipeHealthForNewChild();
             try
             {
                 if (Common.RunWithNoAdminRight)
@@ -423,7 +480,11 @@ internal static class PortableClipboardProcess
             try
             {
                 child.Refresh();
-                return $"Clipboard helper: {child.PrivateMemorySize64 / 1024 / 1024:N0} MB private, {child.HandleCount} handles, CPU {child.TotalProcessorTime}, pipe {(IpcHelper.PipeConnected ? "connected" : "disconnected")}";
+                long heartbeat = IpcHelper.PipeHeartbeatTick;
+                string heartbeatAge = heartbeat > 0
+                    ? $", heartbeat {Math.Max(0, Environment.TickCount64 - heartbeat) / 1000}s ago"
+                    : string.Empty;
+                return $"Clipboard helper: {child.PrivateMemorySize64 / 1024 / 1024:N0} MB private, {child.HandleCount} handles, CPU {child.TotalProcessorTime}, pipe {(IpcHelper.PipeConnected ? "connected" : "disconnected")}{heartbeatAge}";
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
             {

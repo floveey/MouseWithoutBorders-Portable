@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation
+// Copyright (c) Microsoft Corporation
 // The Microsoft Corporation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -42,6 +42,25 @@ internal enum MonitorDecision
     LaunchInstances,
     WaitAndRetry,
     StopService,
+}
+
+/// <summary>
+/// Steps an install rollback must take to undo a partially applied
+/// install, decided purely from what the install had already changed
+/// (see <c>ServiceHost.PlanInstallRollback</c>).
+/// </summary>
+[Flags]
+internal enum InstallRollbackSteps
+{
+    None = 0,
+    StopService = 1,
+    DeleteService = 2,
+    RestoreRegistration = 4,
+    RestoreDacl = 8,
+    RestoreRegistryMirror = 16,
+    RestoreUseServiceFlag = 32,
+    RevokePrefsGrant = 64,
+    RestartService = 128,
 }
 
 /// <summary>
@@ -126,6 +145,14 @@ internal static class ServiceHost
         public DateTime LaunchedAtUtc;
         public DateTime UnresponsiveSinceUtc;
         public int UnresponsivePolls;
+
+        // Retained process handle, opened while the child was alive. It
+        // keeps the process object (and its real ExitTime) queryable after
+        // the child exits and even after its PID is recycled, so quota
+        // refunds are judged on when the child actually exited, not on
+        // when a later poll happened to notice. Disposed when the child is
+        // pruned, recycled, terminated or the monitor stops.
+        public Process Handle;
     }
 
     // How long the SCM should wait for a stop before considering the service
@@ -139,6 +166,18 @@ internal static class ServiceHost
     // gives up and exits nonzero so the SCM failure actions restart it,
     // instead of limping forever with desktop instances it cannot manage.
     internal const int MaxConsecutiveMonitorFailures = 12;
+
+    // Monitor watchdog: a poll that hangs (a stuck process/WTS/token call)
+    // never increments the failure counter above, so the service would sit
+    // RUNNING with uncovered desktops and the SCM would never restart it.
+    // The monitor stamps a monotonic heartbeat every poll; if it goes stale
+    // for this long while no stop is in progress, the watchdog exits the
+    // service process nonzero so the SCM failure actions restart it (the
+    // desktop instances are then adopted by the new monitor). The bound is
+    // far above the slowest legitimate poll (a missing winlogon costs a
+    // 30 s lookup per desktop) so a slow poll is never mistaken for a hang.
+    internal const long MonitorHeartbeatTimeoutMilliseconds = 180_000;
+    private static long _monitorHeartbeatTickMilliseconds;
 
     private static readonly Dictionary<int, ChildInfo> LaunchedChildren = new();
     private static readonly object LaunchedChildrenLock = new();
@@ -155,6 +194,11 @@ internal static class ServiceHost
     // spacing between attempts so a transient failure is not retried on
     // every 5-second poll.
     private static readonly Dictionary<string, DateTime> LastLaunchAttemptUtc = new(StringComparer.OrdinalIgnoreCase);
+
+    // Consecutive launch failures / short-lived exits per desktop, driving
+    // the relaunch backoff (see RelaunchBackoff). Reset by a child that
+    // lived healthily; guarded by the LaunchAttempts lock.
+    private static readonly Dictionary<string, int> LaunchFailureStreaks = new(StringComparer.OrdinalIgnoreCase);
 
     // Desktops currently covered by an established interactive copy, so the
     // coexistence is logged once per transition instead of every poll.
@@ -518,12 +562,33 @@ internal static class ServiceHost
             IsBackground = true,
             Name = "MouseWithoutBorders service monitor",
         };
+        StampMonitorHeartbeat();
         worker.Start();
 
         ReportStatus(SERVICE_RUNNING);
         Log($"Service started. Executable={Environment.ProcessPath} Prefs={_prefsPath}");
 
-        worker.Join();
+        // Watchdog: a monitor poll that hangs never reaches the
+        // consecutive-failure exit in MonitorLoop, so without this the
+        // service would report RUNNING forever with no coverage and the
+        // SCM would never restart it. Exit the process nonzero instead;
+        // the SCM failure actions restart the service and the new monitor
+        // adopts the (SYSTEM-verified) desktop instances this one leaves
+        // behind. Never fire while a stop is in progress: an intentional
+        // stop that is merely slow must not be turned into a restart.
+        while (!worker.Join(TimeSpan.FromSeconds(5)))
+        {
+            if (ShouldWatchdogExit(
+                    Interlocked.Read(ref _monitorHeartbeatTickMilliseconds),
+                    Environment.TickCount64,
+                    StopEvent.IsSet))
+            {
+                Log("Service monitor heartbeat is stale; the monitor appears "
+                    + "hung. Exiting nonzero so the SCM restarts the service.");
+                Environment.Exit(1);
+            }
+        }
+
         ReportStatus(SERVICE_STOPPED, exitCode: monitorExitCode);
         Log(monitorExitCode == 0
             ? "Service stopped."
@@ -601,6 +666,32 @@ internal static class ServiceHost
     };
 
     /// <summary>
+    /// Watchdog decision (pure for tests, monotonic tick milliseconds so a
+    /// wall-clock change cannot trigger or suppress it): exit nonzero only
+    /// when the monitor heartbeat is older than
+    /// <see cref="MonitorHeartbeatTimeoutMilliseconds"/> and no stop is in
+    /// progress. A heartbeat in the future (tick source anomaly) never
+    /// fires.
+    /// </summary>
+    internal static bool ShouldWatchdogExit(
+        long lastHeartbeatTickMilliseconds, long nowTickMilliseconds, bool stopRequested) =>
+        !stopRequested
+        && lastHeartbeatTickMilliseconds > 0
+        && nowTickMilliseconds - lastHeartbeatTickMilliseconds
+            > MonitorHeartbeatTimeoutMilliseconds;
+
+    /// <summary>
+    /// Sustained poll failures exit nonzero (pure for tests) so the SCM
+    /// failure actions restart the service; a single bad poll never does.
+    /// </summary>
+    internal static bool ShouldExitMonitorAfterFailures(int consecutiveFailures) =>
+        consecutiveFailures >= MaxConsecutiveMonitorFailures;
+
+    private static void StampMonitorHeartbeat() =>
+        Interlocked.Exchange(
+            ref _monitorHeartbeatTickMilliseconds, Environment.TickCount64);
+
+    /// <summary>
     /// The monitor loop. Returns 0 only for an explicit stop, policy
     /// disable or UseService turned off; a sustained run of poll failures
     /// returns nonzero so the SCM failure actions restart the service
@@ -615,6 +706,7 @@ internal static class ServiceHost
         {
             while (!StopEvent.IsSet)
             {
+                StampMonitorHeartbeat();
                 try
                 {
                     if (GPOWrapper.GetConfiguredMwbAllowServiceModeValue() == GpoRuleConfigured.Disabled)
@@ -668,13 +760,15 @@ internal static class ServiceHost
                             + "keeping desktop instances running and retrying: " + e);
                     }
 
-                    if (consecutiveFailures >= MaxConsecutiveMonitorFailures)
+                    if (ShouldExitMonitorAfterFailures(consecutiveFailures))
                     {
                         Log($"Service monitor failed {consecutiveFailures} polls in a row; "
                             + "exiting nonzero so the SCM restarts the service.");
                         return 1;
                     }
                 }
+
+                StampMonitorHeartbeat();
 
                 // Wake immediately on session change, otherwise poll. The poll also
                 // covers a desktop instance that exited without a session event.
@@ -700,9 +794,12 @@ internal static class ServiceHost
     /// written or corrupt) and from a document where the field is missing.
     /// The interpretation itself lives in exactly one place,
     /// <see cref="PortableSettingsStore.TryReadUseService"/>, shared with
-    /// the settings side: case-insensitive names, last duplicate wins,
-    /// plain/wrapped boolean or stringified "true"/"false" accepted, and
-    /// anything else (including a missing field) is
+    /// the settings side, mirroring the main deserializer exactly:
+    /// case-insensitive <c>properties</c>/<c>UseService</c> names, exact
+    /// lowercase wrapper <c>"value"</c>, plain or wrapped boolean only
+    /// (a stringified "true" is rejected by the main converter and is
+    /// unavailable here), last duplicate wins with every occurrence
+    /// validated, and anything else (including a missing field) is
     /// <see cref="UseServiceState.Unavailable"/> so the monitor keeps
     /// running instead of stopping.
     /// </summary>
@@ -801,16 +898,29 @@ internal static class ServiceHost
 
                 if (useServiceKey != null && properties[useServiceKey] is JsonObject wrapped)
                 {
-                    string valueKey = null;
+                    // Canonicalise the wrapper key to exact lowercase
+                    // "value": that is the only spelling the main
+                    // deserializer's converter reads, so writing the flag
+                    // into a hand-edited {"VALUE": ...} wrapper would
+                    // report success while leaving a document both the
+                    // main program and the monitor reject. Case-variant
+                    // keys are removed, not left to shadow the real one.
+                    var variantKeys = new List<string>();
                     foreach (var pair in wrapped)
                     {
-                        if (pair.Key.Equals("value", StringComparison.OrdinalIgnoreCase))
+                        if (!pair.Key.Equals("value", StringComparison.Ordinal)
+                            && pair.Key.Equals("value", StringComparison.OrdinalIgnoreCase))
                         {
-                            valueKey = pair.Key;
+                            variantKeys.Add(pair.Key);
                         }
                     }
 
-                    wrapped[valueKey ?? "value"] = enabled;
+                    foreach (string variantKey in variantKeys)
+                    {
+                        wrapped.Remove(variantKey);
+                    }
+
+                    wrapped["value"] = enabled;
                 }
                 else
                 {
@@ -962,10 +1072,23 @@ internal static class ServiceHost
                 {
                     // Only a launch that actually produced a process counts
                     // against the crash-loop quota; a transient failure
-                    // (winlogon not up yet, token race) is spaced by
-                    // MayLaunch but never exhausts the quota.
-                    RecordCountedLaunch(desktop, DateTime.UtcNow);
-                    RecordLaunchedChild(childProcessId, (int)sessionId, desktop);
+                    // (winlogon not up yet, token race) is spaced by the
+                    // relaunch backoff but never exhausts the quota. The
+                    // counted timestamp is the child's real start time, so
+                    // a later refund matches this exact launch.
+                    DateTime launchedAtUtc = RecordLaunchedChild(
+                        childProcessId, (int)sessionId, desktop);
+                    RecordCountedLaunch(
+                        desktop,
+                        launchedAtUtc == default ? DateTime.UtcNow : launchedAtUtc);
+                }
+                else
+                {
+                    // No process was produced: feed the relaunch backoff so
+                    // a persistently failing winlogon launch is retried at
+                    // a growing (capped) interval instead of every poll
+                    // spacing forever.
+                    RecordLaunchFailure(desktop);
                 }
 
                 Log(launched
@@ -989,7 +1112,13 @@ internal static class ServiceHost
     /// <summary>
     /// Adopts desktop instances a previous monitor launched (service restarted
     /// while they kept running) so they are terminated with this monitor and
-    /// counted as covering their desktop instead of being duplicated.
+    /// counted as covering their desktop instead of being duplicated. Only a
+    /// verified service child is adopted (exact child command line for this
+    /// executable/preferences <em>and</em> a LocalSystem token): a forged
+    /// command line from an interactive user must not be adopted, or the
+    /// monitor would later terminate that user's process as its own child
+    /// and count it as desktop coverage. An unreadable command line/token
+    /// is not adopted (fail closed).
     /// </summary>
     private static void AdoptOrphanedServiceChildren(uint sessionId)
     {
@@ -1015,15 +1144,27 @@ internal static class ServiceHost
 
                     string commandLine = TryGetProcessCommandLine(process.Id);
                     if (commandLine == null
-                        || !ServiceMode.IsServiceChildCommandLine(
-                            commandLine, Environment.ProcessPath, _prefsPath)
+                        || !ServiceMode.IsVerifiedServiceChild(
+                            commandLine, Environment.ProcessPath, _prefsPath,
+                            TryGetProcessUserSid(process.Id))
                         || !ServiceMode.TryParseCommandLineArguments(commandLine, out var arguments))
                     {
                         continue;
                     }
 
+                    long startTicks = 0;
+                    try
+                    {
+                        startTicks = process.StartTime.ToUniversalTime().Ticks;
+                    }
+                    catch (Exception e) when (e is InvalidOperationException or Win32Exception)
+                    {
+                        // RecordLaunchedChild still opens the handle; the
+                        // verified token/command line above are the gate.
+                    }
+
                     Log($"Adopting existing desktop instance {process.Id} on desktop '{arguments[1]}'.");
-                    RecordLaunchedChild(process.Id, process.SessionId, arguments[1]);
+                    RecordLaunchedChild(process.Id, process.SessionId, arguments[1], startTicks);
                 }
                 catch (Exception e) when (e is InvalidOperationException or Win32Exception
                     or NotSupportedException)
@@ -1038,8 +1179,9 @@ internal static class ServiceHost
     /// Fast user switching / session change: desktop instances left in a
     /// session that is no longer the active console session hold the sockets
     /// and named objects the new session needs, so they are terminated. Only
-    /// positively identified service children of this executable/preferences
-    /// are touched.
+    /// verified service children (exact child command line for this
+    /// executable/preferences and a LocalSystem token) are touched; a
+    /// forged command line or an unreadable token leaves the process alone.
     /// </summary>
     private static void RecycleStaleSessionChildren(uint activeSessionId)
     {
@@ -1058,8 +1200,9 @@ internal static class ServiceHost
 
                     string commandLine = TryGetProcessCommandLine(process.Id);
                     if (commandLine == null
-                        || !ServiceMode.IsServiceChildCommandLine(
-                            commandLine, Environment.ProcessPath, _prefsPath))
+                        || !ServiceMode.IsVerifiedServiceChild(
+                            commandLine, Environment.ProcessPath, _prefsPath,
+                            TryGetProcessUserSid(process.Id)))
                     {
                         continue;
                     }
@@ -1077,10 +1220,7 @@ internal static class ServiceHost
                     }
 
                     TerminateChildProcess(process.Id, ticks);
-                    lock (LaunchedChildrenLock)
-                    {
-                        LaunchedChildren.Remove(process.Id);
-                    }
+                    RemoveLaunchedChild(process.Id);
                 }
                 catch (Exception e) when (e is InvalidOperationException or Win32Exception
                     or NotSupportedException)
@@ -1174,10 +1314,7 @@ internal static class ServiceHost
                         + $"unresponsive for over 60 seconds across "
                         + $"{child.Value.UnresponsivePolls} polls; terminating it for relaunch.");
                     TerminateChildProcess(child.Key, child.Value.StartTicks);
-                    lock (LaunchedChildrenLock)
-                    {
-                        LaunchedChildren.Remove(child.Key);
-                    }
+                    RemoveLaunchedChild(child.Key);
                 }
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException
@@ -1229,18 +1366,41 @@ internal static class ServiceHost
     }
 
     /// <summary>
+    /// Relaunch backoff after consecutive failures (pure for tests): a
+    /// launch that produced no process, or a child that exited short-lived,
+    /// grows the minimum spacing between attempts on that desktop --
+    /// 10 s, 20 s, 40 s, then capped at 60 s. The cap is the winlogon
+    /// guarantee: however badly the sign-in instance is crash-looping, a
+    /// fresh attempt is still made at least once a minute, so the lock
+    /// screen is never left uncovered indefinitely, while a persistent
+    /// failure no longer retries (and logs, and burns a 30 s winlogon
+    /// lookup) at the flat minimum spacing forever. A child that lived
+    /// healthily resets the streak (see PruneLaunchedChildren).
+    /// </summary>
+    internal static TimeSpan RelaunchBackoff(int consecutiveFailures) =>
+        consecutiveFailures switch
+        {
+            <= 1 => TimeSpan.FromSeconds(10),
+            2 => TimeSpan.FromSeconds(20),
+            3 => TimeSpan.FromSeconds(40),
+            _ => TimeSpan.FromSeconds(60),
+        };
+
+    /// <summary>
     /// Crash-loop guard decision (pure for tests): at most 5 counted
-    /// launches per desktop in 5 minutes, at least 10 s between attempts.
-    /// The winlogon desktop is never refused indefinitely: once the quota
-    /// is exhausted it still allows one launch per minute, so the
+    /// launches per desktop in 5 minutes, attempts spaced by
+    /// <see cref="RelaunchBackoff"/> for the current failure streak. The
+    /// winlogon desktop is never refused indefinitely: once the quota is
+    /// exhausted it still allows one launch per minute, so the
     /// sign-in/lock screen cannot be left uncovered for the whole quota
     /// window because of earlier coexistence or transient failures.
     /// </summary>
     internal static bool ShouldAllowLaunch(
         IReadOnlyList<DateTime> countedLaunches, DateTime lastAttemptUtc,
-        DateTime nowUtc, string desktop)
+        DateTime nowUtc, string desktop, int consecutiveFailures = 0)
     {
-        if (lastAttemptUtc != default && nowUtc - lastAttemptUtc < TimeSpan.FromSeconds(10))
+        if (lastAttemptUtc != default
+            && nowUtc - lastAttemptUtc < RelaunchBackoff(consecutiveFailures))
         {
             return false;
         }
@@ -1291,13 +1451,41 @@ internal static class ServiceHost
             DateTime now = DateTime.UtcNow;
             attempts.RemoveAll(at => now - at > TimeSpan.FromMinutes(5));
             LastLaunchAttemptUtc.TryGetValue(desktop, out DateTime lastAttempt);
-            if (!ShouldAllowLaunch(attempts, lastAttempt, now, desktop))
+            LaunchFailureStreaks.TryGetValue(desktop, out int streak);
+            if (!ShouldAllowLaunch(attempts, lastAttempt, now, desktop, streak))
             {
                 return false;
             }
 
             LastLaunchAttemptUtc[desktop] = now;
             return true;
+        }
+    }
+
+    private static void RecordLaunchFailure(string desktop)
+    {
+        if (string.IsNullOrEmpty(desktop))
+        {
+            return;
+        }
+
+        lock (LaunchAttempts)
+        {
+            LaunchFailureStreaks.TryGetValue(desktop, out int streak);
+            LaunchFailureStreaks[desktop] = streak + 1;
+        }
+    }
+
+    private static void ResetLaunchFailureStreak(string desktop)
+    {
+        if (string.IsNullOrEmpty(desktop))
+        {
+            return;
+        }
+
+        lock (LaunchAttempts)
+        {
+            LaunchFailureStreaks.Remove(desktop);
         }
     }
 
@@ -1357,27 +1545,91 @@ internal static class ServiceHost
         }
     }
 
-    /// <summary>
-    /// Pure refund rule for an exited child: healthy lifetime, or an
-    /// established interactive copy coexisting on its desktop.
-    /// </summary>
-    internal static bool ShouldRefundLaunch(
-        DateTime launchedAtUtc, DateTime exitedAtUtc, bool interactiveCopyCoexists)
+    /// <summary>How an exited desktop instance is accounted (quota + backoff).</summary>
+    internal enum ChildExitKind
     {
-        if (interactiveCopyCoexists)
-        {
-            return true;
-        }
+        /// <summary>Lived at least 60 s: refund the quota charge, reset backoff.</summary>
+        Healthy,
 
-        return launchedAtUtc != default
-            && exitedAtUtc - launchedAtUtc >= TimeSpan.FromSeconds(60);
+        /// <summary>
+        /// Exited short-lived while an established interactive copy covered
+        /// its desktop (second-instance handover), noticed promptly:
+        /// refund, reset backoff.
+        /// </summary>
+        Coexistence,
+
+        /// <summary>Short-lived exit: no refund, feeds the relaunch backoff.</summary>
+        ShortLived,
+
+        /// <summary>
+        /// Real exit time unknown: no refund (a crash noticed late must
+        /// not look healthy), feeds the capped backoff.
+        /// </summary>
+        UnknownExitTime,
     }
 
     /// <summary>
+    /// Pure exit classification, judged on the child's <em>real</em> exit
+    /// time (<paramref name="exitedAtUtc"/>, from the retained process
+    /// handle), never on when a poll noticed the exit: a child that
+    /// crashed after 10 s but was only noticed 10 minutes later
+    /// (sleep/resume, unavailable preferences, a long poll) is a crash,
+    /// not a healthy lifetime, and must not be refunded or the quota
+    /// could never exhaust. The coexistence kind additionally requires
+    /// the exit to have been noticed promptly
+    /// (<paramref name="detectedAtUtc"/> within 30 s of the real exit,
+    /// allowing a few seconds of clock skew): whether an interactive
+    /// copy coexists <em>now</em> says nothing about why a child exited
+    /// long ago.
+    /// </summary>
+    internal static ChildExitKind ClassifyChildExit(
+        DateTime launchedAtUtc, DateTime exitedAtUtc,
+        bool interactiveCopyCoexists, DateTime detectedAtUtc)
+    {
+        if (exitedAtUtc == default)
+        {
+            return ChildExitKind.UnknownExitTime;
+        }
+
+        if (launchedAtUtc != default
+            && exitedAtUtc - launchedAtUtc >= TimeSpan.FromSeconds(60))
+        {
+            return ChildExitKind.Healthy;
+        }
+
+        if (interactiveCopyCoexists
+            && detectedAtUtc != default
+            && detectedAtUtc - exitedAtUtc <= TimeSpan.FromSeconds(30)
+            && exitedAtUtc - detectedAtUtc <= TimeSpan.FromSeconds(5))
+        {
+            return ChildExitKind.Coexistence;
+        }
+
+        return ChildExitKind.ShortLived;
+    }
+
+    /// <summary>Pure refund rule: healthy or coexistence exits are refunded.</summary>
+    internal static bool ShouldRefundLaunch(
+        DateTime launchedAtUtc, DateTime exitedAtUtc,
+        bool interactiveCopyCoexists, DateTime detectedAtUtc) =>
+        ClassifyChildExit(
+            launchedAtUtc, exitedAtUtc, interactiveCopyCoexists, detectedAtUtc)
+            is ChildExitKind.Healthy or ChildExitKind.Coexistence;
+
+    /// <summary>Compatibility overload: detection at the exit instant.</summary>
+    internal static bool ShouldRefundLaunch(
+        DateTime launchedAtUtc, DateTime exitedAtUtc, bool interactiveCopyCoexists) =>
+        ShouldRefundLaunch(
+            launchedAtUtc, exitedAtUtc, interactiveCopyCoexists, exitedAtUtc);
+
+    /// <summary>
     /// True when an established interactive copy (this executable, same
-    /// session/preferences, no desktop argument, main window up) already
-    /// covers the default desktop. A copy still starting or handing over
-    /// to the service has no main window yet and does not count.
+    /// session/preferences, no desktop argument, main window up, readable
+    /// interactive-user token) already covers the default desktop. A copy still
+    /// starting or handing over to the service has no main window yet and
+    /// does not count; neither does a SYSTEM process with an
+    /// interactive-looking command line or a process whose token cannot
+    /// be read (fail open: launch the SYSTEM default instance).
     /// </summary>
     private static bool IsEstablishedInteractiveInstanceRunning(uint sessionId)
     {
@@ -1396,8 +1648,9 @@ internal static class ServiceHost
 
                     string commandLine = TryGetProcessCommandLine(process.Id);
                     if (commandLine != null
-                        && ServiceMode.IsInteractiveCopyCommandLine(
-                            commandLine, Environment.ProcessPath, _prefsPath))
+                        && ServiceMode.IsVerifiedInteractiveCopy(
+                            commandLine, Environment.ProcessPath, _prefsPath,
+                            TryGetProcessUserSid(process.Id)))
                     {
                         return true;
                     }
@@ -1414,9 +1667,15 @@ internal static class ServiceHost
     }
 
     /// <summary>
-    /// For the interactive copy's explicit handover: is a service-launched
-    /// instance for this desktop/preferences actually present in this
-    /// session (rather than any window with a matching title)?
+    /// For the interactive copy's explicit handover: is a verified
+    /// service-launched instance (exact child command line for this
+    /// executable/preferences/desktop and a LocalSystem token) actually
+    /// present in this session? A forged command line from another user
+    /// process must not make the interactive copy exit and leave the
+    /// desktop uncovered, and an unreadable command line/token proves
+    /// nothing, so the interactive copy stays (fail closed for the
+    /// handover; the monitor's coexistence rule then leaves it serving
+    /// the default desktop).
     /// </summary>
     internal static bool IsServiceChildRunningOnDesktop(string desktop, string prefsPath)
     {
@@ -1446,9 +1705,9 @@ internal static class ServiceHost
 
                     string commandLine = TryGetProcessCommandLine(process.Id);
                     if (commandLine != null
-                        && ServiceMode.IsServiceChildCommandLine(
-                            commandLine, Environment.ProcessPath, prefsPath)
-                        && ServiceMode.CommandLineDesktopEquals(commandLine, desktop))
+                        && ServiceMode.IsVerifiedServiceChild(
+                            commandLine, Environment.ProcessPath, prefsPath,
+                            desktop, TryGetProcessUserSid(process.Id)))
                     {
                         return true;
                     }
@@ -1467,6 +1726,20 @@ internal static class ServiceHost
     private static string OwnProcessName =>
         Path.GetFileNameWithoutExtension(Environment.ProcessPath) ?? "MouseWithoutBorders";
 
+    /// <summary>
+    /// True only when a verified service child (exact child command line
+    /// for this executable, this desktop and these preferences, and a
+    /// LocalSystem token) is already covering the desktop. A command line
+    /// alone is forgeable: an interactive user running
+    /// <c>"exe" winlogon --prefs ...</c> on the default desktop must not
+    /// suppress the real SYSTEM winlogon instance and leave the sign-in /
+    /// lock screen uncovered. Anything that cannot be verified -- an
+    /// unreadable command line (previously assumed to be ours), an
+    /// unreadable token, a non-SYSTEM token, another portable copy's
+    /// preferences -- fails open: the monitor launches its instance
+    /// anyway, and the single-instance machinery plus the quota/backoff
+    /// bound any duplicate that turns out to be unnecessary.
+    /// </summary>
     private static bool IsDesktopInstanceRunning(uint sessionId, string desktop)
     {
         foreach (var process in Process.GetProcessesByName(OwnProcessName))
@@ -1481,19 +1754,10 @@ internal static class ServiceHost
                     }
 
                     string commandLine = TryGetProcessCommandLine(process.Id);
-                    if (commandLine == null)
-                    {
-                        // Cannot inspect it; assume an instance in the session is ours
-                        // rather than spawning duplicates every poll.
-                        return true;
-                    }
-
-                    // Same name is not enough: it must be this executable
-                    // serving this desktop (another portable copy in the
-                    // session must not suppress our instance).
-                    if (ServiceMode.CommandLineDesktopEquals(commandLine, desktop)
-                        && ServiceMode.TryParseCommandLineArguments(commandLine, out var arguments)
-                        && ServiceMode.PathsEqual(arguments[0], Environment.ProcessPath))
+                    if (commandLine != null
+                        && ServiceMode.IsVerifiedServiceChild(
+                            commandLine, Environment.ProcessPath, _prefsPath,
+                            desktop, TryGetProcessUserSid(process.Id)))
                     {
                         return true;
                     }
@@ -1528,38 +1792,98 @@ internal static class ServiceHost
 
     // ------------------------------------------------------- child cleanup
 
-    private static void RecordLaunchedChild(int processId, int sessionId = -1, string desktop = null)
+    // Records a launched/adopted child, retaining its process handle so
+    // the real exit time stays queryable (see ChildInfo.Handle). Returns
+    // the child's real start time (now, when it cannot be read).
+    private static DateTime RecordLaunchedChild(
+        int processId, int sessionId = -1, string desktop = null, long expectedStartTicks = 0)
     {
         long startTicks = 0;
         DateTime launchedAtUtc = DateTime.UtcNow;
+        Process handle = null;
         try
         {
-            using var process = Process.GetProcessById(processId);
-            DateTime startUtc = process.StartTime.ToUniversalTime();
+            handle = Process.GetProcessById(processId);
+            DateTime startUtc = handle.StartTime.ToUniversalTime();
+            if (expectedStartTicks != 0 && startUtc.Ticks != expectedStartTicks)
+            {
+                // The PID was recycled between verification and recording:
+                // this process is not the verified child, so do not adopt
+                // it (the monitor would otherwise terminate it on stop).
+                Log($"Not recording desktop instance {processId}: "
+                    + "its start time changed (recycled PID).");
+                handle.Dispose();
+                return default;
+            }
+
             startTicks = startUtc.Ticks;
             // For an adopted child the process start is its real launch
             // time; for a fresh launch it is within a second of now.
             launchedAtUtc = startUtc;
             if (sessionId < 0)
             {
-                sessionId = process.SessionId;
+                sessionId = handle.SessionId;
             }
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception)
         {
             // Already gone or not inspectable; the PID alone still identifies it
-            // for the immediate cleanup path, and pruning drops it once exited.
+            // for the immediate cleanup path, and pruning drops it once exited
+            // (with an unknown exit time, so no quota refund is granted).
+            handle?.Dispose();
+            handle = null;
         }
 
         lock (LaunchedChildrenLock)
         {
+            if (LaunchedChildren.TryGetValue(processId, out var replaced))
+            {
+                replaced.Handle?.Dispose();
+            }
+
             LaunchedChildren[processId] = new ChildInfo
             {
                 StartTicks = startTicks,
                 SessionId = sessionId,
                 Desktop = desktop,
                 LaunchedAtUtc = launchedAtUtc,
+                Handle = handle,
             };
+        }
+
+        return launchedAtUtc;
+    }
+
+    // Removes a child and disposes its retained handle. Callers that need
+    // the exit time read it before removing.
+    private static void RemoveLaunchedChild(int processId)
+    {
+        ChildInfo removed = null;
+        lock (LaunchedChildrenLock)
+        {
+            if (LaunchedChildren.TryGetValue(processId, out removed))
+            {
+                LaunchedChildren.Remove(processId);
+            }
+        }
+
+        removed?.Handle?.Dispose();
+    }
+
+    // The child's real exit time from its retained handle, or default when
+    // it cannot be known (no handle, or the handle cannot report it).
+    private static DateTime TryGetChildExitTimeUtc(ChildInfo child)
+    {
+        try
+        {
+            return child.Handle != null && child.Handle.HasExited
+                ? child.Handle.ExitTime.ToUniversalTime()
+                : default;
+        }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception
+            or NotSupportedException)
+        {
+            return default;
         }
     }
 
@@ -1570,7 +1894,7 @@ internal static class ServiceHost
         {
             foreach (var child in LaunchedChildren)
             {
-                if (!IsProcessAlive(child.Key, child.Value.StartTicks))
+                if (!IsChildAlive(child.Key, child.Value))
                 {
                     (exited ??= new List<KeyValuePair<int, ChildInfo>>()).Add(child);
                 }
@@ -1590,28 +1914,66 @@ internal static class ServiceHost
             return;
         }
 
-        DateTime now = DateTime.UtcNow;
+        DateTime detectedAtUtc = DateTime.UtcNow;
         bool? interactiveCoexists = null;
         foreach (var child in exited)
         {
-            // A child that lived healthily, or that exited because an
-            // established interactive copy already covers the default
-            // desktop (second-instance exit during coexistence), is not a
-            // crash loop: refund its quota charge so a later genuine
-            // relaunch (interactive copy exits, lock screen) is not refused.
-            bool coexists = false;
-            if (child.Value.Desktop != null
-                && child.Value.Desktop.Equals("default", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                interactiveCoexists ??= IsEstablishedInteractiveInstanceRunning(sessionId);
-                coexists = interactiveCoexists.Value;
-            }
+                // Judge the exit on its real exit time, not the detection
+                // time: a crash noticed after sleep/resume or a long
+                // unavailable-preferences stretch must not look like a
+                // healthy lifetime and earn a quota refund.
+                DateTime exitedAtUtc = TryGetChildExitTimeUtc(child.Value);
+                bool coexists = false;
+                if (child.Value.Desktop != null
+                    && child.Value.Desktop.Equals("default", StringComparison.OrdinalIgnoreCase))
+                {
+                    interactiveCoexists ??= IsEstablishedInteractiveInstanceRunning(sessionId);
+                    coexists = interactiveCoexists.Value;
+                }
 
-            if (ShouldRefundLaunch(child.Value.LaunchedAtUtc, now, coexists))
+                switch (ClassifyChildExit(
+                    child.Value.LaunchedAtUtc, exitedAtUtc, coexists, detectedAtUtc))
+                {
+                    case ChildExitKind.Healthy:
+                    case ChildExitKind.Coexistence:
+                        // Not a crash loop: refund its quota charge so a
+                        // later genuine relaunch (interactive copy exits,
+                        // lock screen) is not refused, and reset backoff.
+                        RefundCountedLaunch(child.Value.Desktop, child.Value.LaunchedAtUtc);
+                        ResetLaunchFailureStreak(child.Value.Desktop);
+                        break;
+                    default:
+                        RecordLaunchFailure(child.Value.Desktop);
+                        break;
+                }
+            }
+            finally
             {
-                RefundCountedLaunch(child.Value.Desktop, child.Value.LaunchedAtUtc);
+                child.Value.Handle?.Dispose();
             }
         }
+    }
+
+    private static bool IsChildAlive(int processId, ChildInfo child)
+    {
+        // The retained handle refers to the original process object, so a
+        // recycled PID can never look alive through it.
+        if (child.Handle != null)
+        {
+            try
+            {
+                return !child.Handle.HasExited;
+            }
+            catch (Exception e) when (e is InvalidOperationException or Win32Exception
+                or NotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        return IsProcessAlive(processId, child.StartTicks);
     }
 
     private static bool IsProcessAlive(int processId, long expectedStartTicks = 0)
@@ -1643,9 +2005,13 @@ internal static class ServiceHost
     /// the launched children) before it could show the result. The
     /// maintenance process is still running while it waits for the stop,
     /// and its command line carries the caller PID/start ticks, which are
-    /// re-validated here exactly as in the orphan sweep. The spared
-    /// instance is then adopted by the repaired service's monitor, or
-    /// exits via its own UseService watchdog after an uninstall.
+    /// re-validated here exactly as in the orphan sweep. The maintenance
+    /// process itself must also carry an elevated token: its command line
+    /// alone is forgeable, and an unelevated copy naming a launched child
+    /// as its "caller" must not shield that child from termination when
+    /// the monitor stops. The spared instance is then adopted by the
+    /// repaired service's monitor, or exits via its own UseService
+    /// watchdog after an uninstall.
     /// </summary>
     private static HashSet<int> CollectMaintenanceCallerExclusions()
     {
@@ -1665,7 +2031,8 @@ internal static class ServiceHost
                     if (commandLine == null
                         || !ServiceMode.TryParseMaintenanceCaller(
                             commandLine, Environment.ProcessPath,
-                            out int callerPid, out long callerStartTicks))
+                            out int callerPid, out long callerStartTicks)
+                        || !TryIsProcessElevated(process.Id))
                     {
                         continue;
                     }
@@ -1754,15 +2121,26 @@ internal static class ServiceHost
             {
                 process.Dispose();
             }
+
+            foreach (var child in children)
+            {
+                child.Value.Handle?.Dispose();
+            }
         }
     }
 
     /// <summary>
     /// Terminates desktop instances of this executable that the service launched
     /// earlier but no running monitor owns any more (service stopped or deleted
-    /// while they kept running). Only processes whose command line positively
-    /// matches a service child are touched; the interactive copy and unknown
-    /// command lines are left alone.
+    /// while they kept running). Only a verified service child is touched:
+    /// the exact child command line for this executable (and for
+    /// <paramref name="prefsPath"/> when one is given; maintenance passes
+    /// null because the orphan may carry the previous registration's
+    /// preferences path) <em>and</em> a LocalSystem token. A forged command
+    /// line from an interactive user is therefore never terminated by the
+    /// elevated sweep, and an unreadable command line/token is left alone
+    /// (fail closed). Identity (PID + start ticks) is re-checked at kill
+    /// time so a recycled PID is not terminated.
     /// </summary>
     private static void TerminateOrphanedServiceChildren(string prefsPath, HashSet<int> excluded = null)
     {
@@ -1780,15 +2158,25 @@ internal static class ServiceHost
 
                     string commandLine = TryGetProcessCommandLine(process.Id);
                     if (commandLine == null
-                        || !ServiceMode.IsServiceChildCommandLine(
-                            commandLine, Environment.ProcessPath, prefsPath))
+                        || !ServiceMode.IsVerifiedServiceChild(
+                            commandLine, Environment.ProcessPath, prefsPath,
+                            TryGetProcessUserSid(process.Id)))
                     {
                         continue;
                     }
 
+                    long ticks = 0;
+                    try
+                    {
+                        ticks = process.StartTime.ToUniversalTime().Ticks;
+                    }
+                    catch (Exception e) when (e is InvalidOperationException or Win32Exception)
+                    {
+                        // KillChildProcess re-checks identity when ticks are known.
+                    }
+
                     Log($"Terminating orphaned desktop instance {process.Id}: {commandLine}");
-                    process.Kill();
-                    _ = process.WaitForExit(3000);
+                    TerminateChildProcess(process.Id, ticks);
                 }
                 catch (Exception e) when (e is InvalidOperationException or Win32Exception
                     or NotSupportedException)
@@ -1910,6 +2298,106 @@ internal static class ServiceHost
         return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
+    /// <summary>
+    /// Install rollback plan (pure for tests). A fresh install that fails
+    /// part-way is removed whole (stop + delete, undo the registry mirror,
+    /// the UseService flag and the preferences ACL grant), so no
+    /// auto-start service the user was told failed to install springs to
+    /// life at the next boot. A repair/reinstall that fails part-way
+    /// restores the prior registration and DACL and, if the service had
+    /// been running, restarts it, so a failed repair does not strand the
+    /// sign-in/lock screens with a stopped or half-reconfigured service.
+    /// The preferences grant is only revoked when it is new (fresh
+    /// install, or the preferences path changed): revoking a grant the
+    /// restored prior service still needs would break it. Restart is
+    /// only planned when the prior registration is known to be restored
+    /// (or was never changed).
+    /// </summary>
+    internal static InstallRollbackSteps PlanInstallRollback(
+        bool created, bool configChanged, bool registryWritten, bool flagWritten,
+        bool prefsGranted, bool prefsPathChanged, bool wasRunning,
+        bool hasPriorBinaryPath, bool hasPriorDacl)
+    {
+        var steps = InstallRollbackSteps.None;
+        if (created)
+        {
+            steps |= InstallRollbackSteps.StopService
+                | InstallRollbackSteps.DeleteService;
+            if (prefsGranted)
+            {
+                steps |= InstallRollbackSteps.RevokePrefsGrant;
+            }
+        }
+        else
+        {
+            if (configChanged || flagWritten)
+            {
+                steps |= InstallRollbackSteps.StopService;
+            }
+
+            if (configChanged && hasPriorBinaryPath)
+            {
+                steps |= InstallRollbackSteps.RestoreRegistration;
+            }
+
+            if (configChanged && hasPriorDacl)
+            {
+                steps |= InstallRollbackSteps.RestoreDacl;
+            }
+
+            if (prefsGranted && prefsPathChanged)
+            {
+                steps |= InstallRollbackSteps.RevokePrefsGrant;
+            }
+
+            if (wasRunning && (!configChanged || hasPriorBinaryPath))
+            {
+                steps |= InstallRollbackSteps.RestartService;
+            }
+        }
+
+        if (registryWritten)
+        {
+            steps |= InstallRollbackSteps.RestoreRegistryMirror;
+        }
+
+        if (flagWritten)
+        {
+            steps |= InstallRollbackSteps.RestoreUseServiceFlag;
+        }
+
+        return steps;
+    }
+
+    private static string QueryServiceBinaryPath(IntPtr service)
+    {
+        _ = QueryServiceConfigW(service, IntPtr.Zero, 0, out uint needed);
+        if (needed == 0)
+        {
+            return null;
+        }
+
+        IntPtr buffer = Marshal.AllocHGlobal((int)needed);
+        try
+        {
+            if (!QueryServiceConfigW(service, buffer, needed, out _))
+            {
+                return null;
+            }
+
+            var config = Marshal.PtrToStructure<QUERY_SERVICE_CONFIGW>(buffer);
+            return Marshal.PtrToStringUni(config.lpBinaryPathName);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static bool IsServiceRunning(IntPtr service) =>
+        QueryServiceStatus(service, out SERVICE_STATUS status)
+        && status.dwCurrentState != SERVICE_STOPPED;
+
     internal static int Install(
         string prefsPath, string userSid, int callerPid = 0, long callerStartTicks = 0)
     {
@@ -1968,9 +2456,12 @@ internal static class ServiceHost
         {
             // WRITE_DAC is required for SetServiceObjectSecurity when updating an
             // already installed service; without it the DACL update is denied.
+            // READ_CONTROL is required to read the existing DACL back (to
+            // preserve its user entry and to roll back to it); without it
+            // that query is denied and preservation silently never happens.
             IntPtr service = OpenServiceW(scm, ServiceMode.ServiceName,
                 SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP
-                | SERVICE_START | WRITE_DAC);
+                | SERVICE_START | WRITE_DAC | READ_CONTROL);
             bool created = false;
             if (service == IntPtr.Zero)
             {
@@ -1995,71 +2486,209 @@ internal static class ServiceHost
 
             try
             {
-                // A SYSTEM settings window cannot name the interactive
-                // user; preserve the existing DACL's user entry (repair)
-                // or resolve the session user (fresh install) instead of
-                // failing or dropping the user's start/stop rights.
-                userSid = ResolveEffectiveUserSid(userSid, created ? IntPtr.Zero : service);
+                // Capture the prior state before changing anything, so a
+                // failure part-way can be rolled back (see
+                // PlanInstallRollback) instead of leaving a half-installed
+                // auto-start service, a reconfigured-but-stopped repair,
+                // or a UseService flag that disagrees with the result the
+                // user was shown. The existing DACL is captured once and
+                // the preserved user SID is extracted from that capture:
+                // the SID is resolved exactly once for the whole install.
+                string priorBinaryPath = created ? null : QueryServiceBinaryPath(service);
+                string priorDaclSddl = created
+                    ? null
+                    : TryGetExistingServiceSecurityDescriptor(service);
+                bool wasRunning = !created && IsServiceRunning(service);
+                ReadRegistryMirror(out string priorRegistryExe, out string priorRegistryPrefs);
+                bool? priorUseService = PortableSettingsStore.TryReadUseService(prefsPath);
+                string priorPrefsPath = ServiceMode.GetPrefsFromCommandLine(priorBinaryPath);
+                bool prefsPathChanged = priorPrefsPath == null
+                    || !ServiceMode.PathsEqual(priorPrefsPath, prefsPath);
 
-                if (!created)
+                bool configChanged = created;
+                bool registryWritten = false;
+                bool flagWritten = false;
+                bool prefsGranted = false;
+
+                int RollbackInstall(string reason)
                 {
-                    // Stop a running monitor first so it cannot keep launching
-                    // instances from the old preferences path while the
-                    // registration changes. If it will not stop, change
-                    // nothing and report the failure instead of a false success.
-                    if (!StopServiceAndWait(service))
+                    var steps = PlanInstallRollback(
+                        created, configChanged, registryWritten, flagWritten,
+                        prefsGranted, prefsPathChanged, wasRunning,
+                        priorBinaryPath != null, priorDaclSddl != null);
+                    Log($"Service install failed ({reason}); rolling back: {steps}.");
+                    try
                     {
-                        Log("The running service did not stop; its registration was left unchanged.");
-                        return 1;
+                        if (steps.HasFlag(InstallRollbackSteps.StopService)
+                            && !StopServiceAndWait(service))
+                        {
+                            Log("Rollback: the service did not stop; continuing best-effort.");
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.DeleteService)
+                            && !DeleteService(service))
+                        {
+                            Log("Rollback: cannot delete the partially installed service: "
+                                + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.RestoreRegistration)
+                            && !ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS,
+                                SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, priorBinaryPath,
+                                null, IntPtr.Zero, null, null, null,
+                                ServiceMode.ServiceDisplayName))
+                        {
+                            Log("Rollback: cannot restore the prior service registration: "
+                                + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.RestoreDacl)
+                            && !ApplySecurityDescriptor(service, priorDaclSddl))
+                        {
+                            Log("Rollback: cannot restore the prior service DACL.");
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.RestoreRegistryMirror))
+                        {
+                            // Only undo our own mirror write: if a
+                            // concurrent install has since written its
+                            // own values, restoring over them would break
+                            // that install instead.
+                            ReadRegistryMirror(
+                                out string currentRegistryExe, out string currentRegistryPrefs);
+                            if (string.Equals(currentRegistryExe, executablePath,
+                                    StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(currentRegistryPrefs, prefsPath,
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                RestoreRegistryMirror(priorRegistryExe, priorRegistryPrefs);
+                            }
+                            else
+                            {
+                                Log("Rollback: registry mirror changed since install; leaving it.");
+                            }
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.RestoreUseServiceFlag))
+                        {
+                            // Likewise, only undo the flag value we wrote
+                            // (true): a value changed since is someone
+                            // else's explicit choice, not ours to revert.
+                            if (PortableSettingsStore.TryReadUseService(prefsPath) == true
+                                && !WriteUseServiceFlag(prefsPath, priorUseService ?? false))
+                            {
+                                Log("Rollback: cannot restore the prior service mode flag.");
+                            }
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.RevokePrefsGrant))
+                        {
+                            RevokePrefsAccess(prefsPath, userSid);
+                        }
+
+                        if (steps.HasFlag(InstallRollbackSteps.RestartService)
+                            && !StartServiceAndWait(service))
+                        {
+                            Log("Rollback: the prior service could not be restarted; "
+                                + "service mode needs a manual start or repair.");
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        // Rollback is best-effort and must never mask the
+                        // original failure with an exception of its own.
+                        Log("Rollback failed: " + e.Message);
                     }
 
-                    TerminateOrphanedServiceChildren(null, sweepExclusions);
-                    if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
-                        SERVICE_ERROR_NORMAL, binaryPath, null, IntPtr.Zero, null, null, null,
-                        ServiceMode.ServiceDisplayName))
+                    return 1;
+                }
+
+                try
+                {
+                    // A SYSTEM settings window cannot name the interactive
+                    // user; preserve the existing DACL's user entry (repair)
+                    // or resolve the session user (fresh install) instead of
+                    // failing or dropping the user's start/stop rights.
+                    // Resolved once here; every later step (DACL, prefs
+                    // ACLs, rollback revoke) uses this same SID.
+                    userSid = ResolveEffectiveUserSid(
+                        userSid, priorDaclSddl,
+                        existingDaclKnown: created || priorDaclSddl != null);
+
+                    if (!created)
                     {
-                        int error = Marshal.GetLastWin32Error();
-                        Log(error == ErrorServiceMarkedForDelete
-                            ? "The previous service is still being deleted. Restart the computer and install again."
-                            : $"Cannot update the service registration: {new Win32Exception(error).Message}");
-                        return 1;
+                        // Stop a running monitor first so it cannot keep launching
+                        // instances from the old preferences path while the
+                        // registration changes. If it will not stop, change
+                        // nothing and report the failure instead of a false success.
+                        if (!StopServiceAndWait(service))
+                        {
+                            Log("The running service did not stop; its registration was left unchanged.");
+                            return 1;
+                        }
+
+                        TerminateOrphanedServiceChildren(null, sweepExclusions);
+                        if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                            SERVICE_ERROR_NORMAL, binaryPath, null, IntPtr.Zero, null, null, null,
+                            ServiceMode.ServiceDisplayName))
+                        {
+                            int error = Marshal.GetLastWin32Error();
+                            Log(error == ErrorServiceMarkedForDelete
+                                ? "The previous service is still being deleted. Restart the computer and install again."
+                                : $"Cannot update the service registration: {new Win32Exception(error).Message}");
+                            // The registration is unchanged but the service
+                            // was stopped for the attempt: restart it if it
+                            // had been running.
+                            return RollbackInstall("registration update failed");
+                        }
+
+                        configChanged = true;
                     }
-                }
 
-                if (!ApplyServiceConfiguration(service, userSid))
+                    if (!ApplyServiceConfiguration(service, userSid))
+                    {
+                        Log("The service registration was written but its configuration "
+                            + "(description, failure actions or security) could not be applied; "
+                            + "not starting it.");
+                        return RollbackInstall("service configuration failed");
+                    }
+
+                    Log(created
+                        ? $"Service installed: \"{binaryPath}\""
+                        : $"Service registration updated: \"{binaryPath}\"");
+
+                    GrantPrefsAccess(prefsPath, userSid);
+                    prefsGranted = true;
+                    WriteRegistryMirror(executablePath, prefsPath);
+                    registryWritten = true;
+
+                    // Persist UseService=true here, in the elevated process, before
+                    // starting: the monitor stops itself if the flag is off, and
+                    // the settings window may no longer exist to save it.
+                    if (!WriteUseServiceFlag(prefsPath, enabled: true))
+                    {
+                        Log("The service is registered but the service mode flag could not be "
+                            + "written to the preferences; not starting it.");
+                        return RollbackInstall("service mode flag write failed");
+                    }
+
+                    flagWritten = true;
+
+                    // Start it now instead of depending on a later interactive
+                    // launch or reboot to bring service mode up.
+                    if (!StartServiceAndWait(service))
+                    {
+                        Log("The service is registered and enabled but could not be started.");
+                        return RollbackInstall("service start failed");
+                    }
+
+                    return 0;
+                }
+                catch (Exception e)
                 {
-                    Log("The service registration was written but its configuration "
-                        + "(description, failure actions or security) could not be applied; "
-                        + "not starting it.");
-                    return 1;
+                    Log("Service install failed unexpectedly: " + e);
+                    return RollbackInstall("unexpected failure");
                 }
-
-                Log(created
-                    ? $"Service installed: \"{binaryPath}\""
-                    : $"Service registration updated: \"{binaryPath}\"");
-
-                GrantPrefsAccess(prefsPath, userSid);
-                WriteRegistryMirror(executablePath, prefsPath);
-
-                // Persist UseService=true here, in the elevated process, before
-                // starting: the monitor stops itself if the flag is off, and
-                // the settings window may no longer exist to save it.
-                if (!WriteUseServiceFlag(prefsPath, enabled: true))
-                {
-                    Log("The service is registered but the service mode flag could not be "
-                        + "written to the preferences; not starting it.");
-                    return 1;
-                }
-
-                // Start it now instead of depending on a later interactive
-                // launch or reboot to bring service mode up.
-                if (!StartServiceAndWait(service))
-                {
-                    Log("The service is registered and enabled but could not be started.");
-                    return 1;
-                }
-
-                return 0;
             }
             finally
             {
@@ -2176,45 +2805,77 @@ internal static class ServiceHost
     }
 
     /// <summary>
-    /// Resolves the interactive user SID a maintenance command should grant
-    /// (install) or revoke (uninstall) access for. A valid supplied SID
-    /// wins; otherwise -- the SYSTEM settings window case -- the existing
-    /// service DACL's user entry is preserved, then the active session's
-    /// user. Returns null when no user can be determined; the DACL then
-    /// simply has no per-user entry (interactive users can still query and
-    /// start via the IU ACE) instead of the operation failing.
+    /// Resolves the user SID a maintenance command should grant (install)
+    /// or revoke (uninstall) access for, under the evidence rule in
+    /// <see cref="ServiceMode.ResolveEffectiveUserSid"/>: a valid supplied
+    /// SID (the settings window's own user) wins; otherwise the existing
+    /// DACL's exact entry is preserved; the interactive session user is
+    /// only a fallback when the DACL has no per-user entry or already
+    /// carries an allow ACE for them. Ambiguous exact entries or a DACL
+    /// modified for another user must not hand access to whoever happens
+    /// to be signed in now, and an unreadable DACL proves nothing, so
+    /// both yield null (no per-user entry) instead of guessing.
     /// </summary>
     private static string ResolveEffectiveUserSid(string userSid, IntPtr existingService)
+    {
+        if (existingService == IntPtr.Zero)
+        {
+            // No existing service: no DACL entries to preserve or clash.
+            return ResolveEffectiveUserSid(userSid, null, existingDaclKnown: true);
+        }
+
+        string existingDaclSddl =
+            TryGetExistingServiceSecurityDescriptor(existingService);
+        return ResolveEffectiveUserSid(
+            userSid, existingDaclSddl,
+            existingDaclKnown: existingDaclSddl != null);
+    }
+
+    // Single-resolution variant: the caller captured the existing DACL
+    // once (install also needs it for rollback) and the SID is resolved
+    // from that capture, rather than querying the service again.
+    private static string ResolveEffectiveUserSid(
+        string userSid, string existingDaclSddl, bool existingDaclKnown)
     {
         if (ServiceMode.IsValidUserSid(userSid))
         {
             return userSid.Trim();
         }
 
-        if (existingService != IntPtr.Zero)
+        // Only look the session user up when the evidence rule could
+        // actually use them: no exact DACL entry to preserve and a
+        // readable DACL to judge entries from.
+        string existing = existingDaclKnown
+            ? ServiceMode.ExtractUserSidFromSecurityDescriptor(existingDaclSddl)
+            : null;
+        string session = existing == null && existingDaclKnown
+            ? TryGetInteractiveSessionUserSid()
+            : null;
+        string resolved = ServiceMode.ResolveEffectiveUserSid(
+            userSid, existingDaclSddl, session, existingDaclKnown);
+        if (resolved == null)
         {
-            string existing = TryGetExistingServiceUserSid(existingService);
-            if (existing != null)
-            {
-                Log("Preserving the existing service DACL user entry for the "
-                    + "maintenance operation.");
-                return existing;
-            }
+            Log("Could not determine a user SID that may safely be granted "
+                + "service access (existing DACL entry ambiguous, modified "
+                + "for another user, or unreadable); continuing without a "
+                + "per-user service DACL entry.");
         }
-
-        string session = TryGetInteractiveSessionUserSid();
-        if (session != null)
+        else if (existing != null)
+        {
+            Log("Preserving the existing service DACL user entry for the "
+                + "maintenance operation.");
+        }
+        else
         {
             Log("Using the interactive session user's SID for the maintenance operation.");
-            return session;
         }
 
-        Log("Could not determine the interactive user's SID; continuing without "
-            + "a per-user service DACL entry.");
-        return null;
+        return resolved;
     }
 
-    private static string TryGetExistingServiceUserSid(IntPtr service)
+    // The existing service DACL in SDDL form, or null. The handle must
+    // carry READ_CONTROL or the query is denied.
+    private static string TryGetExistingServiceSecurityDescriptor(IntPtr service)
     {
         _ = QueryServiceObjectSecurity(
             service, DACL_SECURITY_INFORMATION, IntPtr.Zero, 0, out uint needed);
@@ -2241,8 +2902,7 @@ internal static class ServiceHost
 
             try
             {
-                string sddl = Marshal.PtrToStringUni(sddlPointer);
-                return ServiceMode.ExtractUserSidFromSecurityDescriptor(sddl);
+                return Marshal.PtrToStringUni(sddlPointer);
             }
             finally
             {
@@ -2325,7 +2985,7 @@ internal static class ServiceHost
         return null;
     }
 
-    private static string TryGetProcessUserSid(int processId)
+    internal static string TryGetProcessUserSid(int processId)
     {
         IntPtr process = OpenProcess(0x0400 /* PROCESS_QUERY_INFORMATION */, false, (uint)processId);
         if (process == IntPtr.Zero)
@@ -2371,6 +3031,56 @@ internal static class ServiceHost
             or Win32Exception or NotSupportedException)
         {
             return null;
+        }
+        finally
+        {
+            if (token != IntPtr.Zero)
+            {
+                CloseHandle(token);
+            }
+
+            CloseHandle(process);
+        }
+    }
+
+    /// <summary>
+    /// True only when the process token is elevated (TokenElevation). An
+    /// unreadable token is not elevated: callers that spare processes on
+    /// the word of a maintenance command line must fail closed.
+    /// </summary>
+    private static bool TryIsProcessElevated(int processId)
+    {
+        IntPtr process = OpenProcess(0x0400 /* PROCESS_QUERY_INFORMATION */, false, (uint)processId);
+        if (process == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        IntPtr token = IntPtr.Zero;
+        try
+        {
+            if (!OpenProcessToken(process, 0x0008 /* TOKEN_QUERY */, ref token)
+                || token == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            // TOKEN_ELEVATION { DWORD TokenIsElevated; } (class 20).
+            IntPtr buffer = Marshal.AllocHGlobal(sizeof(int));
+            try
+            {
+                return GetTokenInformation(token, 20, buffer, sizeof(int), out _)
+                    && Marshal.ReadInt32(buffer) != 0;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException
+            or Win32Exception or NotSupportedException)
+        {
+            return false;
         }
         finally
         {
@@ -2482,21 +3192,32 @@ internal static class ServiceHost
         return ApplyServiceSecurity(service, userSid) && ok;
     }
 
-    private static bool ApplyServiceSecurity(IntPtr service, string userSid)
+    /// <summary>
+    /// The SID that may be spliced into the service DACL (pure for tests):
+    /// exactly the SID the maintenance command resolved once
+    /// (<see cref="ResolveEffectiveUserSid"/> -- supplied user, preserved
+    /// DACL entry, or interactive session user), trimmed, or null when it
+    /// is not a valid user SID. There is no second, implicit resolution
+    /// here: re-resolving at DACL time could silently substitute a
+    /// different subject (the session user found by a second scan, or the
+    /// elevated administrator account running this process) for the user
+    /// the operation was authorised for, granting that account start/stop
+    /// rights and preferences ACLs instead. A null result simply means
+    /// the DACL has no per-user entry.
+    /// </summary>
+    internal static string ResolveServiceSecuritySid(string userSid)
     {
-        // An invalid supplied SID is dropped, never spliced into the
-        // descriptor. Install normally resolves the effective user first
-        // (existing DACL / session user); as a last resort use the session
-        // user, then this process's user only when that is a real user SID
-        // (never SYSTEM, and never silently the elevated admin account
-        // when a session user exists).
-        string sid = ServiceMode.IsValidUserSid(userSid)
-            ? userSid.Trim()
-            : TryGetInteractiveSessionUserSid()
-                ?? (ServiceMode.IsValidUserSid(WindowsIdentity.GetCurrent().User?.Value)
-                    ? WindowsIdentity.GetCurrent().User.Value
-                    : null);
-        string sddl = ServiceMode.BuildSecurityDescriptor(sid);
+        string trimmed = userSid?.Trim();
+        return ServiceMode.IsValidUserSid(trimmed) ? trimmed : null;
+    }
+
+    private static bool ApplyServiceSecurity(IntPtr service, string userSid) =>
+        ApplySecurityDescriptor(
+            service,
+            ServiceMode.BuildSecurityDescriptor(ResolveServiceSecuritySid(userSid)));
+
+    private static bool ApplySecurityDescriptor(IntPtr service, string sddl)
+    {
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out IntPtr descriptor, out _))
         {
             Log($"Cannot create the service security descriptor: {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
@@ -2606,6 +3327,68 @@ internal static class ServiceHost
         catch (Exception e)
         {
             Log("Cannot write the service registry mirror: " + e.Message);
+        }
+    }
+
+    private static void ReadRegistryMirror(out string executablePath, out string prefsPath)
+    {
+        executablePath = null;
+        prefsPath = null;
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(
+                ServiceMode.RegistryKeyPath, writable: false);
+            executablePath = key?.GetValue(ServiceMode.RegistryExeValue) as string;
+            prefsPath = key?.GetValue(ServiceMode.RegistryPrefsValue) as string;
+        }
+        catch (Exception e)
+        {
+            Log("Cannot read the service registry mirror: " + e.Message);
+        }
+    }
+
+    // Restores the registry mirror captured before an install, deleting
+    // values (or the whole key) that did not exist before it.
+    private static void RestoreRegistryMirror(string executablePath, string prefsPath)
+    {
+        try
+        {
+            if (executablePath == null && prefsPath == null)
+            {
+                RemoveRegistryMirror();
+                return;
+            }
+
+            using var key = Registry.LocalMachine.CreateSubKey(
+                ServiceMode.RegistryKeyPath, writable: true);
+            if (key == null)
+            {
+                return;
+            }
+
+            if (executablePath == null)
+            {
+                key.DeleteValue(ServiceMode.RegistryExeValue, throwOnMissingValue: false);
+            }
+            else
+            {
+                key.SetValue(
+                    ServiceMode.RegistryExeValue, executablePath, RegistryValueKind.String);
+            }
+
+            if (prefsPath == null)
+            {
+                key.DeleteValue(ServiceMode.RegistryPrefsValue, throwOnMissingValue: false);
+            }
+            else
+            {
+                key.SetValue(
+                    ServiceMode.RegistryPrefsValue, prefsPath, RegistryValueKind.String);
+            }
+        }
+        catch (Exception e)
+        {
+            Log("Cannot restore the service registry mirror: " + e.Message);
         }
     }
 
@@ -3092,6 +3875,20 @@ internal static class ServiceHost
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct QUERY_SERVICE_CONFIGW
+    {
+        public uint dwServiceType;
+        public uint dwStartType;
+        public uint dwErrorControl;
+        public IntPtr lpBinaryPathName;
+        public IntPtr lpLoadOrderGroup;
+        public uint dwTagId;
+        public IntPtr lpDependencies;
+        public IntPtr lpServiceStartName;
+        public IntPtr lpDisplayName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct SERVICE_DESCRIPTION
     {
         public IntPtr lpDescription;
@@ -3180,6 +3977,9 @@ internal static class ServiceHost
     private static extern IntPtr CreateServiceW(IntPtr scManager, string serviceName, string displayName,
         uint desiredAccess, uint serviceType, uint startType, uint errorControl, string binaryPathName,
         string loadOrderGroup, IntPtr tagId, string dependencies, string serviceStartName, string password);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryServiceConfigW(IntPtr service, IntPtr config, uint bufferSize, out uint bytesNeeded);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ChangeServiceConfigW(IntPtr service, uint serviceType, uint startType,
