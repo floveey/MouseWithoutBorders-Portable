@@ -621,7 +621,8 @@ namespace MouseWithoutBorders
                             rec.X -= start.X;
                             rec.Y -= start.Y;
 
-                            g.DrawEllipse(new Pen(f.Color, 2), rec);
+                            using var pen = new Pen(f.Color, 2);
+                            g.DrawEllipse(pen, rec);
                         }
 
                         if (rightMouseButton)

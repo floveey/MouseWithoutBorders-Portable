@@ -27,6 +27,8 @@ internal partial class FrmMatrix
     private bool ensuringOtherOptionsFit;
     private bool portableMachineTilesConfigured;
     private bool layingOutMatrix;
+    private Action arrangeFileTransfersButton;
+    private bool syncingEasyMouseControls;
 
     protected override void OnLoad(EventArgs e)
     {
@@ -166,6 +168,7 @@ internal partial class FrmMatrix
         }
 
         ensuringOtherOptionsFit = true;
+        var sizeBeforeFit = Size;
         try
         {
             var work = (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen)?.WorkingArea
@@ -218,6 +221,21 @@ internal partial class FrmMatrix
         finally
         {
             ensuringOtherOptionsFit = false;
+            // Growing to fit must not push the window past the working area:
+            // pull it back so the grown edge stays on screen.
+            if (Size != sizeBeforeFit && WindowState == FormWindowState.Normal)
+            {
+                var work = (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen)?.WorkingArea;
+                if (work.HasValue)
+                {
+                    int left = Math.Clamp(Left, work.Value.Left, Math.Max(work.Value.Left, work.Value.Right - Width));
+                    int top = Math.Clamp(Top, work.Value.Top, Math.Max(work.Value.Top, work.Value.Bottom - Height));
+                    if (left != Left || top != Top)
+                    {
+                        Location = new Point(left, top);
+                    }
+                }
+            }
         }
     }
 
@@ -246,8 +264,16 @@ internal partial class FrmMatrix
                 UiLanguage.ForgetOriginal(checkBoxEnableKeyboardShortcuts);
             }
 
+            // The About version line is formatted with values, so regenerate
+            // it in the new language instead of translating the old caption.
+            if (aboutVersionLabel != null)
+            {
+                aboutVersionLabel.Text = AboutVersionText();
+            }
+
             UiLanguage.Apply(this, toolTip);
             RebuildLanguageComboItems();
+            matrixSurface?.RefreshLanguage();
             RefreshServiceSection();
             if (languageSelector != null)
             {
@@ -260,6 +286,9 @@ internal partial class FrmMatrix
             refreshingLanguage = false;
         }
 
+        // The translated caption can be wider than the old one; re-measure
+        // and reposition the File Transfers button for the new language.
+        arrangeFileTransfersButton?.Invoke();
         EnsureOtherOptionsFits();
     }
 
@@ -273,7 +302,9 @@ internal partial class FrmMatrix
         {
             UiLanguage.Text("Always"), UiLanguage.Text("Hold Ctrl"), UiLanguage.Text("Hold Shift"),
         });
-        comboBoxEasyMouseOption.Text = UiLanguage.Text(PortableEasyMouseActivationText(easyMouseOption));
+        // Select by index, never by caption: the captions are translated,
+        // so matching English text would clear the selection in Chinese.
+        comboBoxEasyMouseOption.SelectedIndex = PortableEasyMouseActivationIndex(easyMouseOption);
 
         foreach (var (comboBox, hotkey) in new[]
         {
@@ -321,10 +352,13 @@ internal partial class FrmMatrix
                 int needed = edge + gap * 2 + width;
                 if (ClientSize.Width < needed) ClientSize = new Size(needed, ClientSize.Height);
                 int height = Math.Max(text.Height + 4, tabs.DisplayRectangle.Top - 2);
-                transfers.SetBounds(ClientSize.Width - gap - width, 0, width, height);
+                // Sit in the tab strip row, below the language panel that
+                // docks across the top of the window.
+                transfers.SetBounds(ClientSize.Width - gap - width, tabs.Top, width, height);
             }
             finally { arranging = false; }
         }
+        arrangeFileTransfersButton = Arrange;
         tabs.Padding = new Point(4, 3);
         Controls.Add(transfers);
         transfers.BringToFront();
@@ -499,11 +533,11 @@ internal partial class FrmMatrix
             comboBoxEasyMouseOption.Width,
             TextRenderer.MeasureText("Hold Shift", comboBoxEasyMouseOption.Font).Width + SystemInformation.VerticalScrollBarWidth + 10);
         comboBoxEasyMouseOption.Left = activationRight - comboBoxEasyMouseOption.Width;
-        comboBoxEasyMouseOption.Text = PortableEasyMouseActivationText(easyMouseOption);
+        comboBoxEasyMouseOption.SelectedIndex = PortableEasyMouseActivationIndex(easyMouseOption);
         comboBoxEasyMouseOption.Enabled = checkBoxMouseEdgeSwitching.Checked;
         comboBoxEasyMouseOption.TabIndex = checkBoxTransferFile.TabIndex + 1;
         comboBoxEasyMouseOption.Top = activationTop;
-        comboBoxEasyMouseOption.TextChanged += ComboBoxEasyMouseActivation_TextChanged;
+        comboBoxEasyMouseOption.SelectedIndexChanged += ComboBoxEasyMouseActivation_SelectedIndexChanged;
         groupBoxOtherOptions.Controls.Add(comboBoxEasyMouseOption);
 
         labelEasyMouse.Text = "Activation:";
@@ -512,40 +546,54 @@ internal partial class FrmMatrix
         groupBoxOtherOptions.Controls.Add(labelEasyMouse);
     }
 
-    private static string PortableEasyMouseActivationText(EasyMouseOption option)
+    // The activation combo is identified by index (Always / Hold Ctrl /
+    // Hold Shift), never by its translated caption text.
+    internal static int PortableEasyMouseActivationIndex(EasyMouseOption option)
     {
         return option switch
         {
-            EasyMouseOption.Ctrl => "Hold Ctrl",
-            EasyMouseOption.Shift => "Hold Shift",
-            _ => "Always",
+            EasyMouseOption.Ctrl => 1,
+            EasyMouseOption.Shift => 2,
+            _ => 0,
+        };
+    }
+
+    internal static EasyMouseOption PortableEasyMouseOptionAt(int index)
+    {
+        return index switch
+        {
+            1 => EasyMouseOption.Ctrl,
+            2 => EasyMouseOption.Shift,
+            _ => EasyMouseOption.Enable,
         };
     }
 
     private void CheckBoxMouseEdgeSwitching_CheckedChanged(object sender, EventArgs e)
     {
         comboBoxEasyMouseOption.Enabled = checkBoxMouseEdgeSwitching.Checked;
+        if (syncingEasyMouseControls)
+        {
+            return;
+        }
+
         Setting.Values.EasyMouse = checkBoxMouseEdgeSwitching.Checked
-            ? (int)PortableEasyMouseOption(comboBoxEasyMouseOption.Text)
+            ? (int)PortableEasyMouseOptionAt(comboBoxEasyMouseOption.SelectedIndex)
             : (int)EasyMouseOption.Disable;
     }
 
-    private void ComboBoxEasyMouseActivation_TextChanged(object sender, EventArgs e)
+    private void ComboBoxEasyMouseActivation_SelectedIndexChanged(object sender, EventArgs e)
     {
+        // Rebuilding the translated items clears and restores the index;
+        // that must not write preferences.
+        if (refreshingLanguage || syncingEasyMouseControls || comboBoxEasyMouseOption.SelectedIndex < 0)
+        {
+            return;
+        }
+
         if (checkBoxMouseEdgeSwitching.Checked)
         {
-            Setting.Values.EasyMouse = (int)PortableEasyMouseOption(comboBoxEasyMouseOption.Text);
+            Setting.Values.EasyMouse = (int)PortableEasyMouseOptionAt(comboBoxEasyMouseOption.SelectedIndex);
         }
-    }
-
-    private static EasyMouseOption PortableEasyMouseOption(string selection)
-    {
-        return selection switch
-        {
-            "Hold Ctrl" or "按住 Ctrl" => EasyMouseOption.Ctrl,
-            "Hold Shift" or "按住 Shift" => EasyMouseOption.Shift,
-            _ => EasyMouseOption.Enable,
-        };
     }
 
     private void RefreshPortableEasyMouseControls()
@@ -556,16 +604,29 @@ internal partial class FrmMatrix
         }
 
         EasyMouseOption option = (EasyMouseOption)Setting.Values.EasyMouse;
-        string activation = PortableEasyMouseActivationText(option);
-        if (!string.Equals(comboBoxEasyMouseOption.Text, activation, StringComparison.Ordinal))
+        // Compare indexes only. Comparing the translated caption against
+        // the English activation name mismatched every timer tick in
+        // Chinese, cleared the selection and rewrote preferences.
+        int activationIndex = PortableEasyMouseActivationIndex(option);
+        bool enabled = option != EasyMouseOption.Disable;
+        if (comboBoxEasyMouseOption.SelectedIndex == activationIndex
+            && checkBoxMouseEdgeSwitching.Checked == enabled)
         {
-            comboBoxEasyMouseOption.Text = activation;
+            return;
         }
 
-        bool enabled = option != EasyMouseOption.Disable;
-        if (checkBoxMouseEdgeSwitching.Checked != enabled)
+        // Syncing from the persisted value is not a user edit: suppress the
+        // change handlers so the per-second refresh never writes prefs.
+        syncingEasyMouseControls = true;
+        try
         {
+            comboBoxEasyMouseOption.SelectedIndex = activationIndex;
             checkBoxMouseEdgeSwitching.Checked = enabled;
+            comboBoxEasyMouseOption.Enabled = enabled;
+        }
+        finally
+        {
+            syncingEasyMouseControls = false;
         }
     }
 

@@ -5,12 +5,14 @@
 #if PORTABLE_SINGLE_FILE
 
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Windows.Forms;
 
 using MouseWithoutBorders.Class;
@@ -157,8 +159,39 @@ internal static class ServiceMode
         return false;
     }
 
-    internal static string QuoteArgument(string value) =>
-        "\"" + (value ?? string.Empty).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+    /// <summary>Quotes one argument using the standard Windows command-line rules.</summary>
+    internal static string QuoteArgument(string value)
+    {
+        value ??= string.Empty;
+        var builder = new StringBuilder(value.Length + 2);
+        builder.Append('"');
+        int backslashes = 0;
+        foreach (char c in value)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                builder.Append('\\', backslashes * 2 + 1);
+                builder.Append('"');
+            }
+            else
+            {
+                builder.Append('\\', backslashes);
+                builder.Append(c);
+            }
+
+            backslashes = 0;
+        }
+
+        builder.Append('\\', backslashes * 2);
+        builder.Append('"');
+        return builder.ToString();
+    }
 
     /// <summary>The command line registered with the service control manager.</summary>
     internal static string BuildServiceBinaryPath(string executablePath, string prefsPath) =>
@@ -170,7 +203,366 @@ internal static class ServiceMode
     /// application entry point already understands (<c>winlogon</c> / <c>default</c>).
     /// </summary>
     internal static string BuildChildCommandLine(string executablePath, string desktop, string prefsPath) =>
-        QuoteArgument(executablePath) + " " + desktop + " " + PrefsArgument + " " + QuoteArgument(prefsPath);
+        QuoteArgument(executablePath) + " " + QuoteArgument(desktop) + " " + PrefsArgument + " " + QuoteArgument(prefsPath);
+
+    /// <summary>
+    /// Whitelist for a desktop name that may travel through a service start argument
+    /// into a SYSTEM child's command line and its <c>winsta0\&lt;desktop&gt;</c> string.
+    /// Anything that could break out of one argument (quotes, backslashes, option-like
+    /// leading dashes, control characters) is rejected; ordinary desktop names such as
+    /// <c>winlogon</c>, <c>default</c> and <c>Screen-saver</c> pass unchanged.
+    /// </summary>
+    internal static bool TryNormalizeDesktopName(string desktop, out string normalized)
+    {
+        normalized = null;
+        if (string.IsNullOrWhiteSpace(desktop))
+        {
+            return false;
+        }
+
+        string candidate = desktop.Trim();
+        if (candidate.Length > 64 || candidate[0] == '-' || candidate[0] == '.')
+        {
+            return false;
+        }
+
+        foreach (char c in candidate)
+        {
+            if (!char.IsLetterOrDigit(c) && c != ' ' && c != '-' && c != '_' && c != '.')
+            {
+                return false;
+            }
+        }
+
+        normalized = candidate;
+        return true;
+    }
+
+    /// <summary>
+    /// Splits a Windows command line into arguments (quotes and backslash escapes
+    /// follow the usual rules). Returns false for an unterminated quote, in which
+    /// case callers must treat the command line as unknown.
+    /// </summary>
+    internal static bool TryParseCommandLineArguments(string commandLine, out List<string> arguments)
+    {
+        arguments = new List<string>();
+        if (string.IsNullOrWhiteSpace(commandLine))
+        {
+            return false;
+        }
+
+        var current = new StringBuilder();
+        bool inQuotes = false;
+        bool hasToken = false;
+        int i = 0;
+        while (i < commandLine.Length)
+        {
+            char c = commandLine[i];
+            if (c == '\\')
+            {
+                int run = 0;
+                while (i < commandLine.Length && commandLine[i] == '\\')
+                {
+                    run++;
+                    i++;
+                }
+
+                if (i < commandLine.Length && commandLine[i] == '"')
+                {
+                    current.Append('\\', run / 2);
+                    if (run % 2 == 1)
+                    {
+                        current.Append('"');
+                    }
+                    else
+                    {
+                        inQuotes = !inQuotes;
+                    }
+
+                    i++;
+                }
+                else
+                {
+                    current.Append('\\', run);
+                }
+
+                hasToken = true;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+                hasToken = true;
+                i++;
+                continue;
+            }
+
+            if ((c == ' ' || c == '\t') && !inQuotes)
+            {
+                if (hasToken)
+                {
+                    arguments.Add(current.ToString());
+                    current.Clear();
+                    hasToken = false;
+                }
+
+                i++;
+                continue;
+            }
+
+            current.Append(c);
+            hasToken = true;
+            i++;
+        }
+
+        if (hasToken)
+        {
+            arguments.Add(current.ToString());
+        }
+
+        return !inQuotes && arguments.Count > 0;
+    }
+
+    /// <summary>
+    /// Decides whether a same-named process may be terminated to restart the desktop
+    /// instances. Fail-closed: the current process, an unknown/unparseable command
+    /// line, the <c>--service</c> host itself, any maintenance/clipboard-helper
+    /// invocation and the winlogon-desktop instance are never terminated.
+    /// </summary>
+    internal static bool ShouldTerminateOnServiceRestart(int processId, int currentProcessId, string commandLine)
+    {
+        if (processId <= 0 || processId == currentProcessId)
+        {
+            return false;
+        }
+
+        if (!TryParseCommandLineArguments(commandLine, out var arguments))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < arguments.Count; i++)
+        {
+            string arg = arguments[i];
+            if (arg.Equals(ServiceArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(InstallArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(UninstallArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(StartArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(StopArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(StatusArgument, StringComparison.OrdinalIgnoreCase)
+                || arg.Equals(PortableApplication.ClipboardHelperArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        // The desktop name is positional: only the first argument can be winlogon.
+        return arguments.Count < 2
+            || !arguments[1].Equals("winlogon", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>True when the command line's positional desktop argument matches.</summary>
+    internal static bool CommandLineDesktopEquals(string commandLine, string desktop) =>
+        TryParseCommandLineArguments(commandLine, out var arguments)
+        && arguments.Count > 1
+        && arguments[1].Equals(desktop, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when a command line is a desktop instance the service launched:
+    /// this executable, a winlogon/default desktop argument and a <c>--prefs</c>
+    /// value (matching <paramref name="prefsPath"/> when one is given). Used to
+    /// clean up orphaned SYSTEM instances without touching the interactive copy,
+    /// which has no desktop argument.
+    /// </summary>
+    internal static bool IsServiceChildCommandLine(string commandLine, string executablePath, string prefsPath)
+    {
+        if (!TryParseCommandLineArguments(commandLine, out var arguments) || arguments.Count < 2)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(executablePath) && !PathsEqual(arguments[0], executablePath))
+        {
+            return false;
+        }
+
+        if (!arguments[1].Equals("winlogon", StringComparison.OrdinalIgnoreCase)
+            && !arguments[1].Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        for (int i = 2; i < arguments.Count; i++)
+        {
+            string value = null;
+            if (arguments[i].Equals(PrefsArgument, StringComparison.OrdinalIgnoreCase)
+                && i + 1 < arguments.Count)
+            {
+                value = arguments[i + 1];
+            }
+            else if (arguments[i].StartsWith(PrefsArgument + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                value = arguments[i][(PrefsArgument.Length + 1)..];
+            }
+
+            if (value != null)
+            {
+                return string.IsNullOrEmpty(prefsPath) || PathsEqual(value, prefsPath);
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Strict shape check for an interactive user's SID before it is spliced into a
+    /// security descriptor or an ACL. Only local/domain users
+    /// (<c>S-1-5-21-...-RID</c>) and Microsoft Entra users (<c>S-1-12-1-...</c>)
+    /// qualify, so well-known privileged or broad SIDs (SYSTEM, Administrators,
+    /// Everyone, ...) and any SDDL injection attempt are rejected.
+    /// </summary>
+    internal static bool IsValidUserSid(string sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid) || sid.Length > 184 || sid.Trim() != sid)
+        {
+            return false;
+        }
+
+        string[] parts = sid.Split('-');
+        if (parts.Length < 8
+            || !parts[0].Equals("S", StringComparison.OrdinalIgnoreCase)
+            || parts[1] != "1")
+        {
+            return false;
+        }
+
+        bool domainUser = parts[2] == "5" && parts[3] == "21";
+        bool entraUser = parts[2] == "12" && parts[3] == "1";
+        if (!domainUser && !entraUser)
+        {
+            return false;
+        }
+
+        for (int i = 4; i < parts.Length; i++)
+        {
+            string part = parts[i];
+            if (part.Length == 0 || part.Length > 10)
+            {
+                return false;
+            }
+
+            foreach (char c in part)
+            {
+                if (c < '0' || c > '9')
+                {
+                    return false;
+                }
+            }
+
+            if (!uint.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out uint value)
+                || (i == parts.Length - 1 && value == 0))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Validates a <c>--prefs</c> path handed to an elevated maintenance command.
+    /// The elevated side registers it with the service and grants ACLs on its
+    /// folder, so it must be an absolute local path to the preferences file
+    /// itself: no UNC/device paths, no drive-root folder (the ACL grant would
+    /// cover the whole drive) and nothing under the Windows directory.
+    /// </summary>
+    internal static bool TryValidatePrefsPath(string prefsPath, string windowsDirectory, out string normalized)
+    {
+        normalized = null;
+        if (!TryNormalizeWindowsPath(prefsPath, out string candidate))
+        {
+            return false;
+        }
+
+        string[] segments = candidate.Split('\\');
+        if (segments.Length < 3
+            || !segments[^1].Equals(PortableApplication.SettingsFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(windowsDirectory)
+            && TryNormalizeWindowsPath(windowsDirectory, out string windows)
+            && (candidate.Equals(windows, StringComparison.OrdinalIgnoreCase)
+                || candidate.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        normalized = candidate;
+        return true;
+    }
+
+    private static bool TryNormalizeWindowsPath(string path, out string normalized)
+    {
+        normalized = null;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string candidate = path.Trim();
+        if (candidate.Length < 3
+            || !char.IsAsciiLetter(candidate[0])
+            || candidate[1] != ':'
+            || (candidate[2] != '\\' && candidate[2] != '/'))
+        {
+            return false;
+        }
+
+        var segments = new List<string> { candidate[..2] };
+        foreach (string segment in candidate[3..].Replace('/', '\\').Split('\\'))
+        {
+            if (segment.Length == 0 || segment == ".")
+            {
+                continue;
+            }
+
+            if (segment == "..")
+            {
+                if (segments.Count > 1)
+                {
+                    segments.RemoveAt(segments.Count - 1);
+                }
+
+                continue;
+            }
+
+            if (segment.EndsWith('.') || segment.EndsWith(' '))
+            {
+                return false;
+            }
+
+            foreach (char c in segment)
+            {
+                if (c < ' ' || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*')
+                {
+                    return false;
+                }
+            }
+
+            segments.Add(segment);
+        }
+
+        if (segments.Count < 2)
+        {
+            return false;
+        }
+
+        normalized = string.Join("\\", segments);
+        return true;
+    }
 
     /// <summary>Extracts the executable from a service command line.</summary>
     internal static string GetExecutableFromCommandLine(string commandLine)
@@ -250,9 +642,9 @@ internal static class ServiceMode
     internal static string BuildSecurityDescriptor(string userSid)
     {
         string descriptor = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;CR;;;AU)(A;;CCLCSWRPWPDTLOCRRC;;;PU)";
-        if (!string.IsNullOrWhiteSpace(userSid))
+        if (IsValidUserSid(userSid))
         {
-            descriptor += "(A;;RPWPDTLO;;;" + userSid + ")";
+            descriptor += "(A;;RPWPDTLO;;;" + userSid.Trim() + ")";
         }
 
         return descriptor + "S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)";
@@ -319,6 +711,16 @@ internal static class ServiceMode
     /// </summary>
     internal static bool TryStartService(string desktop = null)
     {
+        if (!string.IsNullOrWhiteSpace(desktop)
+            && !TryNormalizeDesktopName(desktop, out desktop))
+        {
+            // Never forward an unvalidated desktop name into the service, where it
+            // would end up in a SYSTEM child's command line. Start without it so
+            // the winlogon/default instances are still ensured.
+            Logger.Log("Ignoring an invalid desktop name for the service start request.");
+            desktop = null;
+        }
+
         IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {

@@ -277,6 +277,10 @@ internal partial class FrmMatrix
             sharing.Add(receivingLabel);
             receivingFolderPath = Explanation(ReceivingFolderText());
             receivingFolderPath.Name = "receivingFolderPath";
+            // A filesystem path is user data: without this, UiLanguage.Apply
+            // remembers the first path as the label's original caption and a
+            // language switch restores it over a newly chosen folder.
+            receivingFolderPath.Tag = "UserData";
             sharing.Add(receivingFolderPath);
             const string receivingHelp = "Used for new drag/drop transfers when you aren't dropping into an Explorer folder. Existing transfers keep their destination.\n\nDefault: Desktop \\ MouseWithoutBorders.";
             toolTip.SetToolTip(receivingLabel, receivingHelp);
@@ -366,25 +370,30 @@ internal partial class FrmMatrix
         ? TransferReceivePreferences.DesktopFolder : Setting.Values.DefaultReceivingFolder;
     private void ChooseReceivingFolder(object sender, EventArgs e)
     {
-        using var dialog = new FolderBrowserDialog { Description = "Choose the default receiving folder on this PC", UseDescriptionForTitle = true, SelectedPath = ReceivingFolderText() };
+        using var dialog = new FolderBrowserDialog { Description = UiLanguage.Text("Receiving folder on this PC"), UseDescriptionForTitle = true, SelectedPath = ReceivingFolderText() };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
         {
             string folder = TransferReceivePreferences.NormalizeFolder(dialog.SelectedPath);
             TransferReceivePreferences.ValidateWritable(folder);
-            Setting.Values.SetDefaultReceivingFolder(folder); receivingFolderPath.Text = ReceivingFolderText();
+            Setting.Values.SetDefaultReceivingFolder(folder); UpdateReceivingFolderText();
         }
         catch (Exception error) { SettingsError(error); }
     }
     private void ResetReceivingFolder(object sender, EventArgs e)
     {
-        try { Setting.Values.SetDefaultReceivingFolder(""); receivingFolderPath.Text = ReceivingFolderText(); }
+        try { Setting.Values.SetDefaultReceivingFolder(""); UpdateReceivingFolderText(); }
         catch (Exception error) { SettingsError(error); }
+    }
+    private void UpdateReceivingFolderText()
+    {
+        receivingFolderPath.Text = ReceivingFolderText();
+        UiLanguage.ForgetOriginal(receivingFolderPath);
     }
     private void SettingsError(Exception error)
     {
         Logger.Log("Settings: " + error.Message);
-        MessageBox.Show(this, error.Message, UiLanguage.Text("Could not change setting"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        MessageBox.Show(IsDisposed ? null : this, error.Message, UiLanguage.Text("Could not change setting"), MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private void AddPortableSettingsTab()
@@ -447,7 +456,7 @@ internal partial class FrmMatrix
 
     private void RefreshServiceSection()
     {
-        if (serviceStatusLabel == null || serviceStatusLabel.IsDisposed)
+        if (IsDisposed || serviceStatusLabel == null || serviceStatusLabel.IsDisposed)
         {
             return;
         }
@@ -490,15 +499,55 @@ internal partial class FrmMatrix
         serviceUninstallButton.Enabled = !serviceBusy && state == ServiceInstallState.InstalledForThisPath;
     }
 
+    // Persists UseService durably before any restart is offered: the restarted
+    // copy and the service host read the flag from disk, so the coalesced async
+    // writer must not still be holding the old value. Safe to call after this
+    // window is disposed (the service operation already happened); only the
+    // error dialog is skipped then.
+    private bool TrySetUseService(bool value)
+    {
+        try
+        {
+            Setting.Values.UseService = value;
+            Setting.Values.SaveSettingsSynchronously();
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (IsDisposed)
+            {
+                Logger.Log("Settings: " + error.Message);
+            }
+            else
+            {
+                RefreshServiceSection();
+                SettingsError(error);
+            }
+
+            return false;
+        }
+    }
+
     private void ServiceInstallButton_Click(object sender, EventArgs e)
     {
-        var state = ServiceMode.Query(out string registeredPath, out _);
+        var state = ServiceMode.Query(out string registeredPath, out bool running);
         string registeredPrefs = ServiceMode.GetPrefsFromCommandLine(registeredPath);
         bool prefsMatch = ServiceMode.PathsEqual(registeredPrefs, PortableApplication.CurrentSettingsPath);
 
-        if (state == ServiceInstallState.InstalledForThisPath && prefsMatch)
+        if (state == ServiceInstallState.InstalledForThisPath && prefsMatch
+            && (!Setting.Values.UseService || running))
         {
-            Setting.Values.UseService = true;
+            // "Enable service mode" (registration already matches) or the service
+            // is already running: nothing to rewrite, just persist and restart.
+            // The remaining matched-but-not-running case is "Repair service
+            // registration…": fall through to Install below so the registration,
+            // preferences path and DACL are rewritten and the service is started,
+            // instead of only offering a restart that changes nothing.
+            if (!TrySetUseService(true))
+            {
+                return;
+            }
+
             RefreshServiceSection();
             OfferRestartForServiceMode();
             return;
@@ -520,14 +569,27 @@ internal partial class FrmMatrix
             serviceBusy = false;
             if (result == ServiceInstallResult.Succeeded)
             {
-                Setting.Values.UseService = true;
+                // Persist even if the window closed during the UAC prompt,
+                // otherwise the installed service would read UseService=false
+                // from disk and exit. Only the UI part needs the window.
+                bool persisted = TrySetUseService(true);
+                if (IsDisposed || !persisted)
+                {
+                    return;
+                }
+
                 RefreshServiceSection();
                 OfferRestartForServiceMode();
                 return;
             }
 
+            if (IsDisposed)
+            {
+                return;
+            }
+
             RefreshServiceSection();
-            MessageBox.Show(this, ServiceMode.DescribeFailure(result, "installed"),
+            MessageBox.Show(IsDisposed ? null : this, ServiceMode.DescribeFailure(result, "installed"),
                 UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
         });
     }
@@ -549,9 +611,16 @@ internal partial class FrmMatrix
             serviceBusy = false;
             if (result == ServiceInstallResult.Succeeded)
             {
-                Setting.Values.UseService = false;
+                // Persist even if the window closed during the UAC prompt, so a
+                // later start does not try to use the removed service.
+                bool persisted = TrySetUseService(false);
+                if (IsDisposed || !persisted)
+                {
+                    return;
+                }
+
                 RefreshServiceSection();
-                MessageBox.Show(this,
+                MessageBox.Show(IsDisposed ? null : this,
                     Common.RunWithNoAdminRight
                         ? UiLanguage.Text("The service was removed and service mode is off.")
                         : UiLanguage.Text("The service was removed and service mode is off. This copy is still running as SYSTEM; exit it and start Mouse Without Borders normally."),
@@ -559,21 +628,27 @@ internal partial class FrmMatrix
                 return;
             }
 
+            if (IsDisposed)
+            {
+                return;
+            }
+
             RefreshServiceSection();
-            MessageBox.Show(this, ServiceMode.DescribeFailure(result, "uninstalled"),
+            MessageBox.Show(IsDisposed ? null : this, ServiceMode.DescribeFailure(result, "uninstalled"),
                 UiLanguage.Text("System service mode"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
         });
     }
 
     private void OfferRestartForServiceMode()
     {
-        if (!Common.RunWithNoAdminRight)
+        if (IsDisposed || !Common.RunWithNoAdminRight)
         {
-            // Already the SYSTEM instance the service launched.
+            // Already the SYSTEM instance the service launched, or the window
+            // closed while the service operation was in flight.
             return;
         }
 
-        if (MessageBox.Show(this,
+        if (MessageBox.Show(IsDisposed ? null : this,
             UiLanguage.Format("The service is ready. Restart {0} now to use it?\r\n\r\nUntil you restart, this window keeps running as before.", Application.ProductName),
             UiLanguage.Text("System service mode"),
             MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
@@ -603,7 +678,7 @@ internal partial class FrmMatrix
         {
             Common.MainForm.Text = Setting.Values.MyID;
             MachineStuff.AssertOneInstancePerDesktopSession();
-            MessageBox.Show(this, UiLanguage.Format("Cannot restart {0}: {1}", Application.ProductName, error.Message),
+            MessageBox.Show(IsDisposed ? null : this, UiLanguage.Format("Cannot restart {0}: {1}", Application.ProductName, error.Message),
                 Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }

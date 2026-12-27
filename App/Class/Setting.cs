@@ -1348,10 +1348,19 @@ namespace MouseWithoutBorders.Class
 
                 lock (_loadingSettingsLock)
                 {
+                    bool previous = _properties.UseService;
                     _properties.UseService = value;
                     if (!PauseInstantSaving)
                     {
-                        SaveSettings();
+                        // The service host and a restarted copy read this flag from
+                        // disk, so it must be durable before the UI offers a restart;
+                        // the coalesced async writer could still hold the old value.
+                        try { SaveSettingsSynchronously(); }
+                        catch
+                        {
+                            _properties.UseService = previous;
+                            throw;
+                        }
                     }
                 }
             }

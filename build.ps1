@@ -67,8 +67,11 @@ if ($RunTests) {
         $testExitCode = $LASTEXITCODE
         # The test runner sometimes writes failure details only to its
         # TestResults log instead of the console; surface them for CI.
-        $testLogs = Get-ChildItem -Path (Join-Path $PSScriptRoot 'artifacts\tests') -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 3
+        # @(...) keeps $testLogs an (empty) array when no logs exist; a bare
+        # pipeline would leave it $null and foreach over $null throws under
+        # Set-StrictMode, masking the real test failure.
+        $testLogs = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'artifacts\tests') -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 3)
         foreach ($testLog in $testLogs) {
             Write-Host "----- $($testLog.FullName) (last 200 lines) -----"
             Get-Content $testLog.FullName -Tail 200 -ErrorAction SilentlyContinue | Write-Host

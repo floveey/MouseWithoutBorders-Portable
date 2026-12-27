@@ -171,6 +171,54 @@ public sealed class UiLanguageTests
         Assert.AreEqual(UiLanguage.English, parsed.Properties.Language);
     }
 
+    [TestMethod]
+    public void EasyMouseActivationIsIdentifiedByIndexNotCaption()
+    {
+        // The combo captions are translated, so selection must round-trip
+        // through the index in both languages. Matching the English caption
+        // against Chinese items used to clear the selection every second.
+        foreach (string language in new[] { UiLanguage.Chinese, UiLanguage.English })
+        {
+            UiLanguage.SetLanguage(language);
+            using var combo = new System.Windows.Forms.ComboBox
+            {
+                DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList,
+            };
+            combo.Items.AddRange(new object[]
+            {
+                UiLanguage.Text("Always"), UiLanguage.Text("Hold Ctrl"), UiLanguage.Text("Hold Shift"),
+            });
+            foreach (var option in new[] { EasyMouseOption.Enable, EasyMouseOption.Ctrl, EasyMouseOption.Shift })
+            {
+                combo.SelectedIndex = FrmMatrix.PortableEasyMouseActivationIndex(option);
+                Assert.AreEqual(option, FrmMatrix.PortableEasyMouseOptionAt(combo.SelectedIndex), language);
+            }
+        }
+
+        Assert.AreEqual(0, FrmMatrix.PortableEasyMouseActivationIndex(EasyMouseOption.Disable));
+        Assert.AreEqual(EasyMouseOption.Enable, FrmMatrix.PortableEasyMouseOptionAt(-1));
+        Assert.AreEqual(EasyMouseOption.Enable, FrmMatrix.PortableEasyMouseOptionAt(99));
+    }
+
+    [TestMethod]
+    public void DynamicTransferAndStatusCaptionsTranslate()
+    {
+        UiLanguage.SetLanguage(UiLanguage.Chinese);
+        Assert.AreEqual("等待连接…", UiLanguage.Text("Waiting…"));
+        Assert.AreEqual("● 连接错误", UiLanguage.Text("● Connection error"));
+        Assert.AreEqual("3 个文件", UiLanguage.Format("{0} files", 3));
+        Assert.AreEqual("2 个文件夹", UiLanguage.Format("{0} folders", 2));
+        Assert.AreEqual("✓  已发送 3 个文件", UiLanguage.Format("✓  {0} files sent", 3));
+        Assert.AreEqual("✓  已接收 1 个文件", UiLanguage.Format("✓  {0} file received", 1));
+        Assert.AreEqual("✓  已完成", UiLanguage.Text("✓  Completed"));
+        Assert.AreEqual("4 个项目", UiLanguage.Format("{0} items", 4));
+        Assert.AreEqual("文件", UiLanguage.Text("files"));
+
+        UiLanguage.SetLanguage(UiLanguage.English);
+        Assert.AreEqual("Waiting…", UiLanguage.Text("Waiting…"));
+        Assert.AreEqual("3 files", UiLanguage.Format("{0} files", 3));
+    }
+
     private static string[] Placeholders(string text) =>
         Regex.Matches(text, @"\{\d+\}").Select(match => match.Value).Distinct().ToArray();
 }

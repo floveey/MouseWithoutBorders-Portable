@@ -11,6 +11,15 @@ namespace MouseWithoutBorders;
 
 internal partial class FrmMatrix
 {
+    private Label aboutVersionLabel;
+
+    // Formatted with values, so it is regenerated on every language switch
+    // (see RefreshLanguage) instead of being translated as a caption.
+    private static string AboutVersionText() => UiLanguage.Format(
+        "Portable   ·   Version {0}   ·   {1}",
+        Application.ProductVersion,
+        RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant());
+
     private void AddAboutTab()
     {
         var tab = new TabPage { Text = "About", Name = "aboutTab", BackColor = tabPageOther.BackColor };
@@ -33,10 +42,10 @@ internal partial class FrmMatrix
             Font = headingFont,
             Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
         };
-        var version = new Label
+        var version = aboutVersionLabel = new Label
         {
-            Name = "aboutVersion", AutoSize = true,
-            Text = UiLanguage.Format("Portable   ·   Version {0}   ·   {1}", Application.ProductVersion, RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()),
+            Name = "aboutVersion", AutoSize = true, Tag = "UserData",
+            Text = AboutVersionText(),
         };
         logo.Disposed += (_, _) => logo.Image?.Dispose();
         title.Disposed += (_, _) => headingFont.Dispose();

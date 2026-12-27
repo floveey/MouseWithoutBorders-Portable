@@ -33,7 +33,9 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     internal Color Amber => Pick(SystemColors.WindowText, 0x9b5200, 0xffc57a);
     internal Color Error => Pick(SystemColors.WindowText, 0xb93326, 0xffada6);
     internal Color Tint(bool sending) => sending ? Pick(SystemColors.Window, 0xeaf2ff, 0x243b55) : Pick(SystemColors.Window, 0xe6f6ef, 0x193e38);
-    internal Color Fill => Pick(SystemColors.WindowText, 0x00a571, 0x47d6a8);
+    // In high contrast the fill must differ from both the Window track and
+    // its WindowText border, so use Highlight instead of WindowText.
+    internal Color Fill => Pick(SystemColors.Highlight, 0x00a571, 0x47d6a8);
     internal void Style(Button button, bool outline = true)
     {
         button.FlatStyle = FlatStyle.Flat;
@@ -77,11 +79,13 @@ internal sealed class ClearTransfersDialog : System.Windows.Forms.Form
         // sized itself to its widest row and anchored that block at the
         // left edge, so when font/DPI scaling widened the dialog the
         // title sat at x=2 instead of the middle of the client area.
+        var titleFont = new Font(Font, FontStyle.Bold);
         title = new Label
         {
             Text = UiLanguage.Text("Clear finished transfers?"), AutoSize = true,
-            Font = new Font(Font, FontStyle.Bold), Margin = Padding.Empty
+            Font = titleFont, Margin = Padding.Empty
         };
+        title.Disposed += (_, _) => titleFont.Dispose();
         message = new Label
         {
             Text = UiLanguage.Text("This removes finished transfers from the list.\nYour files and active transfers stay in place."),
@@ -197,7 +201,7 @@ internal sealed class TransferRoute : Control
 
 internal sealed class TransferMeter : ProgressBar
 {
-    private Color fill, track;
+    private Color fill, track, border;
     internal TransferMeter()
     {
         Maximum = 1000;
@@ -218,15 +222,27 @@ internal sealed class TransferMeter : ProgressBar
 
     internal void PaintValue(int value, Color color, TransferTheme palette)
     {
-        if (fill == color && track == palette.Border && Value == value) return;
-        fill = color; track = palette.Border;
+        // High contrast: a Window track outlined in WindowText, so the
+        // Highlight fill and the remaining track are both visible. Other
+        // themes keep the flat border-colored rail.
+        Color nextTrack = palette.Contrast ? SystemColors.Window : palette.Border;
+        Color nextBorder = palette.Contrast ? SystemColors.WindowText : Color.Empty;
+        if (fill == color && track == nextTrack && border == nextBorder && Value == value) return;
+        fill = color; track = nextTrack; border = nextBorder;
         Value = value;
         Invalidate();
     }
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.Clear(track);
+        int inset = border.IsEmpty ? 0 : 1;
         using var brush = new SolidBrush(fill);
-        e.Graphics.FillRectangle(brush, 0, 0, Width * Value / Maximum, Height);
+        e.Graphics.FillRectangle(brush, inset, inset,
+            Math.Max(0, (Width - inset * 2) * Value / Maximum), Math.Max(0, Height - inset * 2));
+        if (!border.IsEmpty && Width > 1 && Height > 1)
+        {
+            using var pen = new Pen(border);
+            e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
     }
 }

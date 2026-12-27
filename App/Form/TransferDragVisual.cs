@@ -17,7 +17,13 @@ internal sealed class TransferDragVisual : System.Windows.Forms.Form
     private static TransferDragVisual current;
     private readonly TransferIconCache icons = new(highResolution: true);
     private TransferPreviewItem[] items = Array.Empty<TransferPreviewItem>();
-    private string caption = "files";
+    private string captionName;
+    private int captionCount;
+
+    // Computed at paint time so the caption follows the current language;
+    // a single file keeps its own (user data) name.
+    private string Caption => captionName
+        ?? (captionCount > 1 ? UiLanguage.Format("{0} items", captionCount) : UiLanguage.Text("files"));
     private bool drawing;
     private bool renderFailed;
     internal TransferDragVisual()
@@ -51,7 +57,7 @@ internal sealed class TransferDragVisual : System.Windows.Forms.Form
     internal static void HideImage()
     {
         if (current == null) return;
-        current.Hide(); current.items = Array.Empty<TransferPreviewItem>(); current.caption = "files";
+        current.Hide(); current.items = Array.Empty<TransferPreviewItem>(); current.captionName = null; current.captionCount = 0;
         current.renderFailed = false;
     }
     internal static void SetFiles(TransferPreviewItem[] selection)
@@ -60,7 +66,8 @@ internal sealed class TransferDragVisual : System.Windows.Forms.Form
         if (selection.Length > QueuedFileTransfer.MaxFiles || selection.Any(p => p == null || !TransferJournal.ValidName(p.Name))) return;
         current ??= new TransferDragVisual();
         current.items = DragPreviewSelection.Representatives(selection);
-        current.caption = selection.Length == 1 ? selection[0].Name : selection.Length + " items";
+        current.captionName = selection.Length == 1 ? selection[0].Name : null;
+        current.captionCount = selection.Length;
         current.PaintLayer();
     }
     private void IconLoaded()
@@ -76,7 +83,7 @@ internal sealed class TransferDragVisual : System.Windows.Forms.Form
         try
         {
             var artwork = items.Length == 0 ? new[] { icons.Get("", false) } : items.Select(p => icons.Get(p.Name, p.IsDirectory)).ToArray();
-            using var bitmap = DragPreviewRendering.Draw(artwork, caption, DeviceDpi);
+            using var bitmap = DragPreviewRendering.Draw(artwork, Caption, DeviceDpi);
             LayeredDragWindow.Update(Handle, Location, bitmap);
         }
         catch (Exception error)
@@ -142,13 +149,13 @@ internal static class TransferDropDestination
             {
                 using var picker = new FolderBrowserDialog
                 {
-                    Description = "The drop location changed or could not be identified. Choose where to save the files.",
+                    Description = UiLanguage.Text("The drop location changed or could not be identified. Choose where to save the files."),
                     UseDescriptionForTitle = true,
                     SelectedPath = TransferReceivePreferences.ResolveFolder(configured, TransferReceivePreferences.DesktopFolder),
                 };
                 return TransferDialogs.Show(owner => picker.ShowDialog(owner)) == DialogResult.OK ? picker.SelectedPath : null;
             });
-        if (folder != null && !Directory.Exists(folder)) throw new IOException("The destination folder is unavailable.");
+        if (folder != null && !Directory.Exists(folder)) throw new IOException(UiLanguage.Text("The destination folder is unavailable."));
         return folder;
     }
 

@@ -21,7 +21,12 @@ internal sealed partial class TransferCenter
         protected bool Folded;
         protected readonly ToolTip Tips = new();
         protected readonly TransferMeter Progress = new();
-        protected readonly Button Pause = new CommandButton(), Cancel = new CommandButton { Text = "Cancel" };
+        // Glyph identity, not Text, decides what CommandButton paints, so Text
+        // can carry the localized caption. Tag keeps UiLanguage.Apply from
+        // translating (or caching as the English original) captions that
+        // Commands localizes itself on every refresh.
+        protected readonly CommandButton Pause = new() { Tag = "UserData" },
+            Cancel = new() { Text = "Cancel", Glyph = CommandGlyph.Cancel, Tag = "UserData" };
         private readonly Button openFile = new() { Name = "openTransferFile", Text = "Open", Visible = false };
         private readonly Button clearItem = new() { Name = "clearTransferItem", Text = "Clear", Visible = false };
         private string localPath;
@@ -78,15 +83,23 @@ internal sealed partial class TransferCenter
         {
             adjacent = neighbors;
             PauseAction = action;
+            // Pause is painted as a glyph; Resume/Retry are text buttons. The
+            // caption is localized either way and never identifies the glyph.
+            Pause.Glyph = action == "Pause" ? CommandGlyph.Pause : CommandGlyph.None;
             if (action != null)
             {
-                // "Pause" is painted as a glyph by CommandButton, so its Text stays the
-                // English identity; Resume/Retry are text buttons and get translated.
-                string display = action == "Pause" ? "Pause" : UiLanguage.Text(action);
+                string display = UiLanguage.Text(action);
                 if (Pause.Text != display) Pause.Text = display;
-                Pause.AccessibleName = UiLanguage.Text(action);
-                Tips.SetToolTip(Pause, UiLanguage.Text(action));
+                Pause.AccessibleName = display;
+                Tips.SetToolTip(Pause, display);
             }
+            // Cancel is constructed once, so refresh its caption, accessible
+            // name and tooltip here to follow a language switch.
+            string cancel = UiLanguage.Text("Cancel");
+            if (Cancel.Text != cancel) Cancel.Text = cancel;
+            if (Cancel.AccessibleName != cancel) Cancel.AccessibleName = cancel;
+            string cancelTip = UiLanguage.Text(group ? "Cancel the unfinished items in this folder" : "Cancel this transfer");
+            if (Tips.GetToolTip(Cancel) != cancelTip) Tips.SetToolTip(Cancel, cancelTip);
             Pause.Visible = showPause = !Folded && action != null;
             Cancel.Visible = showCancel = !Folded && canCancel;
             clearItem.Visible = showClear = !Folded && canClear;
@@ -173,7 +186,7 @@ internal sealed partial class TransferCenter
             int gap = U(4), x = Width;
             void Place(Button button, bool show)
             {
-                int width = button == openFile || button == clearItem || (button == Pause && Pause.Text != "Pause")
+                int width = button == openFile || button == clearItem || (button == Pause && Pause.Glyph == CommandGlyph.None)
                     ? ButtonWidth(button, button.Text) : height;
                 button.SetBounds(x - width, top, width, height);
                 if (show) x -= width + gap;
@@ -217,19 +230,30 @@ internal sealed partial class TransferCenter
             base.Dispose(disposing);
         }
 
+        // Which glyph a command button paints, independent of its localized
+        // caption. None means an ordinary text button (Resume/Retry).
+        protected enum CommandGlyph { None, Pause, Cancel }
+
         // Keep normal keyboard, focus and accessibility behavior for glyphs.
-        private sealed class CommandButton : Button
+        protected sealed class CommandButton : Button
         {
+            private CommandGlyph glyph;
+            internal CommandGlyph Glyph
+            {
+                get => glyph;
+                set { if (glyph == value) return; glyph = value; Invalidate(); }
+            }
+
             protected override void OnPaint(PaintEventArgs e)
             {
-                if (Text is not ("Pause" or "Cancel")) { base.OnPaint(e); return; }
+                if (Glyph == CommandGlyph.None) { base.OnPaint(e); return; }
                 var g = e.Graphics;
                 bool hot = ClientRectangle.Contains(PointToClient(MousePosition));
                 g.Clear(hot ? FlatAppearance.MouseOverBackColor : Parent.BackColor);
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 float x = Width / 2f, y = Height / 2f, d = Math.Min(Width, Height) * .19f;
                 using var stroke = new Pen(ForeColor, Math.Max(1.4f, d / 3));
-                if (Text == "Pause")
+                if (Glyph == CommandGlyph.Pause)
                 {
                     g.DrawLine(stroke, x - d / 2, y - d, x - d / 2, y + d);
                     g.DrawLine(stroke, x + d / 2, y - d, x + d / 2, y + d);

@@ -105,6 +105,7 @@ internal partial class FrmMatrix
         private readonly LatencyPlot graph = new() { Name = "latencyHistory", TabStop = false };
         private ConnectionActivity.Entry[] events = [];
         private int offset;
+        private double traffic;
         internal string Highlight { get; private set; }
         private Reading[] readings = [];
 
@@ -123,6 +124,7 @@ internal partial class FrmMatrix
             miniLog.TextAlign = older.TextAlign = newer.TextAlign = ContentAlignment.MiddleRight;
             heading.ForeColor = recent.ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : Color.DarkGreen;
             rate.TextAlign = range.TextAlign = ContentAlignment.MiddleRight;
+            rate.Tag = range.Tag = "UserData";
             Controls.AddRange([heading, rate, miniLog, graph, columns, recent, range, newer, older]);
             tips.SetToolTip(miniLog, "Open or refresh the diagnostic log, including connection errors and detailed network readings.");
             tips.SetToolTip(graph, "TCP round trips. Lower is better. Gaps mean no timing data. Select a computer below to highlight its line.");
@@ -140,11 +142,48 @@ internal partial class FrmMatrix
                 for (int j = 0; j < 3; ++j)
                 {
                     var cell = Caption("", $"event{i}column{j}");
+                    // Times, machine names and already-translated messages
+                    // are data, not captions for UiLanguage.Apply.
+                    cell.Tag = "UserData";
                     cell.BackColor = SystemColors.Window;
                     cell.ForeColor = SystemColors.WindowText;
                     Controls.Add(history[i, j] = cell);
                 }
             ResumeLayout(false);
+            UiLanguage.Changed += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            // Regenerate every dynamic caption in the new language instead
+            // of waiting for the next one-second refresh.
+            rate.Text = UiLanguage.Format("Files  {0} MiB/s", traffic.ToString("N2"));
+            foreach (var row in rows)
+            {
+                row.Bind(row.Data);
+            }
+
+            columns.AccessibleName = string.Join(", ",
+                new[] { "Computer", "Status", "Pointer", "Ping", "Jitter", "UDP loss" }.Select(UiLanguage.Text));
+            columns.Invalidate();
+            graph.Invalidate();
+            ShowPage(offset);
+            PerformLayout();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                UiLanguage.Changed -= OnLanguageChanged;
+            }
+
+            base.Dispose(disposing);
         }
 
         private void SelectPeer(Reading item)
@@ -163,6 +202,7 @@ internal partial class FrmMatrix
         internal void Display(Reading[] values, double traffic, ConnectionActivity.Entry[] activity)
         {
             readings = values;
+            this.traffic = traffic;
             if (!values.Any(x => x.HasSamples && x.Name == Highlight)) Highlight = null;
             rate.Text = UiLanguage.Format("Files  {0} MiB/s", traffic.ToString("N2"));
             for (int i = 0; i < rows.Length; ++i) rows[i].Bind(values.ElementAtOrDefault(i));
@@ -201,7 +241,11 @@ internal partial class FrmMatrix
             int header = line + gap;
             int plotHeight = Math.Max(1, height - header * 2 - (1 + PeerCount + PageSize) * line - gap * 2);
             int right = inset + w;
-            int link = Math.Min(w / 5, TextRenderer.MeasureText("Mini Log", Font).Width + gap);
+            int link = Math.Min(w / 5, Math.Max(
+                TextRenderer.MeasureText(UiLanguage.Text("Mini Log"), Font).Width,
+                Math.Max(
+                    TextRenderer.MeasureText(UiLanguage.Text("Newer"), Font).Width,
+                    TextRenderer.MeasureText(UiLanguage.Text("Older"), Font).Width)) + gap);
             int y = gap;
             heading.SetBounds(inset, y, w / 2, header);
             rate.SetBounds(inset + w / 2, y, w - w / 2 - link - inset, header);

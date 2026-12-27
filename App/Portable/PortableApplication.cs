@@ -72,6 +72,29 @@ internal static class PortableApplication
 
     internal static bool PrepareFirstLaunch()
     {
+        if (IsServiceLaunchedInstance)
+        {
+            // The service only launches instances for an existing preferences file
+            // on the winlogon/default desktop, where no dialog may ever block
+            // waiting for input. A missing or corrupt preferences file (including
+            // a corrupt backup) is logged and this instance exits; the service
+            // monitor relaunches it once the preferences are readable again.
+            try
+            {
+                var settings = PortableSettingsStore.Read(CurrentSettingsPath);
+                IsInstalledCopy = IsPortableInstallation(settings);
+                UiLanguage.SetLanguage(settings.Properties.Language);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException
+                or UnauthorizedAccessException)
+            {
+                Logger.Log("Service-launched instance cannot load preferences from "
+                    + CurrentSettingsPath + ": " + ex.Message);
+                return false;
+            }
+        }
+
         if (File.Exists(CurrentSettingsPath) || File.Exists(CurrentSettingsPath + ".bak"))
         {
             try
@@ -104,13 +127,6 @@ internal static class PortableApplication
 
                 return false;
             }
-        }
-
-        if (IsServiceLaunchedInstance)
-        {
-            // The service only launches instances for an existing preferences file.
-            // Never show setup UI on the sign-in/lock desktop.
-            return false;
         }
 
         while (true)

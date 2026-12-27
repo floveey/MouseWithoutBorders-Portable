@@ -5,7 +5,6 @@
 using System;
 using System.Globalization;
 using System.IO;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 
 // <summary>
@@ -162,8 +161,13 @@ internal static class Encryption
         return new CryptoStream(encryptedStream, decryptor, CryptoStreamMode.Read);
     }
 
-    // Sends or receives the cleartext salt + IV header. Mirrors the tolerant socket-close
-    // handling used elsewhere so an expected remote disconnect does not surface as an error.
+    // Sends or receives the cleartext salt + IV header. A disconnect here must
+    // fail the handshake immediately: swallowing it used to leave a zero or
+    // partial header and still run the 100,000-iteration PBKDF2 key derivation
+    // for a peer that was already gone (so every empty connect/disconnect cost
+    // a full derivation). Callers already handle IOException from stream setup
+    // the same way they handled it from the first read/write after it, and the
+    // wire format is unchanged.
     private static void ExchangeEncryptionHeader(Stream stream, byte[] header, bool send)
     {
         try
@@ -180,11 +184,7 @@ internal static class Encryption
         catch (IOException e)
         {
             Logger.Log($"{nameof(ExchangeEncryptionHeader)}: Exception {(send ? "writing" : "reading")} the encryption header to the socket stream: {e.InnerException?.GetType()}/{e.Message}. (This is expected when the remote machine closes the connection during desktop switch or reconnection.)");
-
-            if (e is not EndOfStreamException && e.InnerException is not (SocketException or ObjectDisposedException))
-            {
-                throw;
-            }
+            throw;
         }
     }
 

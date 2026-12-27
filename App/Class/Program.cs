@@ -12,6 +12,7 @@
 // </history>
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Drawing.Printing;
@@ -276,6 +277,15 @@ namespace MouseWithoutBorders.Class
                     CommandEventHandler.StartListening();
                 }
 
+#if PORTABLE_SINGLE_FILE
+                if (runningAsSystem
+                    && (firstArg.Equals("winlogon", StringComparison.OrdinalIgnoreCase)
+                        || firstArg.Equals("default", StringComparison.OrdinalIgnoreCase)))
+                {
+                    StartServiceChildWatchdog();
+                }
+#endif
+
 #if !PORTABLE_SINGLE_FILE
                 Application.EnableVisualStyles();
                 _ = Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -460,8 +470,110 @@ namespace MouseWithoutBorders.Class
             Application.Run(new FrmInputCallback());
         }
 
+#if PORTABLE_SINGLE_FILE
+        /// <summary>
+        /// Backstop for a service-launched SYSTEM instance whose monitor is gone
+        /// (service stopped or uninstalled while this instance kept running): exit
+        /// once service mode is explicitly off in the preferences or disabled by
+        /// policy. A transient preferences read failure never exits the instance,
+        /// and the exit deliberately bypasses the normal quit path so stale
+        /// in-memory settings cannot be saved back over the user's change and no
+        /// dialog can appear on the sign-in desktop.
+        /// </summary>
+        private static void StartServiceChildWatchdog()
+        {
+            var watchdog = new System.Threading.Thread(() =>
+            {
+                int disabledPolls = 0;
+                while (true)
+                {
+                    System.Threading.Thread.Sleep(15_000);
+                    try
+                    {
+                        bool policyDisabled =
+                            PowerToys.GPOWrapper.GPOWrapper.GetConfiguredMwbAllowServiceModeValue()
+                                == PowerToys.GPOWrapper.GpoRuleConfigured.Disabled;
+                        bool turnedOff = ServiceHost.ReadUseServiceState(
+                            PortableApplication.CurrentSettingsPath) == UseServiceState.Disabled;
+                        if (policyDisabled || turnedOff)
+                        {
+                            if (++disabledPolls >= 2)
+                            {
+                                Logger.Log("Service mode is off or disabled by policy; "
+                                    + "the service-launched instance is exiting.");
+                                Environment.Exit(0);
+                            }
+                        }
+                        else
+                        {
+                            disabledPolls = 0;
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Logger.Log(e);
+                    }
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "Service child watchdog",
+            };
+            watchdog.Start();
+        }
+#endif
+
         internal static void StartService()
         {
+#if PORTABLE_SINGLE_FILE
+            // The service host and the winlogon instance are this same executable,
+            // so killing by process name would kill the service itself. Only a
+            // SYSTEM instance may terminate stale desktop instances, and only ones
+            // whose command line positively identifies them as neither the service
+            // nor the winlogon instance; an interactive copy just notifies the
+            // service, whose monitor relaunches whatever is missing.
+            if (!Common.RunWithNoAdminRight && !string.IsNullOrEmpty(Common.BinaryName))
+            {
+                try
+                {
+                    using Process me = Process.GetCurrentProcess();
+                    foreach (Process pp in Process.GetProcessesByName(Common.BinaryName))
+                    {
+                        using (pp)
+                        {
+                            if (pp.Id == me.Id)
+                            {
+                                continue;
+                            }
+
+                            string commandLine = ServiceHost.TryGetProcessCommandLine(pp.Id);
+                            if (!ServiceMode.ShouldTerminateOnServiceRestart(pp.Id, me.Id, commandLine))
+                            {
+                                Logger.LogDebug(
+                                    $"Not terminating process {pp.Id}: service, winlogon or unknown command line.");
+                                continue;
+                            }
+
+                            Logger.Log(string.Format(
+                                CultureInfo.InvariantCulture, "Killing process {0}.", pp.Id));
+                            try
+                            {
+                                pp.Kill();
+                            }
+                            catch (Exception e) when (e is Win32Exception or InvalidOperationException
+                                or NotSupportedException)
+                            {
+                                Logger.Log($"Cannot terminate process {pp.Id}: {e.Message}");
+                            }
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Log(e);
+                }
+            }
+#else
             if (Common.RunWithNoAdminRight)
             {
                 return;
@@ -485,6 +597,7 @@ namespace MouseWithoutBorders.Class
             {
                 Logger.Log(e);
             }
+#endif
 
             Service.StartMouseWithoutBordersService();
         }

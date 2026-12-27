@@ -23,6 +23,27 @@ using PowerToys.GPOWrapper;
 namespace MouseWithoutBorders.Core;
 
 /// <summary>
+/// Result of reading the UseService flag. <see cref="Unavailable"/> (missing file,
+/// sharing violation, partially written or corrupt JSON) is deliberately distinct
+/// from an explicit <see cref="Disabled"/>: a transient read failure must never be
+/// mistaken for the user turning service mode off.
+/// </summary>
+internal enum UseServiceState
+{
+    Enabled,
+    Disabled,
+    Unavailable,
+}
+
+/// <summary>What the service monitor should do for a <see cref="UseServiceState"/>.</summary>
+internal enum MonitorDecision
+{
+    LaunchInstances,
+    WaitAndRetry,
+    StopService,
+}
+
+/// <summary>
 /// The Windows service entry point and its elevated maintenance commands, hosted in the
 /// same single-file executable as the application.
 /// </summary>
@@ -74,10 +95,13 @@ internal static class ServiceHost
     private const uint SERVICE_CHANGE_CONFIG = 0x0002;
     private const uint SERVICE_STOP = 0x0020;
     private const uint SERVICE_DELETE = 0x10000;
+    private const uint WRITE_DAC = 0x00040000;
 
     private const uint DACL_SECURITY_INFORMATION = 0x00000004;
     private const uint SERVICE_CONFIG_DESCRIPTION = 1;
     private const uint SERVICE_CONFIG_FAILURE_ACTIONS = 2;
+    private const uint SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
+    private const uint ErrorServiceSpecificError = 1066;
 
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorServiceMarkedForDelete = 1072;
@@ -85,6 +109,13 @@ internal static class ServiceHost
 
     private static string _prefsPath;
     private static IntPtr _statusHandle;
+    private static volatile int _serviceExitCode;
+
+    // Desktop instances this monitor launched (PID -> process start time ticks, so
+    // a recycled PID is never mistaken for our child). Terminated when the monitor
+    // stops for any reason, so no SYSTEM instance outlives the service.
+    private static readonly Dictionary<int, long> LaunchedChildren = new();
+    private static readonly object LaunchedChildrenLock = new();
     private static readonly ManualResetEventSlim StopEvent = new(false);
     private static readonly ManualResetEventSlim CheckNowEvent = new(false);
     private static readonly Dictionary<string, List<DateTime>> LaunchAttempts = new(StringComparer.OrdinalIgnoreCase);
@@ -95,19 +126,43 @@ internal static class ServiceHost
 
     internal static int Run(string[] args)
     {
-        ServiceMode.TryGetArgumentValue(args, ServiceMode.PrefsArgument, out string prefsPath);
-        _prefsPath = ResolvePrefsPath(prefsPath);
+        bool hasPrefs = ServiceMode.TryGetArgumentValue(args, ServiceMode.PrefsArgument, out string prefsPath);
+        string windowsDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string validatedPrefs = null;
+        bool prefsValid = hasPrefs
+            && ServiceMode.TryValidatePrefsPath(prefsPath, windowsDirectory, out validatedPrefs);
 
         if (ServiceMode.HasArgument(args, ServiceMode.InstallArgument))
         {
-            ServiceMode.TryGetArgumentValue(args, ServiceMode.UserSidArgument, out string userSid);
+            // The elevated install registers this path with the service and grants
+            // ACLs on its folder, so an unvalidated path must never reach it.
+            if (!prefsValid)
+            {
+                _prefsPath = null;
+                Log("Refusing to install the service: the --prefs path is missing or invalid.");
+                return 1;
+            }
+
+            _prefsPath = validatedPrefs;
+            if (ServiceMode.TryGetArgumentValue(args, ServiceMode.UserSidArgument, out string userSid)
+                && !ServiceMode.IsValidUserSid(userSid))
+            {
+                Log("Refusing to install the service: the --user-sid value is not a valid user SID.");
+                return 1;
+            }
+
             return Install(_prefsPath, userSid);
         }
 
         if (ServiceMode.HasArgument(args, ServiceMode.UninstallArgument))
         {
+            // Removal must always be possible: an invalid --prefs only narrows the
+            // orphan sweep to this executable instead of blocking the uninstall.
+            _prefsPath = prefsValid ? validatedPrefs : null;
             return Uninstall(_prefsPath);
         }
+
+        _prefsPath = ResolvePrefsPath(prefsValid ? validatedPrefs : null);
 
         if (ServiceMode.HasArgument(args, ServiceMode.StartArgument))
         {
@@ -150,9 +205,12 @@ internal static class ServiceHost
         {
             using var key = Registry.LocalMachine.OpenSubKey(ServiceMode.RegistryKeyPath, writable: false);
             if (key?.GetValue(ServiceMode.RegistryPrefsValue) is string registered
-                && !string.IsNullOrWhiteSpace(registered))
+                && ServiceMode.TryValidatePrefsPath(
+                    registered,
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    out string validated))
             {
-                return Path.GetFullPath(registered);
+                return validated;
             }
         }
         catch (Exception)
@@ -235,6 +293,16 @@ internal static class ServiceHost
             desktopArg = Marshal.PtrToStringUni(second);
         }
 
+        if (!string.IsNullOrWhiteSpace(desktopArg)
+            && !ServiceMode.TryNormalizeDesktopName(desktopArg, out desktopArg))
+        {
+            // A service start argument is reachable by any interactive user (the
+            // DACL grants SERVICE_START); never let it inject extra arguments into
+            // the SYSTEM child's command line.
+            Log("Ignoring an invalid desktop name in the service start arguments.");
+            desktopArg = null;
+        }
+
         var worker = new System.Threading.Thread(() => MonitorLoop(desktopArg))
         {
             IsBackground = true,
@@ -246,7 +314,7 @@ internal static class ServiceHost
         Log($"Service started. Executable={Environment.ProcessPath} Prefs={_prefsPath}");
 
         worker.Join();
-        ReportStatus(SERVICE_STOPPED);
+        ReportStatus(SERVICE_STOPPED, exitCode: _serviceExitCode);
         Log("Service stopped.");
     }
 
@@ -269,7 +337,7 @@ internal static class ServiceHost
         }
     }
 
-    private static void ReportStatus(uint state, uint waitHint = 0)
+    private static void ReportStatus(uint state, uint waitHint = 0, int exitCode = 0)
     {
         if (_statusHandle == IntPtr.Zero)
         {
@@ -283,24 +351,35 @@ internal static class ServiceHost
             dwControlsAccepted = state == SERVICE_RUNNING
                 ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
                 : 0,
-            dwWin32ExitCode = 0,
-            dwServiceSpecificExitCode = 0,
+            // A nonzero exit code (with failure-actions-on-non-crash-failures set at
+            // install time) makes the SCM restart the service instead of leaving
+            // service mode silently dead after an unexpected monitor failure.
+            dwWin32ExitCode = exitCode == 0 ? 0 : ErrorServiceSpecificError,
+            dwServiceSpecificExitCode = (uint)exitCode,
             dwCheckPoint = 0,
             dwWaitHint = waitHint,
         };
         _ = SetServiceStatus(_statusHandle, ref status);
     }
 
+    /// <summary>
+    /// Only an explicit <see cref="UseServiceState.Disabled"/> stops the service.
+    /// A transient read failure keeps the monitor (and the already running desktop
+    /// instances) alive and retries on the next poll instead of stopping with a
+    /// success exit code the SCM would never restart.
+    /// </summary>
+    internal static MonitorDecision DecideMonitorAction(UseServiceState state) => state switch
+    {
+        UseServiceState.Enabled => MonitorDecision.LaunchInstances,
+        UseServiceState.Disabled => MonitorDecision.StopService,
+        _ => MonitorDecision.WaitAndRetry,
+    };
+
     private static void MonitorLoop(string desktopArg)
     {
+        int unavailablePolls = 0;
         try
         {
-            if (!File.Exists(_prefsPath))
-            {
-                Log($"Preferences file not found: {_prefsPath}. Stopping; reinstall service mode from Settings to repair the path.");
-                return;
-            }
-
             while (!StopEvent.IsSet)
             {
                 if (GPOWrapper.GetConfiguredMwbAllowServiceModeValue() == GpoRuleConfigured.Disabled)
@@ -309,13 +388,30 @@ internal static class ServiceHost
                     return;
                 }
 
-                if (!ReadUseService(_prefsPath))
+                switch (DecideMonitorAction(ReadUseServiceState(_prefsPath)))
                 {
-                    Log("Service mode is turned off in the preferences; stopping the service.");
-                    return;
-                }
+                    case MonitorDecision.StopService:
+                        Log("Service mode is turned off in the preferences; stopping the service.");
+                        return;
+                    case MonitorDecision.WaitAndRetry:
+                        unavailablePolls++;
+                        if (unavailablePolls == 1 || unavailablePolls % 12 == 0)
+                        {
+                            Log($"Cannot read the service mode flag from {_prefsPath} "
+                                + $"(attempt {unavailablePolls}); keeping the service running and retrying.");
+                        }
 
-                EnsureDesktopInstances(desktopArg);
+                        break;
+                    default:
+                        if (unavailablePolls > 0)
+                        {
+                            Log("Preferences are readable again; resuming desktop instance checks.");
+                            unavailablePolls = 0;
+                        }
+
+                        EnsureDesktopInstances(desktopArg);
+                        break;
+                }
 
                 // Wake immediately on session change, otherwise poll. The poll also
                 // covers a desktop instance that exited without a session event.
@@ -325,35 +421,58 @@ internal static class ServiceHost
         }
         catch (Exception e)
         {
+            // Nonzero exit so the SCM failure actions restart the service.
+            _serviceExitCode = 1;
             Log("Service monitor failed: " + e);
+        }
+        finally
+        {
+            TerminateLaunchedChildren();
         }
     }
 
     /// <summary>Reads only the UseService flag; never creates or rewrites preferences.</summary>
-    internal static bool ReadUseService(string prefsPath)
+    internal static bool ReadUseService(string prefsPath) =>
+        ReadUseServiceState(prefsPath) == UseServiceState.Enabled;
+
+    /// <summary>
+    /// Reads the UseService flag, distinguishing an explicit off from a file that
+    /// cannot be read right now (missing, locked by a writer, partially written or
+    /// corrupt). The file is opened with full sharing so a preferences replace in
+    /// progress does not fail the read.
+    /// </summary>
+    internal static UseServiceState ReadUseServiceState(string prefsPath)
     {
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(prefsPath));
-            if (!document.RootElement.TryGetProperty("properties", out var properties)
+            using var stream = new FileStream(
+                prefsPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("properties", out var properties)
+                || properties.ValueKind != JsonValueKind.Object
                 || !properties.TryGetProperty("UseService", out var useService))
             {
-                return false;
+                return UseServiceState.Disabled;
             }
 
             if (useService.ValueKind is JsonValueKind.True or JsonValueKind.False)
             {
-                return useService.GetBoolean();
+                return useService.GetBoolean() ? UseServiceState.Enabled : UseServiceState.Disabled;
             }
 
             return useService.ValueKind == JsonValueKind.Object
                 && useService.TryGetProperty("value", out var value)
-                && value.ValueKind == JsonValueKind.True;
+                && value.ValueKind == JsonValueKind.True
+                    ? UseServiceState.Enabled
+                    : UseServiceState.Disabled;
         }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException or PathTooLongException
+            or InvalidOperationException)
         {
-            Log("Cannot read the service mode flag from preferences: " + e.Message);
-            return false;
+            return UseServiceState.Unavailable;
         }
     }
 
@@ -364,6 +483,8 @@ internal static class ServiceHost
         {
             return;
         }
+
+        PruneLaunchedChildren();
 
         bool userSignedIn = IsUserSignedIn(sessionId);
         var wanted = new List<string>();
@@ -398,7 +519,12 @@ internal static class ServiceHost
             string commandLine = ServiceMode.BuildChildCommandLine(Environment.ProcessPath, desktop, _prefsPath);
             string workingDirectory = Path.GetDirectoryName(_prefsPath) ?? AppContext.BaseDirectory;
             Log($"Launching instance on desktop '{desktop}' in session {sessionId}: {commandLine}");
-            bool launched = CreateProcessAsSystemOnDesktop(commandLine, desktop, (int)sessionId, workingDirectory);
+            bool launched = CreateProcessAsSystemOnDesktop(
+                commandLine, desktop, (int)sessionId, workingDirectory, out int childProcessId);
+            if (launched && childProcessId > 0)
+            {
+                RecordLaunchedChild(childProcessId);
+            }
             Log(launched
                 ? $"Instance on desktop '{desktop}' launched."
                 : $"Failed to launch instance on desktop '{desktop}'.");
@@ -438,9 +564,12 @@ internal static class ServiceHost
         }
     }
 
+    private static string OwnProcessName =>
+        Path.GetFileNameWithoutExtension(Environment.ProcessPath) ?? "MouseWithoutBorders";
+
     private static bool IsDesktopInstanceRunning(uint sessionId, string desktop)
     {
-        foreach (var process in Process.GetProcessesByName("MouseWithoutBorders"))
+        foreach (var process in Process.GetProcessesByName(OwnProcessName))
         {
             using (process)
             {
@@ -459,9 +588,7 @@ internal static class ServiceHost
                         return true;
                     }
 
-                    if (commandLine.IndexOf(" " + desktop + " ", StringComparison.OrdinalIgnoreCase) >= 0
-                        || commandLine.EndsWith(" " + desktop, StringComparison.OrdinalIgnoreCase)
-                        || commandLine.IndexOf("\"" + desktop + "\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (ServiceMode.CommandLineDesktopEquals(commandLine, desktop))
                     {
                         return true;
                     }
@@ -494,7 +621,155 @@ internal static class ServiceHost
         return false;
     }
 
-    private static string TryGetProcessCommandLine(int processId)
+    // ------------------------------------------------------- child cleanup
+
+    private static void RecordLaunchedChild(int processId)
+    {
+        long startTicks = 0;
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            startTicks = process.StartTime.ToUniversalTime().Ticks;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            // Already gone or not inspectable; the PID alone still identifies it
+            // for the immediate cleanup path, and pruning drops it once exited.
+        }
+
+        lock (LaunchedChildrenLock)
+        {
+            LaunchedChildren[processId] = startTicks;
+        }
+    }
+
+    private static void PruneLaunchedChildren()
+    {
+        List<int> exited = null;
+        lock (LaunchedChildrenLock)
+        {
+            foreach (int processId in LaunchedChildren.Keys)
+            {
+                if (!IsProcessAlive(processId))
+                {
+                    (exited ??= new List<int>()).Add(processId);
+                }
+            }
+
+            if (exited != null)
+            {
+                foreach (int processId in exited)
+                {
+                    LaunchedChildren.Remove(processId);
+                }
+            }
+        }
+    }
+
+    private static bool IsProcessAlive(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            return !process.HasExited;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Terminates every desktop instance this monitor launched. Runs when the
+    /// monitor stops for any reason (stop request, policy, UseService turned off,
+    /// failure) so a SYSTEM instance never outlives its service.
+    /// </summary>
+    private static void TerminateLaunchedChildren()
+    {
+        Dictionary<int, long> children;
+        lock (LaunchedChildrenLock)
+        {
+            children = new Dictionary<int, long>(LaunchedChildren);
+            LaunchedChildren.Clear();
+        }
+
+        foreach (var child in children)
+        {
+            TerminateChildProcess(child.Key, child.Value);
+        }
+    }
+
+    /// <summary>
+    /// Terminates desktop instances of this executable that the service launched
+    /// earlier but no running monitor owns any more (service stopped or deleted
+    /// while they kept running). Only processes whose command line positively
+    /// matches a service child are touched; the interactive copy and unknown
+    /// command lines are left alone.
+    /// </summary>
+    private static void TerminateOrphanedServiceChildren(string prefsPath)
+    {
+        foreach (var process in Process.GetProcessesByName(OwnProcessName))
+        {
+            using (process)
+            {
+                try
+                {
+                    if (process.Id == Environment.ProcessId)
+                    {
+                        continue;
+                    }
+
+                    string commandLine = TryGetProcessCommandLine(process.Id);
+                    if (commandLine == null
+                        || !ServiceMode.IsServiceChildCommandLine(
+                            commandLine, Environment.ProcessPath, prefsPath))
+                    {
+                        continue;
+                    }
+
+                    Log($"Terminating orphaned desktop instance {process.Id}: {commandLine}");
+                    process.Kill();
+                    _ = process.WaitForExit(3000);
+                }
+                catch (Exception e) when (e is InvalidOperationException or Win32Exception
+                    or NotSupportedException)
+                {
+                    // Process exited while inspecting, or cannot be terminated.
+                }
+            }
+        }
+    }
+
+    private static void TerminateChildProcess(int processId, long expectedStartTicks)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            if (process.HasExited)
+            {
+                return;
+            }
+
+            if (expectedStartTicks != 0
+                && process.StartTime.ToUniversalTime().Ticks != expectedStartTicks)
+            {
+                // The PID was recycled; this is not the instance we launched.
+                return;
+            }
+
+            Log($"Terminating desktop instance {processId}.");
+            process.Kill();
+            _ = process.WaitForExit(3000);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException
+            or Win32Exception or NotSupportedException)
+        {
+            // Already exited, or cannot be terminated; the child's own periodic
+            // UseService/policy check is the backstop.
+        }
+    }
+
+    internal static string TryGetProcessCommandLine(int processId)
     {
         IntPtr process = OpenProcess(0x0400 /* PROCESS_QUERY_INFORMATION */ | 0x0010 /* PROCESS_VM_READ */, false, (uint)processId);
         if (process == IntPtr.Zero)
@@ -547,6 +822,22 @@ internal static class ServiceHost
 
     internal static int Install(string prefsPath, string userSid)
     {
+        if (!ServiceMode.TryValidatePrefsPath(
+                prefsPath,
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                out string validatedPrefs))
+        {
+            Log("Refusing to install the service: the preferences path is invalid.");
+            return 1;
+        }
+
+        prefsPath = validatedPrefs;
+        if (!string.IsNullOrEmpty(userSid) && !ServiceMode.IsValidUserSid(userSid))
+        {
+            Log("Refusing to install the service: the user SID is invalid.");
+            return 1;
+        }
+
         if (!IsElevated())
         {
             Log("Service install needs administrator approval; run it from Settings so Windows can ask once.");
@@ -577,8 +868,11 @@ internal static class ServiceHost
 
         try
         {
+            // WRITE_DAC is required for SetServiceObjectSecurity when updating an
+            // already installed service; without it the DACL update is denied.
             IntPtr service = OpenServiceW(scm, ServiceMode.ServiceName,
-                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP);
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP
+                | WRITE_DAC);
             if (service != IntPtr.Zero)
             {
                 try
@@ -586,6 +880,7 @@ internal static class ServiceHost
                     // Stop a running monitor first so it cannot keep launching instances
                     // from the old preferences path while the registration changes.
                     StopServiceAndWait(service);
+                    TerminateOrphanedServiceChildren(null);
                     if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
                         SERVICE_ERROR_NORMAL, binaryPath, null, IntPtr.Zero, null, null, null,
                         ServiceMode.ServiceDisplayName))
@@ -669,6 +964,7 @@ internal static class ServiceHost
                 if (error == ErrorServiceDoesNotExist)
                 {
                     Log("The service is not installed.");
+                    TerminateOrphanedServiceChildren(null);
                     RemoveRegistryMirror();
                     return 0;
                 }
@@ -680,6 +976,10 @@ internal static class ServiceHost
             try
             {
                 StopServiceAndWait(service);
+                // The stopping monitor terminates the instances it launched; sweep
+                // any orphaned SYSTEM instance of this executable it no longer
+                // owned as well, whatever preferences path it was launched with.
+                TerminateOrphanedServiceChildren(null);
                 if (!DeleteService(service))
                 {
                     Log($"Cannot delete the service: {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
@@ -765,14 +1065,33 @@ internal static class ServiceHost
             Marshal.FreeHGlobal(actionsBuffer);
         }
 
+        // Also run the failure actions when the service reports SERVICE_STOPPED
+        // with a nonzero exit code (an unexpected monitor failure), not only on
+        // a hard crash.
+        var failureFlag = new SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures = true };
+        IntPtr flagBuffer = Marshal.AllocHGlobal(Marshal.SizeOf<SERVICE_FAILURE_ACTIONS_FLAG>());
+        try
+        {
+            Marshal.StructureToPtr(failureFlag, flagBuffer, false);
+            _ = ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, flagBuffer);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(flagBuffer);
+        }
+
         ApplyServiceSecurity(service, userSid);
     }
 
     private static void ApplyServiceSecurity(IntPtr service, string userSid)
     {
-        string sid = !string.IsNullOrWhiteSpace(userSid)
-            ? userSid
-            : WindowsIdentity.GetCurrent().User?.Value;
+        // An invalid supplied SID is dropped, never spliced into the descriptor
+        // and never silently replaced with the elevated account's SID.
+        string sid = ServiceMode.IsValidUserSid(userSid)
+            ? userSid.Trim()
+            : string.IsNullOrWhiteSpace(userSid)
+                ? WindowsIdentity.GetCurrent().User?.Value
+                : null;
         string sddl = ServiceMode.BuildSecurityDescriptor(sid);
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out IntPtr descriptor, out _))
         {
@@ -859,11 +1178,11 @@ internal static class ServiceHost
         {
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             SecurityIdentifier user = null;
-            if (!string.IsNullOrWhiteSpace(userSid))
+            if (ServiceMode.IsValidUserSid(userSid))
             {
                 try
                 {
-                    user = new SecurityIdentifier(userSid);
+                    user = new SecurityIdentifier(userSid.Trim());
                 }
                 catch (ArgumentException)
                 {
@@ -974,8 +1293,16 @@ internal static class ServiceHost
     /// duplicating the winlogon process token (upstream mechanism). Unicode APIs are
     /// used throughout so portable folders with non-ASCII paths keep working.
     /// </summary>
-    private static bool CreateProcessAsSystemOnDesktop(string commandLine, string desktop, int sessionId, string workingDirectory)
+    private static bool CreateProcessAsSystemOnDesktop(
+        string commandLine, string desktop, int sessionId, string workingDirectory, out int childProcessId)
     {
+        childProcessId = 0;
+        if (!ServiceMode.TryNormalizeDesktopName(desktop, out desktop))
+        {
+            Log("Refusing to launch an instance for an invalid desktop name.");
+            return false;
+        }
+
         int winlogonPid = 0;
         for (int attempt = 0; attempt < 30 && winlogonPid == 0; attempt++)
         {
@@ -1051,6 +1378,7 @@ internal static class ServiceHost
                 return false;
             }
 
+            childProcessId = (int)processInfo.dwProcessId;
             CloseHandle(processInfo.hProcess);
             CloseHandle(processInfo.hThread);
             return true;
@@ -1116,6 +1444,13 @@ internal static class ServiceHost
     {
         public uint Type;
         public uint Delay;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_FAILURE_ACTIONS_FLAG
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fFailureActionsOnNonCrashFailures;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

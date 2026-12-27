@@ -131,6 +131,11 @@ namespace MouseWithoutBorders
             // rebuilt (and retranslated) rather than remembered as originals.
             UpdateStatusPresentation();
             UiLanguage.Apply(checkBoxEnabled);
+            toolTipHelp.SetToolTip(pictureBoxLogo,
+                Class.UiLanguage.Text("Drag to match machine physical layout. Check the checkbox to enter machine name."));
+            textBoxName.AccessibleName = Class.UiLanguage.Text("Computer name");
+            checkBoxEnabled.AccessibleName = Class.UiLanguage.Text("Enable computer");
+            Invalidate(invalidateChildren: true);
         }
 
         private void SetStatusPresentation(string firstLine, string secondLine, Color color)
@@ -183,7 +188,7 @@ namespace MouseWithoutBorders
             if (statusClient is SocketStatus.Error or SocketStatus.SendError ||
                 statusServer is SocketStatus.Error or SocketStatus.SendError)
             {
-                SetStatusPresentation("● Connection", "error", Color.Firebrick);
+                SetStatusPresentation("● Connection error", string.Empty, Color.Firebrick);
                 return;
             }
 
@@ -193,7 +198,9 @@ namespace MouseWithoutBorders
                 return;
             }
 
-            SetStatusPresentation("Waiting for", "connection", Color.DimGray);
+            // One phrase, not two fragments: fragment translation produced
+            // "等待 连接" and never matched the combined-status shortening.
+            SetStatusPresentation("Waiting…", string.Empty, Color.DimGray);
         }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]

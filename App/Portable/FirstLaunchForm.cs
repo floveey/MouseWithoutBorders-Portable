@@ -4,6 +4,7 @@
 #if PORTABLE_SINGLE_FILE
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
@@ -28,6 +29,29 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
     private readonly ComboBox languageSelector;
     private readonly Label computerNameLabel;
     private readonly bool installingExistingPreferences;
+    private readonly List<Font> ownedFonts = new();
+
+    // Fonts created for this dialog are owned by it; SystemFonts are shared
+    // and must not be disposed.
+    private Font OwnFont(Font font)
+    {
+        ownedFonts.Add(font);
+        return font;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            foreach (var font in ownedFonts)
+            {
+                font.Dispose();
+            }
+
+            ownedFonts.Clear();
+        }
+    }
 
     internal string SelectedLanguage => languageSelector.SelectedIndex == 1 ? UiLanguage.English : UiLanguage.Chinese;
 
@@ -42,9 +66,13 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         MinimizeBox = false;
         ShowInTaskbar = !installingExistingPreferences;
         TopMost = installingExistingPreferences;
-        ClientSize = new Size(640, 575);
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        BackColor = Color.White;
+        ClientSize = new Size(640, 575);
+        // System colors keep the dialog readable in high contrast, where a
+        // hard-coded white background would hide the light system text.
+        BackColor = SystemColors.Window;
+        ForeColor = SystemColors.WindowText;
 
         try
         {
@@ -81,8 +109,8 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         var titleLabel = new Label
         {
             AutoSize = true,
-            Font = new Font(SystemFonts.MessageBoxFont.FontFamily, 14F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(34, 107, 62),
+            Font = OwnFont(new Font(SystemFonts.MessageBoxFont.FontFamily, 14F, FontStyle.Bold)),
+            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(34, 107, 62),
             Location = new Point(28, 22),
             Text = installingExistingPreferences ? "Install this portable copy" : "How would you like to run it?",
         };
@@ -102,7 +130,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             Tag = "UserData",
             AutoSize = false,
-            Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
+            Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
             Location = new Point(30, 108),
             Size = new Size(578, 22),
             Text = UiLanguage.Format("This computer: {0}", Environment.MachineName),
@@ -110,7 +138,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
         var installOptionsGroup = new GroupBox
         {
-            Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
+            Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
             Location = new Point(30, 140),
             Size = new Size(580, 166),
             Text = "Install options (used only with Install for me)",
@@ -165,7 +193,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         var preferencesHeadingLabel = new Label
         {
             AutoSize = true,
-            Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
+            Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
             Location = new Point(30, 325),
             Text = "Preferences file: " + PortableApplication.SettingsFileName,
         };
@@ -175,7 +203,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Tag = "UserData",
             AutoSize = false,
             Font = SystemFonts.MessageBoxFont,
-            ForeColor = Color.FromArgb(45, 45, 45),
+            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(45, 45, 45),
             Location = new Point(33, 351),
             Size = new Size(575, 48),
         };
@@ -184,7 +212,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
-            ForeColor = Color.DimGray,
+            ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
             Location = new Point(33, 406),
             MaximumSize = new Size(575, 0),
             Text = installingExistingPreferences
@@ -195,7 +223,7 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         var privacyLabel = new Label
         {
             AutoSize = true,
-            ForeColor = Color.DimGray,
+            ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
             Font = SystemFonts.MessageBoxFont,
             Location = new Point(33, 475),
             MaximumSize = new Size(575, 0),
@@ -204,16 +232,17 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
         var installButton = new Button
         {
-            BackColor = Color.FromArgb(34, 139, 72),
+            BackColor = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(34, 139, 72),
             FlatStyle = FlatStyle.Flat,
-            Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
-            ForeColor = Color.White,
+            Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
+            ForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : Color.White,
             Location = new Point(435, 525),
             Size = new Size(175, 36),
             Text = "Install for me",
             UseVisualStyleBackColor = false,
         };
-        installButton.FlatAppearance.BorderSize = 0;
+        installButton.FlatAppearance.BorderSize = SystemInformation.HighContrast ? 1 : 0;
+        installButton.FlatAppearance.BorderColor = SystemColors.WindowText;
         installButton.Click += InstallButton_Click;
 
         var portableButton = new Button

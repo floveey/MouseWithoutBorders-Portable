@@ -19,6 +19,12 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
 {
     private static MiniLogForm activeForm;
     private readonly TextBox logTextBox;
+    private readonly Label titleLabel;
+    private readonly Label descriptionLabel;
+    private readonly Button copyButton;
+    private readonly Button exportButton;
+    private readonly Font titleFont;
+    private readonly Font logFont;
     private Action exportDiagnostics;
 
     internal static void ShowOrActivate(IWin32Window owner, string miniLog, Action exportDiagnostics = null)
@@ -33,6 +39,8 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
 
         activeForm.logTextBox.Text = miniLog ?? string.Empty;
         activeForm.exportDiagnostics = exportDiagnostics;
+        activeForm.exportButton.Visible = exportDiagnostics != null;
+        activeForm.RefreshLanguage();
         if (activeForm.WindowState == FormWindowState.Minimized)
         {
             activeForm.WindowState = FormWindowState.Normal;
@@ -60,26 +68,29 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
 
         StandaloneBranding.Apply(this);
 
-        var titleLabel = new Label
+        titleFont = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold);
+        titleLabel = new Label
         {
             AutoSize = true,
-            Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold),
+            Font = titleFont,
             Location = new Point(12, 12),
             Text = UiLanguage.Text("Diagnostic Log"),
         };
 
-        var descriptionLabel = new Label
+        descriptionLabel = new Label
         {
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             AutoSize = false,
             Location = new Point(12, 38),
             Size = new Size(676, 38),
             Text = UiLanguage.Text("Review before sharing: this report can include computer names, IP addresses, and local paths. The security key is redacted."),
         };
 
+        logFont = new Font(FontFamily.GenericMonospace, 9F);
         logTextBox = new TextBox
         {
             Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
-            Font = new Font(FontFamily.GenericMonospace, 9F),
+            Font = logFont,
             Location = new Point(12, 82),
             Multiline = true,
             ReadOnly = true,
@@ -90,7 +101,7 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
             WordWrap = false,
         };
 
-        var copyButton = new Button
+        copyButton = new Button
         {
             Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
             Location = new Point(608, 526),
@@ -100,13 +111,14 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
         };
         copyButton.Click += CopyButton_Click;
 
-        var exportButton = new Button
+        exportButton = new Button
         {
             Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
             Location = new Point(448, 526),
             Size = new Size(150, 27),
             Text = UiLanguage.Text("Export diagnostics…"),
             UseVisualStyleBackColor = true,
+            Visible = exportDiagnostics != null,
         };
         exportButton.Click += (_, _) => exportDiagnostics?.Invoke();
 
@@ -115,6 +127,43 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
         Controls.Add(logTextBox);
         Controls.Add(copyButton);
         Controls.Add(exportButton);
+
+        UiLanguage.Changed += OnLanguageChanged;
+    }
+
+    private void OnLanguageChanged(object sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            RefreshLanguage();
+        }
+    }
+
+    // Captions are regenerated in the current language; they were created
+    // already translated, so UiLanguage.Apply would remember the wrong
+    // originals.
+    private void RefreshLanguage()
+    {
+        Text = UiLanguage.Text("Mouse Without Borders — Diagnostic Log");
+        titleLabel.Text = UiLanguage.Text("Diagnostic Log");
+        descriptionLabel.Text = UiLanguage.Text("Review before sharing: this report can include computer names, IP addresses, and local paths. The security key is redacted.");
+        copyButton.Text = UiLanguage.Text("Copy &all");
+        exportButton.Text = UiLanguage.Text("Export diagnostics…");
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            UiLanguage.Changed -= OnLanguageChanged;
+        }
+
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            titleFont.Dispose();
+            logFont.Dispose();
+        }
     }
 
     private void CopyButton_Click(object sender, EventArgs e)

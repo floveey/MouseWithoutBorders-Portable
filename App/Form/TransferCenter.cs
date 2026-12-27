@@ -477,8 +477,9 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
                 var section = route.ToArray();
                 int folderCount = section.Select(r => r.Location.Folder).Where(f => f != null).Distinct(StringComparer.OrdinalIgnoreCase).Count();
                 int fileCount = section.Sum(r => r.Jobs.Count(j => !j.IsDirectory));
-                string counts = (folderCount == 0 ? "" : $"{folderCount} folder{(folderCount == 1 ? "" : "s")}  ·  ") +
-                    $"{fileCount} file{(fileCount == 1 ? "" : "s")}";
+                string counts = (folderCount == 0 ? "" : UiLanguage.Format(
+                        folderCount == 1 ? "{0} folder" : "{0} folders", folderCount) + "  ·  ") +
+                    UiLanguage.Format(fileCount == 1 ? "{0} file" : "{0} files", fileCount);
                 for (int start = 0; start < section.Length;)
                 {
                     // Do not pull a later CAD entry ahead of an intervening
@@ -499,8 +500,12 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
                     if (collapsed)
                     {
                         int n = items.Count(j => !j.IsDirectory);
-                        summary = n == 0 ? "✓  Completed" :
-                            $"✓  {n} file{(n == 1 ? "" : "s")} {(first.First.Sending ? "sent" : "received")}";
+                        summary = n == 0 ? UiLanguage.Text("✓  Completed") :
+                            UiLanguage.Format(
+                                first.First.Sending
+                                    ? n == 1 ? "✓  {0} file sent" : "✓  {0} files sent"
+                                    : n == 1 ? "✓  {0} file received" : "✓  {0} files received",
+                                n);
                     }
                     void Toggle() { folded[first.Key] = !collapsed; RefreshRows(true); }
                     foreach (var root in run)
@@ -619,6 +624,11 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
     private void OnLanguageChanged(object sender, EventArgs e)
     {
         if (IsDisposed) return;
+        // Row Pause/Cancel buttons paint a glyph chosen by identity, not by
+        // caption (TransferRows.cs CommandGlyph), and carry Tag "UserData"
+        // from construction so Apply leaves their captions alone; the
+        // RefreshRows below re-localizes caption, accessible name and
+        // tooltip through TransferRow.Commands. No pre-scan is needed.
         UiLanguage.Apply(this);
         titleClock.Reset();
         RefreshRows(true);

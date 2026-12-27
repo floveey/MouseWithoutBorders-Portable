@@ -132,8 +132,20 @@ internal static class PortableClipboardProcess
             if (hwnd != IntPtr.Zero) NativeMethods.PostMessage(hwnd, SharedConst.QUIT_CMD, IntPtr.Zero, IntPtr.Zero);
             if (!process.WaitForExit(1500))
             {
-                process.Kill();
-                process.WaitForExit(500);
+                try
+                {
+                    process.Kill();
+                    process.WaitForExit(500);
+                }
+                catch (Exception e) when (e is InvalidOperationException
+                    or System.ComponentModel.Win32Exception)
+                {
+                    // The helper exited on its own between the timeout and
+                    // Kill (InvalidOperationException), or the OS refused to
+                    // terminate it (Win32Exception, e.g. it runs as another
+                    // user). Shutdown must not fail either way.
+                    Logger.Log("Clipboard helper could not be terminated: " + e.Message);
+                }
             }
         }
     }

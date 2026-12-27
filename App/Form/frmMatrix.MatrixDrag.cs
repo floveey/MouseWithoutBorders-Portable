@@ -99,6 +99,28 @@ internal partial class FrmMatrix
 
         private void OwnerDeactivate(object sender, EventArgs e) => FinishDrag(false);
 
+        // Accessible names, the hover tooltip and the painted status lines
+        // are generated text, so regenerate them in the new language. While
+        // dragging, the tooltip stays suppressed; FinishDrag restores it
+        // from the already-updated AccessibleDescription.
+        internal void RefreshLanguage()
+        {
+            AccessibleName = UiLanguage.Text("Computer layout");
+            AccessibleDescription = UiLanguage.Text("Drag monitors to arrange computers. Use arrow keys to select a monitor and Control plus arrow keys to move it. Escape cancels a drag.");
+            foreach (var machine in order)
+            {
+                machine.NameEditor.AccessibleName = UiLanguage.Text("Computer name");
+                machine.EnabledBox.AccessibleName = UiLanguage.Text("Enable computer");
+            }
+
+            if (!dragging)
+            {
+                owner.toolTip.SetToolTip(this, AccessibleDescription);
+            }
+
+            Invalidate();
+        }
+
         internal void Arrange(Rectangle bounds)
         {
             FinishDrag(false);

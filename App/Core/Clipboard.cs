@@ -249,7 +249,8 @@ internal static partial class Clipboard
             if (image)
             {
                 using var decodedImage = Image.FromStream(m);
-                Clipboard.SetImage(new Bitmap(decodedImage));
+                // SetImage takes ownership of the bitmap and disposes it.
+                SetImage(new Bitmap(decodedImage));
                 LastClipboardEventTime = Common.GetTick();
             }
             else
@@ -705,7 +706,8 @@ internal static partial class Clipboard
                 if (fileName.Equals("image", StringComparison.OrdinalIgnoreCase))
                 {
                     using var decodedImage = Image.FromStream(m);
-                    Clipboard.SetImage(new Bitmap(decodedImage));
+                    // SetImage takes ownership of the bitmap and disposes it.
+                    SetImage(new Bitmap(decodedImage));
                     toolTipText = string.Format(
                         CultureInfo.CurrentCulture,
                         "{0} {1} from {2} is in Clipboard.",
@@ -1072,8 +1074,17 @@ internal static partial class Clipboard
         }
     }
 
+    // Takes ownership of the image: it is disposed after the clipboard
+    // write, or immediately if there is no UI thread to run on
+    // (DoSomethingInUIThread would otherwise drop the action silently).
     private static void SetImage(Image image)
     {
+        if (Common.MainForm == null || Common.MainForm.IsDisposed)
+        {
+            image.Dispose();
+            return;
+        }
+
         Common.DoSomethingInUIThread(() =>
         {
             try
