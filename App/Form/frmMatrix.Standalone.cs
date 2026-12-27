@@ -116,11 +116,15 @@ internal partial class FrmMatrix
     // Anchoring to the group box bottom (the old layout) overlapped the
     // key row at large text scaling, when the row grows but the guide
     // was still pinned to the bottom edge.
-    internal static int PairingGuideTop(int textBoxBottom, int buttonBottom) =>
-        Math.Max(textBoxBottom, buttonBottom) + UiTokens.Space4;
+    // gap/bottomClearance are device pixels: callers scale the logical
+    // token values with LogicalToDeviceUnits. A fixed 4px gap is too
+    // small at 150%/200% scaling, where the key row's bottom edge has
+    // already grown past it.
+    internal static int PairingGuideTop(int textBoxBottom, int buttonBottom, int gap = UiTokens.Space4) =>
+        Math.Max(textBoxBottom, buttonBottom) + gap;
 
-    internal static int PairingGuideRequiredHeight(int guideTop, int guideHeight) =>
-        guideTop + guideHeight + 6;
+    internal static int PairingGuideRequiredHeight(int guideTop, int guideHeight, int bottomClearance = 6) =>
+        guideTop + guideHeight + bottomClearance;
 
     private void ConfigurePairingGuide()
     {
@@ -148,9 +152,10 @@ internal partial class FrmMatrix
                 int inset = LogicalToDeviceUnits(UiTokens.Space8);
                 int width = Math.Max(1, groupBoxKeySetup.ClientSize.Width - (inset * 2));
                 int height = guide.Font.Height + 2;
-                int top = PairingGuideTop(textBoxEnc.Bottom, buttonNewKey.Bottom);
+                int top = PairingGuideTop(textBoxEnc.Bottom, buttonNewKey.Bottom,
+                    LogicalToDeviceUnits(UiTokens.Space4));
                 guide.SetBounds(inset, top, width, height);
-                int deficit = PairingGuideRequiredHeight(top, height)
+                int deficit = PairingGuideRequiredHeight(top, height, LogicalToDeviceUnits(6))
                     - groupBoxKeySetup.ClientSize.Height;
                 if (deficit > 0)
                 {

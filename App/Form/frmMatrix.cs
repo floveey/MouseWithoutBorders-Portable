@@ -219,6 +219,14 @@ namespace MouseWithoutBorders
         // search for the English opener finds nothing and slicing at -1
         // threw once a second while preferences could not be saved.
         internal const string UnsavedPreferencesSuffix = " (preferences could not be saved)";
+
+        // The zh-CN rendering of the suffix above (see UiTranslations.json),
+        // spelled with escapes so the source encoding cannot corrupt it.
+        // Stripping must know both languages: after a zh->en switch the
+        // current localized suffix is English, but the title still carries
+        // the Chinese one, and vice versa.
+        internal const string ChineseUnsavedPreferencesSuffix =
+            "\uFF08\u504F\u597D\u8BBE\u7F6E\u65E0\u6CD5\u4FDD\u5B58\uFF09";
         internal const string DirtyMarker = " *";
 
         internal static string StripTitleSuffixes(string title, string localizedSuffix)
@@ -228,7 +236,7 @@ namespace MouseWithoutBorders
             while (stripped)
             {
                 stripped = false;
-                foreach (string suffix in new[] { localizedSuffix, UnsavedPreferencesSuffix, DirtyMarker })
+                foreach (string suffix in new[] { localizedSuffix, UnsavedPreferencesSuffix, ChineseUnsavedPreferencesSuffix, DirtyMarker })
                 {
                     if (!string.IsNullOrEmpty(suffix) && result.EndsWith(suffix, StringComparison.Ordinal))
                     {

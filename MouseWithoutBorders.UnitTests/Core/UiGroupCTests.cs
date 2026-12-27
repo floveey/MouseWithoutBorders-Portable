@@ -16,7 +16,7 @@ namespace MouseWithoutBorders.UnitTests.Core;
 public sealed class UiGroupCTests
 {
     private const string EnglishSuffix = " (preferences could not be saved)";
-    private const string ChineseSuffix = "（偏好设置无法保存）";
+    private const string ChineseSuffix = "\uFF08\u504F\u597D\u8BBE\u7F6E\u65E0\u6CD5\u4FDD\u5B58\uFF09";
     private const string BaseTitle = "Mouse Without Borders 1.3.3 - Settings";
 
     [TestCleanup]
@@ -80,11 +80,11 @@ public sealed class UiGroupCTests
             "PROJECT ORIGINS AND CONTINUING WORK\r\n\r\n",
             "Copy key",
             "Unsaved changes",
-            "● This computer",
-            "● Not configured",
-            "● Connecting…",
-            "● Disconnected",
-            "● Waiting…",
+            "\u25CF This computer",
+            "\u25CF Not configured",
+            "\u25CF Connecting\u2026",
+            "\u25CF Disconnected",
+            "\u25CF Waiting\u2026",
             "The peer no longer has this transfer.",
             "Checksum mismatch. Retry will verify and replace the incomplete data.",
             "This transfer record has expired. Check received files before dragging again.",
@@ -95,7 +95,7 @@ public sealed class UiGroupCTests
             Assert.IsFalse(string.IsNullOrWhiteSpace(translated), key);
         }
 
-        Assert.AreEqual("启用 PC1", UiLanguage.Format("Enable {0}", "PC1"));
-        Assert.AreEqual("PC1：已连接", UiLanguage.Format("{0}: {1}", "PC1", "已连接"));
+        Assert.AreEqual("\u542F\u7528 PC1", UiLanguage.Format("Enable {0}", "PC1"));
+        Assert.AreEqual("PC1\uFF1A\u5DF2\u8FDE\u63A5", UiLanguage.Format("{0}: {1}", "PC1", "\u5DF2\u8FDE\u63A5"));
     }
 }
