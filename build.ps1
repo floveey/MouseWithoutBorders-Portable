@@ -64,7 +64,16 @@ if ($RunTests) {
     Write-Host 'Running unit tests'
     & $dotnet.Source test $testProject --no-build --no-restore -c $Configuration "-p:Platform=$Platform"
     if ($LASTEXITCODE -ne 0) {
-        throw "Unit tests failed (exit code $LASTEXITCODE)."
+        $testExitCode = $LASTEXITCODE
+        # The test runner sometimes writes failure details only to its
+        # TestResults log instead of the console; surface them for CI.
+        $testLogs = Get-ChildItem -Path (Join-Path $PSScriptRoot 'artifacts\tests') -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 3
+        foreach ($testLog in $testLogs) {
+            Write-Host "----- $($testLog.FullName) (last 200 lines) -----"
+            Get-Content $testLog.FullName -Tail 200 -ErrorAction SilentlyContinue | Write-Host
+        }
+        throw "Unit tests failed (exit code $testExitCode)."
     }
 }
 
