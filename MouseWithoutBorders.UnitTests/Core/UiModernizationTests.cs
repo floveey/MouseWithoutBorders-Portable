@@ -3,6 +3,9 @@
 
 using System;
 using System.Drawing;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -442,5 +445,164 @@ public sealed class UiModernizationTests
             Assert.IsTrue(tiny.Selector.Left >= margin, at);
             Assert.AreEqual(tiny.Selector.Height, tiny.Transfers.Height, at);
         }
+    }
+
+    // WinForms controls need an STA thread; the pure palette tests
+    // above do not, these control-state tests do.
+    private static void OnSta(Action action)
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { action(); }
+            catch (Exception ex) { failure = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (failure != null)
+        {
+            throw failure;
+        }
+    }
+
+    [TestMethod]
+    public void ThemeChangeMessageFilterAcceptsOnlyThemeBroadcasts()
+    {
+        static bool Filter(int msg, string? section)
+        {
+            IntPtr lParam = section == null
+                ? IntPtr.Zero
+                : Marshal.StringToHGlobalAuto(section);
+            try
+            {
+                var message = Message.Create(IntPtr.Zero, msg, IntPtr.Zero, lParam);
+                return TransferTheme.IsThemeChangeMessage(message);
+            }
+            finally
+            {
+                if (lParam != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(lParam);
+                }
+            }
+        }
+
+        Assert.IsTrue(Filter(0x0015, null), "WM_SYSCOLORCHANGE");
+        Assert.IsTrue(Filter(0x031A, null), "WM_THEMECHANGED");
+        Assert.IsTrue(Filter(0x001A, null), "WM_SETTINGCHANGE broadcast");
+        Assert.IsTrue(Filter(0x001A, "ImmersiveColorSet"));
+        Assert.IsTrue(Filter(0x001A, "immersivecolorset"), "case-insensitive");
+        Assert.IsFalse(Filter(0x001A, "Mouse"), "unrelated setting");
+        Assert.IsFalse(Filter(0x001A, "WindowMetrics"), "unrelated setting");
+        Assert.IsFalse(Filter(0x000F, null), "WM_PAINT is not a theme change");
+        Assert.IsFalse(Filter(0x001E, null), "WM_TIMECHANGE is not a theme change");
+    }
+
+    [TestMethod]
+    public void NonEditableTileNameEditorIsReadOnlyWithDisabledPalette()
+    {
+        OnSta(() =>
+        {
+            using var machine = new Machine();
+            var palette = TransferTheme.SettingsPalette;
+
+            machine.Editable = false;
+            // Enabled stays true so WinForms honors BackColor instead
+            // of forcing the system light-gray disabled face (the
+            // dark-mode patch); ReadOnly + TabStop carry the state.
+            Assert.IsTrue(machine.NameEditor.Enabled);
+            Assert.IsTrue(machine.NameEditor.ReadOnly);
+            Assert.IsFalse(machine.NameEditor.TabStop);
+            Assert.IsFalse(machine.IsEditable);
+            Assert.AreEqual(palette.DisabledBack, machine.NameEditor.BackColor);
+            Assert.AreEqual(palette.DisabledText, machine.NameEditor.ForeColor);
+
+            machine.Editable = true;
+            Assert.IsTrue(machine.NameEditor.Enabled);
+            Assert.IsFalse(machine.NameEditor.ReadOnly);
+            Assert.IsTrue(machine.NameEditor.TabStop);
+            Assert.IsTrue(machine.IsEditable);
+            Assert.AreEqual(palette.ControlBack, machine.NameEditor.BackColor);
+            Assert.AreEqual(palette.Text, machine.NameEditor.ForeColor);
+
+            // A palette refresh (theme switch) must not resurrect the
+            // editable colors on a read-only editor, or vice versa.
+            machine.Editable = false;
+            machine.RefreshTileTheme(palette);
+            Assert.AreEqual(palette.DisabledBack, machine.NameEditor.BackColor);
+            Assert.AreEqual(palette.DisabledText, machine.NameEditor.ForeColor);
+        });
+    }
+
+    [TestMethod]
+    public void GroupBoxCardGeometryKeepsTitleNotchOnBorderAtEveryScale()
+    {
+        foreach (double scale in new[] { 1.0, 1.5, 2.0 })
+        {
+            int Scale(double value) => (int)Math.Round(value * scale);
+            var client = new Size(Scale(558), Scale(244));
+            int titleHeight = Scale(16);
+            int titleWidth = Scale(140);
+            var layout = FrmMatrix.GroupBoxCardGeometry(
+                client, titleHeight, titleWidth, Scale(6), Scale(8));
+            string at = $"scale {scale}";
+
+            // Border starts half a title down and reaches the client
+            // edges; the title notch straddles that top edge.
+            Assert.AreEqual(titleHeight / 2, layout.Border.Top, at);
+            Assert.AreEqual(0, layout.Border.Left, at);
+            Assert.AreEqual(client.Width, layout.Border.Right, at);
+            Assert.AreEqual(client.Height, layout.Border.Bottom, at);
+            Assert.AreEqual(0, layout.Title.Top, at);
+            Assert.AreEqual(titleHeight, layout.Title.Height, at);
+            Assert.IsTrue(layout.Title.Top < layout.Border.Top
+                && layout.Title.Bottom > layout.Border.Top, at);
+            Assert.AreEqual(titleWidth + Scale(8), layout.Title.Width, at);
+            Assert.IsTrue(layout.Title.Right <= client.Width, at);
+        }
+
+        // No caption: no notch, border unchanged.
+        var bare = FrmMatrix.GroupBoxCardGeometry(new Size(200, 100), 16, 0, 6, 8);
+        Assert.IsTrue(bare.Title.IsEmpty);
+        Assert.AreEqual(8, bare.Border.Top);
+        // Overlong caption clamps inside the client area.
+        var clamped = FrmMatrix.GroupBoxCardGeometry(new Size(120, 100), 16, 400, 6, 8);
+        Assert.IsTrue(clamped.Title.Right <= 120);
+    }
+
+    [TestMethod]
+    public void FirstLaunchAndMiniLogFollowSettingsPalette()
+    {
+        OnSta(() =>
+        {
+            var palette = TransferTheme.SettingsPalette;
+
+            using var welcome = new MouseWithoutBorders.Core.FirstLaunchForm(
+                @"C:\Users\Sam\AppData\Local\Programs\Mouse Without Borders");
+            Assert.AreEqual(palette.Canvas, welcome.BackColor);
+            Assert.AreEqual(palette.Text, welcome.ForeColor);
+            // No control keeps the old hard-coded light colors: every
+            // button is flat-styled from the palette.
+            foreach (var button in welcome.Controls.Cast<Control>()
+                .SelectMany(c => c.Controls.Cast<Control>().Prepend(c))
+                .OfType<Button>())
+            {
+                Assert.AreEqual(FlatStyle.Flat, button.FlatStyle, button.Text);
+                Assert.IsFalse(button.UseVisualStyleBackColor, button.Text);
+            }
+
+            using var log = new MiniLogForm("diagnostic text");
+            Assert.AreEqual(palette.Canvas, log.BackColor);
+            Assert.AreEqual(palette.Text, log.ForeColor);
+            var logBox = log.Controls.OfType<TextBox>().Single();
+            Assert.AreEqual(palette.CardBack, logBox.BackColor);
+            Assert.AreEqual(palette.Text, logBox.ForeColor);
+            Assert.IsTrue(logBox.ReadOnly);
+            foreach (var button in log.Controls.OfType<Button>())
+            {
+                Assert.AreEqual(FlatStyle.Flat, button.FlatStyle, button.Text);
+            }
+        });
     }
 }

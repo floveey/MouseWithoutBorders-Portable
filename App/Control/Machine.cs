@@ -52,6 +52,11 @@ namespace MouseWithoutBorders
         partial void OnTilePresentationChanged();
         partial void PaintFlatArtwork(Graphics graphics, Rectangle bounds);
 
+        // Implemented by the standalone partial: recolors the name
+        // editor for its editable/read-only state. A no-op in a
+        // non-portable build, where Enabled carries the state.
+        partial void ApplyNameEditorPalette();
+
         internal Machine()
         {
             InitializeComponent();
@@ -113,12 +118,37 @@ namespace MouseWithoutBorders
             }
         }
 
+        // Whether the machine name can be edited right now. In the
+        // portable build this is ReadOnly, not Enabled: a disabled
+        // TextBox ignores BackColor/ForeColor and paints the system
+        // light-gray face, which stranded a bright patch on every
+        // dark-mode tile that could not be edited (local machine,
+        // connected peer). A read-only box honors the palette, so
+        // ApplyNameEditorPalette paints the muted disabled colors
+        // itself; TabStop follows so keyboard focus skips it exactly
+        // as it skipped the disabled box. The text stays selectable
+        // and copyable, which the disabled box never allowed.
+        internal bool IsEditable =>
+#if PORTABLE_SINGLE_FILE
+            textBoxName.Enabled && !textBoxName.ReadOnly;
+#else
+            textBoxName.Enabled;
+#endif
+
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         internal bool Editable
         {
-            set => textBoxName.Enabled = value;
-
-            // get { return textBoxName.Enabled;  }
+            set
+            {
+#if PORTABLE_SINGLE_FILE
+                textBoxName.ReadOnly = !value;
+                textBoxName.TabStop = value;
+                textBoxName.Enabled = true;
+                ApplyNameEditorPalette();
+#else
+                textBoxName.Enabled = value;
+#endif
+            }
         }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]

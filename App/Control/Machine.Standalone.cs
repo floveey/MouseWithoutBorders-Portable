@@ -54,8 +54,7 @@ internal partial class Machine
             }
         }
 
-        textBoxName.BackColor = palette.ControlBack;
-        textBoxName.ForeColor = palette.Text;
+        ApplyNameEditorPalette(palette);
         if (textBoxName.BorderStyle != BorderStyle.FixedSingle)
         {
             textBoxName.BorderStyle = BorderStyle.FixedSingle;
@@ -69,6 +68,26 @@ internal partial class Machine
         palette.ApplyNativeTheme(checkBoxEnabled);
         UpdateStatusPresentation();
         Invalidate(invalidateChildren: true);
+    }
+
+    // Name-editor colors for its editable/read-only state. The
+    // read-only state (local machine, connected peer) must not use
+    // Enabled=false: WinForms then forces the system light-gray face
+    // whatever BackColor says, a bright patch on the dark tile. A
+    // read-only box honors these colors, so the muted disabled pair
+    // is painted explicitly. DisabledText on DisabledBack keeps the
+    // 4.5:1 floor in both themes (see TransferTheme); high contrast
+    // gets the system GrayText/Control pair. Called from Editable
+    // (state change) and RefreshTileTheme (palette change), so the
+    // two never disagree.
+    partial void ApplyNameEditorPalette() =>
+        ApplyNameEditorPalette(TransferTheme.SettingsPalette);
+
+    internal void ApplyNameEditorPalette(TransferTheme palette)
+    {
+        bool editable = textBoxName.Enabled && !textBoxName.ReadOnly;
+        textBoxName.BackColor = editable ? palette.ControlBack : palette.DisabledBack;
+        textBoxName.ForeColor = editable ? palette.Text : palette.DisabledText;
     }
 
     // Flat tile artwork for the matrix surface and its drag preview.

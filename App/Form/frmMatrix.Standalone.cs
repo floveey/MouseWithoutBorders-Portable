@@ -873,7 +873,7 @@ internal partial class FrmMatrix
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
-        if (m.Msg is not (0x001A or 0x0015 or 0x031A)
+        if (!TransferTheme.IsThemeChangeMessage(m)
             || IsDisposed || Disposing || !settingsPaletteApplied)
         {
             return;
@@ -952,7 +952,12 @@ internal partial class FrmMatrix
                 break;
             case GroupBox group:
                 back = palette.CardBack;
-                UiTokens.ApplyRoundedCorners(group, UiTokens.CardRadius);
+                // No region clip on the group box itself: clipping the
+                // whole client rectangle rounds the title strip's top
+                // corners while the card border starts half a title
+                // lower, so the two arcs never meet. PaintGroupBoxBorder
+                // erases the native square border and redraws the card
+                // (fill, rounded arc, title) in one pass instead.
                 HookGroupBoxBorder(group);
                 break;
             case Panel panel when panel.Name == "keyboardShortcutDivider":
@@ -1125,10 +1130,22 @@ internal partial class FrmMatrix
         control.Disposed += (_, _) => nativeThemeHooked.Remove(control);
     }
 
-    // GroupBox border as a rounded card edge: the native square
-    // border is stroked over with the Divider arc, excluding the
-    // title text, and the region clip rounds the card's own corners.
-    // High contrast keeps the native border untouched.
+    // GroupBox as a rounded card. The native control paints a square
+    // border whose top edge cuts through the title, on a client area
+    // filled with the card color - including the strip above the
+    // border and the square corners outside the arc, which read as a
+    // light/dark block against the page. Stroking a rounded arc over
+    // that (the previous approach) left both borders visible.
+    // Replacing the group boxes with SettingsStack cards would be
+    // cleaner still, but SettingsStack lays its children out itself
+    // and these groups hold absolutely positioned controls (key row,
+    // matrix surface), so repainting is the low-risk route: erase
+    // the whole client area with the parent's background, fill and
+    // stroke the rounded card, punch the title notch back out, and
+    // redraw the title. Children are separate windows and paint
+    // after this, so the fill cannot cover them; transparent
+    // captions still composite over the card color. High contrast
+    // keeps the native border and title untouched.
     private void HookGroupBoxBorder(GroupBox group)
     {
         if (!groupBoxBorderHooked.Add(group))
@@ -1138,6 +1155,30 @@ internal partial class FrmMatrix
 
         group.Paint += PaintGroupBoxBorder;
         group.Disposed += (_, _) => groupBoxBorderHooked.Remove(group);
+    }
+
+    // Pure card geometry: the border rectangle starts half a title
+    // below the top (where the native border sits) and the title
+    // notch spans the measured caption plus its padding. Extracted
+    // so the 100/150/200% relationships are testable without a
+    // painted window.
+    internal readonly record struct GroupBoxCardLayout(Rectangle Border, Rectangle Title);
+
+    internal static GroupBoxCardLayout GroupBoxCardGeometry(
+        Size clientSize, int titleHeight, int titleWidth, int titleLeft, int titlePadding)
+    {
+        int borderTop = Math.Max(0, titleHeight / 2);
+        var border = new Rectangle(
+            0, borderTop,
+            Math.Max(1, clientSize.Width),
+            Math.Max(1, clientSize.Height - borderTop));
+        var title = titleWidth > 0
+            ? new Rectangle(
+                Math.Max(0, titleLeft), 0,
+                Math.Min(Math.Max(1, clientSize.Width - titleLeft), titleWidth + Math.Max(0, titlePadding)),
+                Math.Max(1, titleHeight))
+            : Rectangle.Empty;
+        return new GroupBoxCardLayout(border, title);
     }
 
     private void PaintGroupBoxBorder(object sender, PaintEventArgs e)
@@ -1153,28 +1194,74 @@ internal partial class FrmMatrix
             return;
         }
 
-        int titleHeight = group.Font.Height;
-        var border = new Rectangle(
-            0, titleHeight / 2,
-            group.ClientSize.Width, group.ClientSize.Height - (titleHeight / 2));
+        // Effective page color behind the group: nearest opaque
+        // ancestor, else the canvas every settings page sits on.
+        Color parentBack = palette.Canvas;
+        for (Control parent = group.Parent; parent != null; parent = parent.Parent)
+        {
+            if (parent.BackColor.A == 255)
+            {
+                parentBack = parent.BackColor;
+                break;
+            }
+        }
+
         string title = group.Text.Replace("&", string.Empty);
-        int titleWidth = string.IsNullOrEmpty(title)
+        int titleWidth = string.IsNullOrWhiteSpace(title)
             ? 0
             : TextRenderer.MeasureText(title, group.Font).Width;
-        var state = e.Graphics.Save();
+        var layout = GroupBoxCardGeometry(
+            group.ClientSize, group.Font.Height, titleWidth,
+            group.LogicalToDeviceUnits(6), group.LogicalToDeviceUnits(8));
+
+        var graphics = e.Graphics;
+        // Erase the native square border, its title and the card
+        // color the native paint filled the title strip and square
+        // corners with.
+        using (var erase = new SolidBrush(parentBack))
+        {
+            graphics.FillRectangle(erase, group.ClientRectangle);
+        }
+
+        int radius = Math.Max(1, group.LogicalToDeviceUnits(UiTokens.CardRadius));
+        var smoothing = graphics.SmoothingMode;
+        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         try
         {
-            if (titleWidth > 0)
+            using var path = UiTokens.RoundedPath(layout.Border, radius);
+            using (var fill = new SolidBrush(palette.CardBack))
             {
-                e.Graphics.ExcludeClip(new Rectangle(6, 0, titleWidth + 8, titleHeight));
+                graphics.FillPath(fill, path);
             }
-
-            UiTokens.DrawRoundedBorder(
-                group, e.Graphics, border, UiTokens.CardRadius, palette.Divider);
         }
         finally
         {
-            e.Graphics.Restore(state);
+            graphics.SmoothingMode = smoothing;
+        }
+
+        UiTokens.DrawRoundedBorder(
+            group, graphics, layout.Border, UiTokens.CardRadius, palette.Divider);
+
+        if (!layout.Title.IsEmpty)
+        {
+            // Title notch: page color over the border line, then the
+            // caption itself (mnemonic stripped; the access key still
+            // works, it just is not underlined, matching the native
+            // look until Alt is pressed).
+            using (var notch = new SolidBrush(parentBack))
+            {
+                graphics.FillRectangle(notch, layout.Title);
+            }
+
+            var textRect = new Rectangle(
+                layout.Title.X + group.LogicalToDeviceUnits(2), layout.Title.Y,
+                Math.Max(1, layout.Title.Width - group.LogicalToDeviceUnits(4)),
+                layout.Title.Height);
+            TextRenderer.DrawText(
+                graphics, title, group.Font, textRect, palette.Text,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                    | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix
+                    | TextFormatFlags.EndEllipsis);
         }
     }
 
@@ -1288,7 +1375,10 @@ internal partial class FrmMatrix
                 int glyph = control is CheckBox
                     ? CheckBoxRenderer.GetGlyphSize(e.Graphics, System.Windows.Forms.VisualStyles.CheckBoxState.UncheckedNormal).Width
                     : RadioButtonRenderer.GetGlyphSize(e.Graphics, System.Windows.Forms.VisualStyles.RadioButtonState.UncheckedNormal).Width;
-                int left = control.Padding.Left + glyph + 2;
+                // The glyph-to-caption gap is a logical 2 units; at
+                // 150/200% a hard-coded 2 device pixels crowds the
+                // repainted caption against the glyph.
+                int left = control.Padding.Left + glyph + control.LogicalToDeviceUnits(2);
                 textRect = new Rectangle(
                     left, 0, Math.Max(0, control.ClientSize.Width - left), control.ClientSize.Height);
                 break;

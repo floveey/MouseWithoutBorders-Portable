@@ -831,7 +831,7 @@ public sealed class Rc8SettingsTests
                 var remote = initial.First(m => !m.LocalHost);
                 remote.EnabledBox.Checked = true; remote.NameEditor.Text = "EDITED-PC";
                 Assert.IsTrue(remote.MachineEnabled); Assert.AreEqual("EDITED-PC", remote.MachineName);
-                Assert.IsTrue(remote.NameEditor.Enabled);
+                Assert.IsTrue(remote.IsEditable && !remote.NameEditor.ReadOnly);
                 foreach (var control in surface.Controls.Cast<Control>())
                     Assert.IsTrue(surface.ClientRectangle.Contains(control.Bounds), $"Clipped {control.Name}: {control.Bounds}");
             }

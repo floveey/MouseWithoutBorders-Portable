@@ -215,11 +215,23 @@ internal sealed partial class TransferCenter : System.Windows.Forms.Form
         refreshNeeded = true;
     }
 
+    // Hot theme switch: the shared filter keeps unrelated
+    // WM_SETTINGCHANGE broadcasts from re-theming (and re-reading the
+    // registry), and the palette comparison makes a broadcast that
+    // does not change light/dark/high-contrast a no-op. ApplyTheme
+    // repaints the chrome; refreshNeeded makes the next timer tick
+    // repaint the rows from the new palette.
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
-        if (m.Msg is 0x001a or 0x0015 && IsHandleCreated && !IsDisposed && !Disposing && footer != null)
+        if (!TransferTheme.IsThemeChangeMessage(m) || IsDisposed || Disposing || footer == null)
+            return;
+        if (TransferTheme.Windows() != theme)
+        {
             ApplyTheme();
+            theme.ApplyTitle(this);
+            Invalidate(true);
+        }
     }
 
     // Cleanup continues on the maintenance worker, including after a drive

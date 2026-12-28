@@ -1,13 +1,13 @@
 {
-  "tag": "mwb-v1.3.7",
-  "title": "Mouse Without Borders Portable 1.3.7",
+  "tag": "mwb-v1.3.8",
+  "title": "Mouse Without Borders Portable 1.3.8",
   "prerelease": false,
-  "summary": "[Download MouseWithoutBorders.exe for Windows x64](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.7/MouseWithoutBorders.exe) · [SHA-256](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.7/MouseWithoutBorders.exe.sha256)\n\nUI modernization completed: dark mode, flat machine tiles, rounded cards.",
+  "summary": "[Download MouseWithoutBorders.exe for Windows x64](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.8/MouseWithoutBorders.exe) · [SHA-256](https://github.com/floveey/MouseWithoutBorders-Portable/releases/download/mwb-v1.3.8/MouseWithoutBorders.exe.sha256)\n\nDark-mode polish from an external review of 1.3.7.",
   "changes": [
-    "Settings follows the Windows light/dark theme (high contrast takes precedence), sharing the transfer window palette, including dark title bar.",
-    "Machine tiles are flat rounded cards with shape-coded status, replacing the glossy monitor artwork.",
-    "Language bar is a compact right-aligned group; section cards, buttons and inputs use rounded corners.",
-    "README updated for language/theme behavior and signing status."
+    "Disabled machine-name fields no longer show a light-gray patch in dark mode (read-only instead of disabled).",
+    "First-launch and log windows follow the Windows theme; transfer center switches live.",
+    "Home-page group cards no longer show native square borders over the rounded card.",
+    "Theme-change filtering tightened; disabled-text spacing scales with DPI."
   ],
   "testing": [
     "Finish transfers and exit MWB from the tray on both PCs. For portable copies, replace just the EXE and keep your preferences; for an installed copy, run the download from another folder and choose **Install for me** with your existing installation folder. Update both PCs to 1.3.0 and confirm **Settings → About** shows **1.3.0**.",

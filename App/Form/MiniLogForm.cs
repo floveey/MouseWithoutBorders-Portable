@@ -26,6 +26,8 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
     private readonly Font titleFont;
     private readonly Font logFont;
     private Action exportDiagnostics;
+    private TransferTheme currentTheme;
+    private bool themeApplied;
 
     internal static void ShowOrActivate(IWin32Window owner, string miniLog, Action exportDiagnostics = null)
     {
@@ -107,7 +109,6 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
             Location = new Point(608, 526),
             Size = new Size(80, 27),
             Text = UiLanguage.Text("Copy &all"),
-            UseVisualStyleBackColor = true,
         };
         copyButton.Click += CopyButton_Click;
 
@@ -117,7 +118,6 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
             Location = new Point(448, 526),
             Size = new Size(150, 27),
             Text = UiLanguage.Text("Export diagnostics…"),
-            UseVisualStyleBackColor = true,
             Visible = exportDiagnostics != null,
         };
         exportButton.Click += (_, _) => exportDiagnostics?.Invoke();
@@ -128,7 +128,58 @@ internal sealed class MiniLogForm : System.Windows.Forms.Form
         Controls.Add(copyButton);
         Controls.Add(exportButton);
 
+        ApplyTheme();
+        HandleCreated += (_, _) => TransferTheme.SettingsPalette.ApplyTitle(this);
         UiLanguage.Changed += OnLanguageChanged;
+    }
+
+    // System light/dark theme, high contrast first, from the shared
+    // palette. Colors only, never geometry. The log box is read-only
+    // (not disabled), so its BackColor/ForeColor are honored; the
+    // native theme class darkens its scrollbars in dark mode.
+    internal void ApplyTheme()
+    {
+        var palette = TransferTheme.SettingsPalette;
+        currentTheme = palette;
+        themeApplied = true;
+        BackColor = palette.Canvas;
+        ForeColor = palette.Text;
+        palette.ApplyTitle(this);
+
+        titleLabel.BackColor = Color.Transparent;
+        titleLabel.ForeColor = palette.Green;
+        descriptionLabel.BackColor = Color.Transparent;
+        descriptionLabel.ForeColor = palette.Secondary;
+
+        logTextBox.BackColor = palette.CardBack;
+        logTextBox.ForeColor = palette.Text;
+        logTextBox.BorderStyle = BorderStyle.FixedSingle;
+        palette.ApplyNativeTheme(logTextBox);
+        UiTokens.ApplyRoundedCorners(logTextBox, UiTokens.BoxRadius);
+
+        palette.Style(copyButton);
+        palette.Style(exportButton);
+        UiTokens.ApplyRoundedCorners(copyButton, UiTokens.ButtonRadius);
+        UiTokens.ApplyRoundedCorners(exportButton, UiTokens.ButtonRadius);
+
+        Invalidate(invalidateChildren: true);
+    }
+
+    // Hot theme switch while the log is open: shared filter plus
+    // palette comparison, so unrelated setting changes never repaint.
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (!TransferTheme.IsThemeChangeMessage(m)
+            || IsDisposed || Disposing || !themeApplied)
+        {
+            return;
+        }
+
+        if (TransferTheme.SettingsPalette != currentTheme)
+        {
+            ApplyTheme();
+        }
     }
 
     private void OnLanguageChanged(object sender, EventArgs e)

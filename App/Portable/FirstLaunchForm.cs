@@ -42,6 +42,8 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
     private Button portableButton;
     private Button cancelButton;
     private bool layingOutContent;
+    private TransferTheme currentTheme;
+    private bool themeApplied;
     private readonly bool installingExistingPreferences;
     private readonly List<Font> ownedFonts = new();
 
@@ -87,10 +89,10 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         // working area; clamp it (OnLoad/DpiChanged) and scroll instead of
         // pushing the Install/Cancel buttons off screen.
         AutoScroll = true;
-        // System colors keep the dialog readable in high contrast, where a
-        // hard-coded white background would hide the light system text.
-        BackColor = SystemColors.Window;
-        ForeColor = SystemColors.WindowText;
+        // Colors come from ApplyTheme (system light/dark palette,
+        // high contrast first); nothing is hard-coded here, so the
+        // dialog cannot strand light text on a white background in
+        // dark mode or hide system text in high contrast.
 
         try
         {
@@ -139,7 +141,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             AutoSize = true,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont.FontFamily, 14F, FontStyle.Bold)),
-            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(34, 107, 62),
             Location = new Point(28, 22),
             Text = installingExistingPreferences ? "Install this portable copy" : "How would you like to run it?",
         };
@@ -169,7 +170,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
-            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(34, 107, 62),
             Location = new Point(30, 134),
             MaximumSize = new Size(580, 0),
             Text = installingExistingPreferences
@@ -208,7 +208,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Location = new Point(477, 52),
             Size = new Size(87, 29),
             Text = "Browse…",
-            UseVisualStyleBackColor = true,
         };
         browseButton.Click += BrowseButton_Click;
 
@@ -219,7 +218,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Font = SystemFonts.MessageBoxFont,
             Location = new Point(16, 92),
             Text = "Start Mouse Without Borders when I sign in to Windows",
-            UseVisualStyleBackColor = true,
         };
 
         createDesktopShortcutCheckBox = new CheckBox
@@ -229,7 +227,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Font = SystemFonts.MessageBoxFont,
             Location = new Point(16, 121),
             Text = "Create a desktop shortcut",
-            UseVisualStyleBackColor = true,
         };
 
         preferencesHeadingLabel = new Label
@@ -245,7 +242,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Tag = "UserData",
             AutoSize = false,
             Font = SystemFonts.MessageBoxFont,
-            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(45, 45, 45),
             Location = new Point(33, 415),
             Size = new Size(575, 48),
         };
@@ -254,7 +250,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         {
             AutoSize = true,
             Font = SystemFonts.MessageBoxFont,
-            ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
             Location = new Point(33, 470),
             MaximumSize = new Size(575, 0),
             Text = installingExistingPreferences
@@ -265,7 +260,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         privacyLabel = new Label
         {
             AutoSize = true,
-            ForeColor = SystemInformation.HighContrast ? SystemColors.GrayText : Color.DimGray,
             Font = SystemFonts.MessageBoxFont,
             Location = new Point(33, 539),
             MaximumSize = new Size(575, 0),
@@ -274,21 +268,11 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
 
         installButton = new Button
         {
-            BackColor = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(30, 122, 63),
-            FlatStyle = FlatStyle.Flat,
             Font = OwnFont(new Font(SystemFonts.MessageBoxFont, FontStyle.Bold)),
-            ForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : Color.White,
             Location = new Point(435, 589),
             Size = new Size(175, 36),
             Text = "Install for me",
-            UseVisualStyleBackColor = false,
         };
-        installButton.FlatAppearance.MouseOverBackColor =
-            SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(23, 99, 50);
-        installButton.FlatAppearance.MouseDownBackColor =
-            SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(20, 83, 45);
-        installButton.FlatAppearance.BorderSize = SystemInformation.HighContrast ? 1 : 0;
-        installButton.FlatAppearance.BorderColor = SystemColors.WindowText;
         installButton.Click += InstallButton_Click;
 
         portableButton = new Button
@@ -296,7 +280,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Location = new Point(245, 589),
             Size = new Size(180, 36),
             Text = "Run portable here",
-            UseVisualStyleBackColor = true,
             Visible = !installingExistingPreferences,
         };
         portableButton.Click += PortableButton_Click;
@@ -307,7 +290,6 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
             Location = new Point(30, 589),
             Size = new Size(92, 36),
             Text = "Cancel",
-            UseVisualStyleBackColor = true,
         };
         cancelButton.Click += (_, _) => Choice = FirstLaunchChoice.Cancel;
 
@@ -331,6 +313,8 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         Controls.Add(portableButton);
         Controls.Add(installButton);
 
+        ApplyTheme();
+        HandleCreated += (_, _) => TransferTheme.SettingsPalette.ApplyTitle(this);
         AcceptButton = installButton;
         CancelButton = cancelButton;
         ActiveControl = installButton;
@@ -338,6 +322,103 @@ internal sealed class FirstLaunchForm : System.Windows.Forms.Form
         installDirectoryTextBox.TextChanged += (_, _) => RefreshInstallChoices();
         RefreshInstallChoices();
         RefreshLanguage();
+    }
+
+    // System light/dark theme, high contrast first, from the same
+    // palette Settings and the transfer window use. Only colors are
+    // touched, never geometry, so the measured stack layout and its
+    // 100/150/200% arithmetic cannot move when the theme flips.
+    // Labels paint transparent so the canvas/card behind them shows
+    // through instead of a caption-shaped patch.
+    internal void ApplyTheme()
+    {
+        var palette = TransferTheme.SettingsPalette;
+        currentTheme = palette;
+        themeApplied = true;
+        BackColor = palette.Canvas;
+        ForeColor = palette.Text;
+        palette.ApplyTitle(this);
+
+        foreach (var label in new[]
+        {
+            languageLabel, descriptionLabel, locationLabel,
+            preferencesHeadingLabel,
+        })
+        {
+            label.BackColor = Color.Transparent;
+            label.ForeColor = palette.Text;
+        }
+
+        foreach (var label in new[] { titleLabel, computerNameLabel, pairingStepsLabel })
+        {
+            label.BackColor = Color.Transparent;
+            label.ForeColor = palette.Green;
+        }
+
+        foreach (var label in new[]
+        {
+            preferencesPathLabel, preferencesExplanationLabel, privacyLabel,
+        })
+        {
+            label.BackColor = Color.Transparent;
+            label.ForeColor = palette.Secondary;
+        }
+
+        // Canvas, not CardBack: a native GroupBox fills its whole
+        // client area, including the strip above its border and the
+        // square corners, so a card fill would strand a raised-color
+        // block against the page (the homepage group boxes repaint
+        // their card instead; this one keeps the native border).
+        installOptionsGroup.BackColor = palette.Canvas;
+        installOptionsGroup.ForeColor = palette.Text;
+        palette.ApplyNativeTheme(installOptionsGroup);
+
+        installDirectoryTextBox.BackColor = palette.ControlBack;
+        installDirectoryTextBox.ForeColor = palette.Text;
+        installDirectoryTextBox.BorderStyle = BorderStyle.FixedSingle;
+        languageSelector.BackColor = palette.ControlBack;
+        languageSelector.ForeColor = palette.Text;
+        palette.ApplyNativeTheme(installDirectoryTextBox);
+        palette.ApplyNativeTheme(languageSelector);
+        UiTokens.ApplyRoundedCorners(installDirectoryTextBox, UiTokens.BoxRadius);
+        UiTokens.ApplyRoundedCorners(languageSelector, UiTokens.BoxRadius);
+
+        foreach (var checkBox in new[] { startWithWindowsCheckBox, createDesktopShortcutCheckBox })
+        {
+            checkBox.UseVisualStyleBackColor = false;
+            checkBox.BackColor = Color.Transparent;
+            checkBox.ForeColor = palette.Text;
+            palette.ApplyNativeTheme(checkBox);
+        }
+
+        palette.StylePrimary(installButton);
+        palette.Style(portableButton);
+        palette.Style(browseButton);
+        palette.Style(cancelButton);
+        foreach (var button in new[] { installButton, portableButton, browseButton, cancelButton })
+        {
+            UiTokens.ApplyRoundedCorners(button, UiTokens.ButtonRadius);
+        }
+
+        Invalidate(invalidateChildren: true);
+    }
+
+    // Hot theme switch while the wizard is open (it can sit on screen
+    // while the user reads it): shared filter plus palette comparison,
+    // so unrelated setting changes never repaint.
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (!TransferTheme.IsThemeChangeMessage(m)
+            || IsDisposed || Disposing || !themeApplied)
+        {
+            return;
+        }
+
+        if (TransferTheme.SettingsPalette != currentTheme)
+        {
+            ApplyTheme();
+        }
     }
 
     // Pure clamp used on load and DPI changes: never larger than the

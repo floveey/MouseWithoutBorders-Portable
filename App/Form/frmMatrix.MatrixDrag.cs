@@ -263,7 +263,10 @@ internal partial class FrmMatrix
             // the resting tile in light, dark and high contrast
             // (where the palette fields are the system colors).
             var palette = TransferTheme.SettingsPalette;
-            bool editorEnabled = m.NameEditor.Enabled;
+            // Read-only is the non-editable state now (Enabled stays
+            // true so the palette paints); the preview must not call
+            // a read-only editor enabled.
+            bool editorEnabled = m.NameEditor.Enabled && !m.NameEditor.ReadOnly;
             using (var brush = new SolidBrush(editorEnabled ? palette.ControlBack : palette.DisabledBack))
             {
                 if (palette.Contrast)

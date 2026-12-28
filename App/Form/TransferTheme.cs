@@ -70,6 +70,26 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     // visible separator, InputBorder a control boundary.
     internal static TransferTheme SettingsPalette => Windows();
 
+    // Shared filter for the system theme broadcasts, so every window
+    // (Settings, first launch, diagnostic log, transfer center) reacts
+    // to exactly the same messages. WM_SETTINGCHANGE fires for many
+    // unrelated settings (wallpaper, mouse, accessibility...); only a
+    // null section (broadcast to all) or "ImmersiveColorSet" (the app
+    // light/dark choice) can change the palette, and filtering here
+    // keeps unrelated changes from re-reading the registry in every
+    // open window. WM_SYSCOLORCHANGE (high contrast / system colors)
+    // and WM_THEMECHANGED (visual styles) always count.
+    internal static bool IsThemeChangeMessage(in Message m)
+    {
+        if (m.Msg is 0x0015 or 0x031A) return true; // WM_SYSCOLORCHANGE / WM_THEMECHANGED
+        if (m.Msg != 0x001A) return false;          // WM_SETTINGCHANGE
+        if (m.LParam == IntPtr.Zero) return true;
+        return string.Equals(
+            Marshal.PtrToStringAuto(m.LParam),
+            "ImmersiveColorSet",
+            StringComparison.OrdinalIgnoreCase);
+    }
+
     // Raised section card / chrome bar background.
     internal Color CardBack => Surface;
 
