@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe"><strong>下载适用于 Windows x64 的 MouseWithoutBorders.exe</strong></a><br>
-  版本 1.3.7 · 单个 EXE · 内置 .NET 10<br>
+  版本 1.3.9 · 单个 EXE · 内置 .NET 10<br>
   <a href="#快速上手">安装设置</a> ·
   <a href="#日常使用">日常使用</a> ·
   <a href="#更新">更新</a> ·
