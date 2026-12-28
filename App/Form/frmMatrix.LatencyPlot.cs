@@ -11,7 +11,17 @@ namespace MouseWithoutBorders;
 
 internal partial class FrmMatrix
 {
+    // One stable hue per peer slot. The light set is 5.0-6.2:1 on the
+    // light canvas but only 2.4-3.0:1 on the dark one, so dark mode
+    // gets brighter steps of the same hues (6.3-8.5:1 on the dark
+    // canvas). High contrast drops hue entirely: traces and dots use
+    // WindowText and stay separable by dash style / row position.
     private static readonly Color[] PeerColors = [Color.FromArgb(0, 127, 86), Color.FromArgb(0, 95, 193), Color.FromArgb(143, 60, 170)];
+    private static readonly Color[] PeerColorsDark = [Color.FromArgb(61, 220, 151), Color.FromArgb(108, 178, 245), Color.FromArgb(199, 146, 234)];
+
+    internal static Color PeerColor(int index, TransferTheme palette) =>
+        palette.Contrast ? SystemColors.WindowText
+        : (palette.Dark ? PeerColorsDark : PeerColors)[Math.Clamp(index, 0, PeerColors.Length - 1)];
 
     // Native button behavior gives each connected row keyboard focus, Space
     // and Enter. Paint its six cells together so live counters never reflow.
@@ -53,10 +63,21 @@ internal partial class FrmMatrix
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
+            // Read the palette fresh on every paint: the settings theme
+            // walk only invalidates peer rows (styling them as buttons
+            // would add a border and rounded clip), so this repaint is
+            // what recolors the row after a system theme switch.
+            var palette = TransferTheme.SettingsPalette;
             bool header = Index < 0;
-            Color back = header ? SystemColors.ControlLight : selected ? SystemColors.Highlight : SystemColors.Window;
-            Color ink = header ? SystemColors.ControlText : selected ? SystemColors.HighlightText :
-                Data?.Online == true ? SystemColors.WindowText : SystemColors.GrayText;
+            // Selection is the blue tint with full-strength text; in
+            // high contrast the tint collapses to Window, so selection
+            // keeps the system Highlight pair there.
+            Color back = header ? palette.Surface
+                : selected ? (palette.Contrast ? SystemColors.Highlight : palette.Tint(true))
+                : palette.Canvas;
+            Color ink = header ? palette.Secondary
+                : selected && palette.Contrast ? SystemColors.HighlightText
+                : Data?.Online == true || selected ? palette.Text : palette.Secondary;
             g.Clear(back);
             string[] values = header ? Headers.Select(h => UiLanguage.Text(h)).ToArray() : cells?.Select(c => UiLanguage.Text(c)).ToArray();
             if (values == null) return;
@@ -64,8 +85,12 @@ internal partial class FrmMatrix
             int dot = Font.Height / 2;
             if (!header)
             {
-                using var brush = new SolidBrush(!Data.Online || SystemInformation.HighContrast ? ink : PeerColors[Index]);
-                if (selected) g.FillEllipse(SystemBrushes.HighlightText, pad - 1, (Height - dot) / 2 - 1, dot + 2, dot + 2);
+                using var brush = new SolidBrush(Data.Online ? PeerColor(Index, palette) : ink);
+                if (selected)
+                {
+                    using var ring = new SolidBrush(ink);
+                    g.FillEllipse(ring, pad - 1, (Height - dot) / 2 - 1, dot + 2, dot + 2);
+                }
                 g.FillEllipse(brush, pad, (Height - dot) / 2, dot, dot);
             }
             for (int i = 0; i < values.Length; ++i)
@@ -77,7 +102,11 @@ internal partial class FrmMatrix
                 if (i >= 3) flags |= TextFormatFlags.Right;
                 if (right > x) TextRenderer.DrawText(g, values[i], Font, new Rectangle(x, 0, right - x, Height), ink, flags);
             }
-            if (!selected) g.DrawLine(SystemPens.ControlLight, 0, Height - 1, Width, Height - 1);
+            if (!selected)
+            {
+                using var divider = new Pen(palette.Divider);
+                g.DrawLine(divider, 0, Height - 1, Width, Height - 1);
+            }
             if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, ink, back);
         }
     }
@@ -90,7 +119,7 @@ internal partial class FrmMatrix
         {
             DoubleBuffered = true;
             ResizeRedraw = true;
-            BackColor = SystemColors.Window;
+            BackColor = TransferTheme.SettingsPalette.Canvas;
             AccessibleName = UiLanguage.Text("TCP round-trip latency, last minute");
             AccessibleRole = AccessibleRole.Graphic;
         }
@@ -117,12 +146,18 @@ internal partial class FrmMatrix
         {
             base.OnPaint(e);
             var g = e.Graphics;
+            // Fresh palette per paint, like PeerRow: the theme walk
+            // invalidates the plot but never recolors it, and the
+            // BackColor captured at construction would strand the old
+            // theme's canvas after a switch.
+            var palette = TransferTheme.SettingsPalette;
+            g.Clear(palette.Canvas);
             int h = Font.Height;
             if (!data.Any(row => row.HasSamples))
             {
                 string message = UiLanguage.Text(data.Any(row => row.Online) ? "No timing data from connected PCs yet." :
                     "The graph will appear when a PC connects.");
-                TextRenderer.DrawText(g, message, Font, ClientRectangle, SystemColors.WindowText,
+                TextRenderer.DrawText(g, message, Font, ClientRectangle, palette.Secondary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
                 return;
             }
@@ -134,13 +169,14 @@ internal partial class FrmMatrix
             for (int i = 0; i < 3; i++)
             {
                 int y = top + (bottom - top) * i / 2;
-                g.DrawLine(SystemPens.ControlLight, left, y, right, y);
+                using var grid = new Pen(palette.Border);
+                g.DrawLine(grid, left, y, right, y);
                 TextRenderer.DrawText(g, $"{ceiling * (2 - i) / 2:0.#} ms", Font, new Rectangle(0, y - h, left, 2*h),
-                    SystemColors.WindowText, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                    palette.Secondary, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             }
             var flags = TextFormatFlags.VerticalCenter;
-            TextRenderer.DrawText(g, UiLanguage.Text("60 s ago"), Font, new Rectangle(left, bottom, right - left, 2*h), SystemColors.WindowText, flags);
-            TextRenderer.DrawText(g, UiLanguage.Text("Now"), Font, new Rectangle(left, bottom, right - left, 2*h), SystemColors.WindowText, flags | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, UiLanguage.Text("60 s ago"), Font, new Rectangle(left, bottom, right - left, 2*h), palette.Secondary, flags);
+            TextRenderer.DrawText(g, UiLanguage.Text("Now"), Font, new Rectangle(left, bottom, right - left, 2*h), palette.Secondary, flags | TextFormatFlags.Right);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             // Draw the selected line last so a similar trace cannot obscure it.
             for (int i = 0; i < data.Length; i++)
@@ -152,9 +188,9 @@ internal partial class FrmMatrix
             {
                 var row = data[index];
                 if (!row.HasSamples) return;
-                Color ink = SystemInformation.HighContrast ? SystemColors.WindowText : PeerColors[index];
+                Color ink = PeerColor(index, palette);
                 using var pen = new Pen(Color.FromArgb(dim ? 60 : 255, ink), Math.Max(1.5f, h / 8f));
-                if (SystemInformation.HighContrast) pen.DashStyle = (DashStyle)index;
+                if (palette.Contrast) pen.DashStyle = (DashStyle)index;
                 using var dot = new SolidBrush(pen.Color);
                 PointF? previous = null;
                 double stamp = 0;

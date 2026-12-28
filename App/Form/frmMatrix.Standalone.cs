@@ -5,6 +5,7 @@
 #if PORTABLE_SINGLE_FILE
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
@@ -23,7 +24,7 @@ internal partial class FrmMatrix
     private CheckBox checkBoxEnableKeyboardShortcuts;
     private CheckBox checkBoxMouseEdgeSwitching;
     private ComboBox languageSelector;
-    private FlowLayoutPanel languagePanel;
+    private Panel languagePanel;
     private bool refreshingLanguage;
     private bool ensuringOtherOptionsFit;
     private bool portableMachineTilesConfigured;
@@ -39,6 +40,27 @@ internal partial class FrmMatrix
     private bool arrangingKeyRow;
     private int hoveredTabIndex = -1;
     private bool clampingToWorkingArea;
+
+    // Settings theme state. currentSettingsPalette is the palette the
+    // tree was last painted with, so a WM_SETTINGCHANGE that does not
+    // actually flip light/dark/high-contrast is a no-op. The hook sets
+    // hold controls this form owns for its whole lifetime; entries are
+    // removed on each control's Disposed, so nothing outlives the form
+    // and no static event keeps a closed Settings window alive.
+    private TransferTheme currentSettingsPalette;
+    private bool settingsPaletteApplied;
+    private bool applyingSettingsTheme;
+    private readonly HashSet<Control> nativeThemeHooked = new();
+    private readonly HashSet<Control> disabledTextHooked = new();
+    private readonly HashSet<GroupBox> groupBoxBorderHooked = new();
+    private readonly HashSet<Label> headingLabels = new();
+    private readonly HashSet<Label> secondaryLabels = new();
+
+    // Effective background behind each disabled-caption control.
+    // Captions themselves are transparent (so card borders paint
+    // through their containers), so the disabled repaint needs the
+    // card/canvas color recorded here to cover the native caption.
+    private readonly Dictionary<Control, Color> disabledFillBack = new();
 
     // Pure working-area clamp: shrink (never grow) to fit, then pull the
     // origin inside so every edge - in particular the docked footer at
@@ -150,16 +172,10 @@ internal partial class FrmMatrix
         ConfigurePairingGuide();
         ConfigureMatrixGuide();
         ConfigureTabStrip();
-        if (SystemInformation.HighContrast)
-        {
-            // The Designer paints tab pages a fixed light beige, which hides
-            // light high-contrast text; use system colors instead.
-            foreach (TabPage page in tabControlSetting.TabPages)
-            {
-                page.BackColor = SystemColors.Control;
-                page.ForeColor = SystemColors.ControlText;
-            }
-        }
+        // No high-contrast special case here any more: ApplySettingsTheme
+        // walks every page and control with the system palette, which
+        // in high contrast is the system colors throughout (the
+        // Designer's fixed light page beige included).
 
         ConfigurePortableOtherOptions();
         ConfigurePortableShortcutControls();
@@ -170,7 +186,10 @@ internal partial class FrmMatrix
         InitializeLanguageSelector();
         AddFileTransfersButton();
         AddSettingsFooter();
-        ApplyTokenColors();
+        ApplySettingsTheme();
+        // A recreated handle (DPI change, visual-style toggle) needs
+        // the immersive title re-applied; the palette is read fresh.
+        HandleCreated += (_, _) => TransferTheme.SettingsPalette.ApplyTitle(this);
         EnsureOtherOptionsFits();
         // At load time the hidden Other Options page may not have its final
         // size or layout yet, so the measurement above can miss the deficit
@@ -192,6 +211,10 @@ internal partial class FrmMatrix
         // Apply only after every English caption rewrite above, so the remembered
         // originals are the final English texts.
         RefreshLanguage();
+        // Second theme pass for controls created after the first one
+        // (the machine-tile surface above all): idempotent, paint
+        // only, and it leaves the whole tree on one palette.
+        ApplySettingsTheme();
         UiLanguage.Changed += UiLanguage_Changed;
         Disposed += (_, _) => UiLanguage.Changed -= UiLanguage_Changed;
         // Every growth above (language bar, footer, pairing steps,
@@ -404,7 +427,7 @@ internal partial class FrmMatrix
 
         groupBoxKeySetup.Controls.Add(guide);
         groupBoxKeySetup.SizeChanged += (_, _) => Place();
-        // LocationChanged matters as much as SizeChanged: ApplyTokenColors
+        // LocationChanged matters as much as SizeChanged: ArrangeKeyRow
         // runs after ConfigurePairingGuide and first sets buttonNewKey.Height
         // (SizeChanged -> Place sees the old Top), then re-centers it by
         // setting Top alone. Without LocationChanged the guide stayed at
@@ -460,26 +483,43 @@ internal partial class FrmMatrix
     private bool LargeTextChrome =>
         Font.Height > LogicalToDeviceUnits(20);
 
+    // Selector width from its longest caption, the same formula the
+    // first-launch window uses: a 100-unit floor, otherwise the wider
+    // of the two language names plus room for the dropdown button.
+    // ScaledSpacing keeps it honest under large-text scaling, where
+    // the font grows but LogicalToDeviceUnits does not. The old fixed
+    // 140 units left a wide empty tail inside the selector itself.
+    private int LanguageSelectorWidth()
+    {
+        var font = languageSelector?.Font ?? Font;
+        int text = Math.Max(
+            TextRenderer.MeasureText("简体中文", font).Width,
+            TextRenderer.MeasureText("English", font).Width);
+        return Math.Max(ScaledSpacing(100), text + ScaledSpacing(32));
+    }
+
     private void InitializeLanguageSelector()
     {
         var palette = TransferTheme.SettingsPalette;
         int selectorHeight = TokenButtonHeight(UiTokens.SmallButtonHeight);
-        var panel = languagePanel = new FlowLayoutPanel
+        // A plain panel, laid out by hand in AddFileTransfersButton:
+        // the selector and the File Transfers button form one compact
+        // right-aligned group (selector, one gap, button flush to the
+        // page margin), so no flow layout is left to fight the manual
+        // bounds or strand the selector at the opposite edge with a
+        // blank middle between the two controls.
+        var panel = languagePanel = new Panel
         {
             Name = "languagePanel",
             Dock = DockStyle.Top,
             Height = selectorHeight + (LargeTextChrome ? 2 : LogicalToDeviceUnits(UiTokens.Space4)),
-            Padding = new Padding(
-                LogicalToDeviceUnits(UiTokens.PageMargin),
-                LargeTextChrome ? 0 : LogicalToDeviceUnits(2),
-                LogicalToDeviceUnits(UiTokens.PageMargin),
-                LargeTextChrome ? 0 : LogicalToDeviceUnits(2)),
-            WrapContents = false,
             BackColor = palette.Surface,
         };
         panel.Paint += (_, e) =>
         {
-            using var divider = new Pen(palette.Divider);
+            // Fresh palette: the captured one would keep painting the
+            // old theme's divider after a system theme switch.
+            using var divider = new Pen(TransferTheme.SettingsPalette.Divider);
             e.Graphics.DrawLine(divider, 0, panel.ClientSize.Height - 1,
                 panel.ClientSize.Width, panel.ClientSize.Height - 1);
         };
@@ -490,10 +530,10 @@ internal partial class FrmMatrix
             Name = "languageSelector",
             AccessibleName = "语言 / Language",
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = LogicalToDeviceUnits(140),
+            Width = LanguageSelectorWidth(),
             Height = selectorHeight,
             Margin = Padding.Empty,
-            BackColor = palette.Canvas,
+            BackColor = palette.ControlBack,
             ForeColor = palette.Text,
         };
         languageSelector.Items.AddRange(new object[] { "简体中文", "English" });
@@ -781,24 +821,493 @@ internal partial class FrmMatrix
     private int TokenButtonHeight(int token) =>
         Math.Max(LogicalToDeviceUnits(token), Font.Height + LogicalToDeviceUnits(4));
 
-    private void ApplyTokenColors()
+    // Paint the whole Settings tree from SettingsPalette: page canvas,
+    // card sections and group boxes, chrome bars, inputs, buttons,
+    // check/radio captions, links and section headings, in light,
+    // dark and high contrast alike. One walk is what makes a system
+    // theme switch a repaint instead of a rebuild: every control's
+    // colors are re-derived from its role, never from the previous
+    // theme's values, and paint-only handlers (tab strip, card and
+    // group-box borders, bar dividers) read the palette fresh.
+    // Geometry is not touched, so the 100/150/200% and large-text
+    // layout arithmetic cannot move when the theme flips.
+    private void ApplySettingsTheme()
     {
-        var palette = TransferTheme.SettingsPalette;
-        BackColor = palette.Canvas;
-        ForeColor = palette.Text;
-        tabControlSetting.BackColor = palette.Surface;
-        foreach (TabPage page in tabControlSetting.TabPages)
+        if (IsDisposed || applyingSettingsTheme)
         {
-            page.BackColor = palette.Canvas;
-            page.ForeColor = palette.Text;
+            return;
         }
 
-        groupBoxKeySetup.ForeColor = palette.Text;
-        groupBoxMachineMatrix.ForeColor = palette.Text;
-        textBoxEnc.BackColor = palette.Canvas;
-        textBoxEnc.ForeColor = palette.Text;
-        textBoxEnc.BorderStyle = BorderStyle.FixedSingle;
-        ArrangeKeyRow();
+        applyingSettingsTheme = true;
+        try
+        {
+            var palette = TransferTheme.SettingsPalette;
+            currentSettingsPalette = palette;
+            settingsPaletteApplied = true;
+            SetControlColors(this, palette.Canvas, palette.Text);
+            palette.ApplyTitle(this);
+            foreach (Control child in Controls)
+            {
+                VisitSettingsControl(child, palette, palette.Canvas);
+            }
+
+            ArrangeKeyRow();
+            // Owner-drawn surfaces (tabs, cards, tiles) hold no color
+            // properties to update; a full repaint is the update.
+            Invalidate(true);
+        }
+        finally
+        {
+            applyingSettingsTheme = false;
+        }
+    }
+
+    // System theme switch: Windows broadcasts WM_SETTINGCHANGE with
+    // "ImmersiveColorSet" for the app light/dark choice,
+    // WM_SYSCOLORCHANGE for high-contrast and system colors, and
+    // WM_THEMECHANGED when visual styles flip. Listening on the form
+    // itself needs no static subscription to leak or unsubscribe, and
+    // a disposed/closing form never repaints. The palette comparison
+    // makes unrelated setting changes (and any message our own
+    // re-theming provokes) a no-op.
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg is not (0x001A or 0x0015 or 0x031A)
+            || IsDisposed || Disposing || !settingsPaletteApplied)
+        {
+            return;
+        }
+
+        if (TransferTheme.SettingsPalette != currentSettingsPalette)
+        {
+            ApplySettingsTheme();
+        }
+    }
+
+    private static void SetControlColors(Control control, Color back, Color fore)
+    {
+        if (control.BackColor != back)
+        {
+            control.BackColor = back;
+        }
+
+        if (control.ForeColor != fore)
+        {
+            control.ForeColor = fore;
+        }
+    }
+
+    private void VisitSettingsControl(Control control, TransferTheme palette, Color inheritedBack)
+    {
+        if (control.IsDisposed)
+        {
+            return;
+        }
+
+        // The machine-tile surface paints its own tiles from
+        // SettingsPalette; RefreshTheme gives it the page canvas and
+        // recolors the native name editors/checkboxes inside it,
+        // which this walk would otherwise never reach.
+        if (control is MatrixSurface surface)
+        {
+            surface.RefreshTheme(palette);
+            return;
+        }
+
+        // Network peer rows and the latency plot paint themselves
+        // from SettingsPalette, read fresh on every paint. Styling
+        // them here (PeerRow is a Button) would add a border and
+        // rounded clip, so a repaint is the whole update.
+        if (control is PeerRow or LatencyPlot)
+        {
+            control.Invalidate();
+            return;
+        }
+
+        Color back = inheritedBack;
+        switch (control)
+        {
+            case TabControl:
+                back = palette.Surface;
+                break;
+            case TabPage:
+                back = palette.Canvas;
+                break;
+            case SettingsStack stack:
+                // Section stacks are cards; a stack that is a page's
+                // only content with no section stacks inside it (the
+                // About page) is one card too. Container stacks stay
+                // on the canvas so the cards inside them read as
+                // raised. The flag latches, so later walks agree.
+                stack.IsCard = stack.IsCard
+                    || (stack.Parent is TabPage
+                        && !stack.Controls.Cast<Control>().Any(child => child is SettingsStack));
+                back = stack.IsCard ? palette.CardBack : inheritedBack;
+                if (stack.IsCard)
+                {
+                    UiTokens.ApplyRoundedCorners(stack, UiTokens.CardRadius);
+                }
+
+                break;
+            case GroupBox group:
+                back = palette.CardBack;
+                UiTokens.ApplyRoundedCorners(group, UiTokens.CardRadius);
+                HookGroupBoxBorder(group);
+                break;
+            case Panel panel when panel.Name == "keyboardShortcutDivider":
+                back = palette.Divider;
+                break;
+            case Panel panel when ReferenceEquals(panel, languagePanel)
+                || ReferenceEquals(panel, settingsFooter):
+                back = palette.Surface;
+                break;
+        }
+
+        switch (control)
+        {
+            case Button button:
+                if (ReferenceEquals(button, buttonOK))
+                {
+                    palette.StylePrimary(button);
+                }
+                else
+                {
+                    palette.Style(button);
+                }
+
+                UiTokens.ApplyRoundedCorners(button, UiTokens.ButtonRadius);
+                HookDisabledText(button);
+                back = button.BackColor;
+                break;
+            case TextBox textBox:
+                back = palette.ControlBack;
+                SetControlColors(textBox, back, palette.Text);
+                if (textBox.BorderStyle != BorderStyle.FixedSingle)
+                {
+                    textBox.BorderStyle = BorderStyle.FixedSingle;
+                }
+
+                UiTokens.ApplyRoundedCorners(textBox, UiTokens.BoxRadius);
+                break;
+            case ComboBox comboBox:
+                back = palette.ControlBack;
+                SetControlColors(comboBox, back, palette.Text);
+                UiTokens.ApplyRoundedCorners(comboBox, UiTokens.BoxRadius);
+                break;
+            case ButtonBase buttonBase:
+                // CheckBox/RadioButton: the glyph stays native (the
+                // uxtheme class below darkens it in dark mode), but a
+                // visual-style background would paint a light patch
+                // behind the caption on a dark card. Transparent, like
+                // the Designer labels, so the card and its border
+                // paint through instead of being covered in segments
+                // by every caption's background rectangle.
+                buttonBase.UseVisualStyleBackColor = false;
+                SetControlColors(buttonBase, Color.Transparent, palette.Text);
+                disabledFillBack[buttonBase] = back;
+                HookDisabledText(buttonBase);
+                break;
+            case LinkLabel link:
+                SetControlColors(link, Color.Transparent, palette.Text);
+                link.LinkColor = palette.Blue;
+                link.VisitedLinkColor = palette.Blue;
+                link.ActiveLinkColor = palette.Green;
+                link.DisabledLinkColor = palette.DisabledText;
+                break;
+            case Label label:
+                SetControlColors(label, Color.Transparent, SettingsLabelColor(label, palette));
+                disabledFillBack[label] = back;
+                HookDisabledText(label);
+                break;
+            case Panel:
+                // Containers (action rows, layout panels, the network
+                // view, non-card stacks) paint nothing of their own;
+                // the card/canvas behind them is the background. The
+                // special panels above (language bar, footer, divider,
+                // cards) keep their explicit fill.
+                bool special = control is TabPage
+                    || ReferenceEquals(control, languagePanel)
+                    || ReferenceEquals(control, settingsFooter)
+                    || control.Name == "keyboardShortcutDivider"
+                    || control is SettingsStack { IsCard: true };
+                SetControlColors(
+                    control, special ? back : Color.Transparent, palette.Text);
+                break;
+            case PictureBox:
+                SetControlColors(control, Color.Transparent, palette.Text);
+                break;
+            default:
+                SetControlColors(control, back, palette.Text);
+                break;
+        }
+
+        palette.ApplyNativeTheme(control);
+        HookNativeTheme(control, palette);
+        foreach (Control child in control.Controls)
+        {
+            VisitSettingsControl(child, palette, back);
+        }
+    }
+
+    // A label's semantic color, re-derived for the new palette.
+    // Names tag the roles this side creates; legacy headings and
+    // muted labels are recognized by their current color (either
+    // theme's value, or the pre-token DarkGreen/GrayText/DimGray)
+    // and then remembered, so a trip through high contrast - where
+    // every role collapses to WindowText - cannot lose the role.
+    private Color SettingsLabelColor(Label label, TransferTheme palette)
+    {
+        if (headingLabels.Contains(label))
+        {
+            return palette.Green;
+        }
+
+        if (secondaryLabels.Contains(label))
+        {
+            return palette.Secondary;
+        }
+
+        var light = new TransferTheme(Dark: false, Contrast: false);
+        var dark = new TransferTheme(Dark: true, Contrast: false);
+        Color fore = label.ForeColor;
+        if (label.Name is "sectionHeading" or "networkHeading"
+            || fore == Color.DarkGreen || fore == light.Green || fore == dark.Green)
+        {
+            headingLabels.Add(label);
+            return palette.Green;
+        }
+
+        if (label.Name is "explanation" or "pairingGuide" or "matrixGuide"
+                or "pairingSteps" or "receivingFolderPath" or "serviceStatus"
+            || fore == SystemColors.GrayText || fore == Color.DimGray
+            || fore == light.Secondary || fore == dark.Secondary)
+        {
+            secondaryLabels.Add(label);
+            return palette.Secondary;
+        }
+
+        if (fore == light.Error || fore == dark.Error || fore == Color.DarkRed)
+        {
+            return palette.Error;
+        }
+
+        if (fore == light.Amber || fore == dark.Amber)
+        {
+            return palette.Amber;
+        }
+
+        if (fore == light.Blue || fore == dark.Blue)
+        {
+            return palette.Blue;
+        }
+
+        return palette.Text;
+    }
+
+    // Native parts (combo dropdown, edit border/scrollbar, check
+    // glyph, scrollbars) follow the palette through the uxtheme
+    // class; re-apply when a handle is recreated under the control.
+    private void HookNativeTheme(Control control, TransferTheme palette)
+    {
+        if (palette.NativeThemeClass(control) == null || !nativeThemeHooked.Add(control))
+        {
+            return;
+        }
+
+        control.HandleCreated += (_, _) =>
+        {
+            if (!control.IsDisposed)
+            {
+                TransferTheme.SettingsPalette.ApplyNativeTheme(control);
+            }
+        };
+        control.Disposed += (_, _) => nativeThemeHooked.Remove(control);
+    }
+
+    // GroupBox border as a rounded card edge: the native square
+    // border is stroked over with the Divider arc, excluding the
+    // title text, and the region clip rounds the card's own corners.
+    // High contrast keeps the native border untouched.
+    private void HookGroupBoxBorder(GroupBox group)
+    {
+        if (!groupBoxBorderHooked.Add(group))
+        {
+            return;
+        }
+
+        group.Paint += PaintGroupBoxBorder;
+        group.Disposed += (_, _) => groupBoxBorderHooked.Remove(group);
+    }
+
+    private void PaintGroupBoxBorder(object sender, PaintEventArgs e)
+    {
+        if (sender is not GroupBox group || group.IsDisposed)
+        {
+            return;
+        }
+
+        var palette = TransferTheme.SettingsPalette;
+        if (palette.Contrast)
+        {
+            return;
+        }
+
+        int titleHeight = group.Font.Height;
+        var border = new Rectangle(
+            0, titleHeight / 2,
+            group.ClientSize.Width, group.ClientSize.Height - (titleHeight / 2));
+        string title = group.Text.Replace("&", string.Empty);
+        int titleWidth = string.IsNullOrEmpty(title)
+            ? 0
+            : TextRenderer.MeasureText(title, group.Font).Width;
+        var state = e.Graphics.Save();
+        try
+        {
+            if (titleWidth > 0)
+            {
+                e.Graphics.ExcludeClip(new Rectangle(6, 0, titleWidth + 8, titleHeight));
+            }
+
+            UiTokens.DrawRoundedBorder(
+                group, e.Graphics, border, UiTokens.CardRadius, palette.Divider);
+        }
+        finally
+        {
+            e.Graphics.Restore(state);
+        }
+    }
+
+    // Disabled captions: WinForms paints them in SystemColors.GrayText
+    // whatever ForeColor says, which is 3.82:1 on the dark canvas and
+    // 3.26:1 on a dark card. Repaint just the caption in DisabledText
+    // (6.76/5.77:1 dark, 4.99/4.64:1 light) over the native one.
+    // Enabled controls, high contrast (system pair is correct there)
+    // and the check/radio glyph are never touched; keyboard focus
+    // cannot land on a disabled control, so no focus cue is covered.
+    private void HookDisabledText(Control control)
+    {
+        if (!disabledTextHooked.Add(control))
+        {
+            return;
+        }
+
+        control.Paint += PaintDisabledText;
+        control.Disposed += (_, _) =>
+        {
+            disabledTextHooked.Remove(control);
+            disabledFillBack.Remove(control);
+        };
+    }
+
+    private void PaintDisabledText(object sender, PaintEventArgs e)
+    {
+        if (sender is not Control control || control.Enabled || control.IsDisposed
+            || string.IsNullOrEmpty(control.Text))
+        {
+            return;
+        }
+
+        var palette = TransferTheme.SettingsPalette;
+        if (palette.Contrast)
+        {
+            return;
+        }
+
+        var alignment = control switch
+        {
+            ButtonBase buttonBase => buttonBase.TextAlign,
+            Label label => label.TextAlign,
+            _ => ContentAlignment.MiddleCenter,
+        };
+        bool useMnemonic = control switch
+        {
+            ButtonBase buttonBase => buttonBase.UseMnemonic,
+            Label label => label.UseMnemonic,
+            _ => true,
+        };
+        var flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPadding
+            | (useMnemonic ? default : TextFormatFlags.NoPrefix);
+        flags |= alignment switch
+        {
+            ContentAlignment.TopLeft or ContentAlignment.MiddleLeft
+                or ContentAlignment.BottomLeft => TextFormatFlags.Left,
+            ContentAlignment.TopRight or ContentAlignment.MiddleRight
+                or ContentAlignment.BottomRight => TextFormatFlags.Right,
+            _ => TextFormatFlags.HorizontalCenter,
+        };
+        flags |= alignment switch
+        {
+            ContentAlignment.TopLeft or ContentAlignment.TopCenter
+                or ContentAlignment.TopRight => TextFormatFlags.Top,
+            ContentAlignment.BottomLeft or ContentAlignment.BottomCenter
+                or ContentAlignment.BottomRight => TextFormatFlags.Bottom,
+            _ => TextFormatFlags.VerticalCenter,
+        };
+
+        Rectangle textRect = control.ClientRectangle;
+        // Buttons carry their face color; transparent captions use
+        // the effective card/canvas color the theme walk recorded.
+        Color fill = control.BackColor.A == 255
+            ? control.BackColor
+            : disabledFillBack.TryGetValue(control, out var recorded)
+                ? recorded
+                : Color.Empty;
+        if (fill.IsEmpty)
+        {
+            return;
+        }
+
+        Color fore = palette.DisabledText;
+        switch (control)
+        {
+            case Button button:
+                // Inside the flat border; the primary action also
+                // drops its accent fill so disabled reads as disabled.
+                textRect.Inflate(-1, -1);
+                if (ReferenceEquals(button, buttonOK))
+                {
+                    fill = palette.DisabledBack;
+                }
+
+                if (button.AutoEllipsis)
+                {
+                    flags |= TextFormatFlags.EndEllipsis;
+                }
+
+                break;
+            case CheckBox or RadioButton:
+                // Caption only, glyph untouched. Non-left alignments
+                // keep the native caption rather than risk covering
+                // the glyph.
+                if ((flags & TextFormatFlags.Left) == 0)
+                {
+                    return;
+                }
+
+                int glyph = control is CheckBox
+                    ? CheckBoxRenderer.GetGlyphSize(e.Graphics, System.Windows.Forms.VisualStyles.CheckBoxState.UncheckedNormal).Width
+                    : RadioButtonRenderer.GetGlyphSize(e.Graphics, System.Windows.Forms.VisualStyles.RadioButtonState.UncheckedNormal).Width;
+                int left = control.Padding.Left + glyph + 2;
+                textRect = new Rectangle(
+                    left, 0, Math.Max(0, control.ClientSize.Width - left), control.ClientSize.Height);
+                break;
+            case Label label when label.AutoEllipsis:
+                flags |= TextFormatFlags.EndEllipsis;
+                break;
+        }
+
+        if (textRect.Width <= 0 || textRect.Height <= 0)
+        {
+            return;
+        }
+
+        using (var brush = new SolidBrush(fill))
+        {
+            e.Graphics.FillRectangle(brush, textRect);
+        }
+
+        TextRenderer.DrawText(e.Graphics, control.Text, control.Font, textRect, fore, flags);
     }
 
     // Spacing scaled by whichever signal is larger: real DPI or font
@@ -839,12 +1348,12 @@ internal partial class FrmMatrix
             newKeyLeft, required);
     }
 
-    private bool keyRowStyled;
-
     // Token styling + chain placement for the whole key row, including
     // copyKeyButton (created in frmMatrix.cs with visual-style defaults
     // that ignored the palette, radius and button-height tokens).
-    // Re-run on language change: translated captions change widths.
+    // Re-run on language change (translated captions change widths)
+    // and on theme change: styling is re-applied every time, never
+    // latched to the palette that happened to be current first.
     private void ArrangeKeyRow()
     {
         if (arrangingKeyRow || IsDisposed)
@@ -856,17 +1365,12 @@ internal partial class FrmMatrix
         try
         {
             var palette = TransferTheme.SettingsPalette;
-            if (!keyRowStyled)
+            palette.Style(buttonNewKey);
+            UiTokens.ApplyRoundedCorners(buttonNewKey, UiTokens.ButtonRadius);
+            if (copyKeyButton != null)
             {
-                palette.Style(buttonNewKey);
-                UiTokens.ApplyRoundedCorners(buttonNewKey, UiTokens.ButtonRadius);
-                if (copyKeyButton != null)
-                {
-                    palette.Style(copyKeyButton);
-                    UiTokens.ApplyRoundedCorners(copyKeyButton, UiTokens.ButtonRadius);
-                }
-
-                keyRowStyled = true;
+                palette.Style(copyKeyButton);
+                UiTokens.ApplyRoundedCorners(copyKeyButton, UiTokens.ButtonRadius);
             }
 
             int buttonHeight = TokenButtonHeight(UiTokens.SmallButtonHeight);
@@ -1188,8 +1692,11 @@ internal partial class FrmMatrix
 
         if ((e.State & DrawItemState.Focus) != 0)
         {
+            // Explicit colors: the parameterless focus rectangle is
+            // drawn for a light background and can vanish on the dark
+            // selected tab.
             ControlPaint.DrawFocusRectangle(e.Graphics,
-                Rectangle.Inflate(e.Bounds, -2, -2));
+                Rectangle.Inflate(e.Bounds, -2, -2), fore, back);
         }
     }
 
@@ -1213,7 +1720,9 @@ internal partial class FrmMatrix
         };
         settingsFooter.Paint += (_, e) =>
         {
-            using var divider = new Pen(palette.Divider);
+            // Fresh palette, not the creation-time capture, so the
+            // divider follows a system theme switch.
+            using var divider = new Pen(TransferTheme.SettingsPalette.Divider);
             e.Graphics.DrawLine(divider, 0, 0, settingsFooter.ClientSize.Width, 0);
         };
         palette.StylePrimary(buttonOK);
@@ -1338,6 +1847,44 @@ internal partial class FrmMatrix
         return new Rectangle(clientWidth - gap - width, top, width, height);
     }
 
+    internal readonly record struct LanguageBarLayout(Rectangle Selector, Rectangle Transfers);
+
+    // Pure layout for the whole language bar: the selector and the
+    // File Transfers button are one compact group - selector, one
+    // Space8 gap, button - right-aligned so the button's right edge
+    // keeps the page margin (and its line with the footer buttons),
+    // instead of the selector stranded at the left edge with a blank
+    // middle between the two controls. Both share the selector's
+    // height, centered in the bar, so the button still ends above
+    // the tab strip. At a narrow width the button (AutoEllipsis)
+    // shrinks first and the selector caption stays whole; only when
+    // even that cannot fit does the selector shrink, and the group
+    // still starts at the left page margin without overlapping.
+    internal static LanguageBarLayout LanguageBarBounds(
+        int clientWidth, Rectangle languageBar, int selectorWidth, int selectorHeight,
+        Size transfersTextSize, int pageMargin, int gap)
+    {
+        int height = Math.Max(1, Math.Min(selectorHeight, languageBar.Height));
+        int top = languageBar.Top + Math.Max(0, (languageBar.Height - height) / 2);
+        int selector = Math.Max(1, selectorWidth);
+        int transfers = transfersTextSize.Width + (pageMargin * 3);
+        int available = Math.Max(1, clientWidth - (pageMargin * 2) - gap);
+        if (selector + transfers > available)
+        {
+            transfers = Math.Max(1, available - selector);
+            if (selector + transfers > available)
+            {
+                selector = Math.Max(1, available - transfers);
+            }
+        }
+
+        int transfersLeft = clientWidth - pageMargin - transfers;
+        int selectorLeft = transfersLeft - gap - selector;
+        return new LanguageBarLayout(
+            new Rectangle(selectorLeft, top, selector, height),
+            new Rectangle(transfersLeft, top, transfers, height));
+    }
+
     private void AddFileTransfersButton()
     {
         var tabs = tabControlSetting;
@@ -1366,14 +1913,28 @@ internal partial class FrmMatrix
                 // Panel/form resizes re-enter Arrange, which the
                 // arranging guard turns into no-ops.
                 FitLanguageBarToSelector(growForm: true);
-                // Page margin, so the button's right edge lines up with
-                // the footer buttons and the language selector's left.
-                int gap = LogicalToDeviceUnits(UiTokens.PageMargin);
+                // Page margin on the group's right edge, so the
+                // button lines up with the footer buttons below; one
+                // scaled Space8 between selector and button. The
+                // selector width is re-measured every arrange, so a
+                // language/font/DPI change re-compacts the group and
+                // the dropdown list always fits its captions even if
+                // a narrow window shrank the selector itself.
+                int pageMargin = LogicalToDeviceUnits(UiTokens.PageMargin);
+                int gap = ScaledSpacing(UiTokens.Space8);
+                int selectorWidth = LanguageSelectorWidth();
                 var text = TextRenderer.MeasureText(transfers.Text, transfers.Font);
-                // Selector bounds are panel-relative; convert to form space.
-                int selectorRight = languagePanel.Left + languageSelector.Right;
-                transfers.Bounds = FileTransfersButtonBounds(
-                    ClientSize.Width, languagePanel.Bounds, selectorRight, languageSelector.Height, text, gap);
+                var layout = LanguageBarBounds(
+                    ClientSize.Width, languagePanel.Bounds, selectorWidth,
+                    languageSelector.Height, text, pageMargin, gap);
+                languageSelector.DropDownWidth = selectorWidth;
+                // Selector bounds are panel-relative; the layout is in
+                // form space, like the button's.
+                languageSelector.SetBounds(
+                    layout.Selector.Left - languagePanel.Left,
+                    layout.Selector.Top - languagePanel.Top,
+                    layout.Selector.Width, layout.Selector.Height);
+                transfers.Bounds = layout.Transfers;
             }
             finally { arranging = false; }
         }
@@ -1386,6 +1947,8 @@ internal partial class FrmMatrix
         Controls.Add(transfers);
         transfers.BringToFront();
         SizeChanged += (_, _) => Arrange();
+        languageSelector.FontChanged += (_, _) => Arrange();
+        transfers.FontChanged += (_, _) => Arrange();
         tabs.FontChanged += (_, _) => Arrange();
         tabs.SizeChanged += (_, _) => Arrange();
         DpiChanged += (_, _) => Arrange();

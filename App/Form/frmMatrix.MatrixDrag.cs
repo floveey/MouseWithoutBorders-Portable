@@ -73,13 +73,13 @@ internal partial class FrmMatrix
             order = (Machine[])owner.machines.Clone();
             Name = "computerMatrixSurface";
             AccessibleName = UiLanguage.Text("Computer layout");
-            AccessibleDescription = UiLanguage.Text("Drag monitors to arrange computers. Use arrow keys to select a monitor and Control plus arrow keys to move it. Escape cancels a drag.");
+            AccessibleDescription = UiLanguage.Text("Drag tiles to arrange computers. Use arrow keys to select a tile and Control plus arrow keys to move it. Escape cancels a drag.");
             TabStop = true;
             // The legacy GroupBox is transparent. Resolve the actual background
             // instead of making the buffered surface repaint its ancestors.
             Control background = owner.groupBoxMachineMatrix;
             while (background.BackColor.A != 255 && background.Parent != null) background = background.Parent;
-            BackColor = background.BackColor.A == 255 ? background.BackColor : SystemColors.Control;
+            BackColor = background.BackColor.A == 255 ? background.BackColor : TransferTheme.SettingsPalette.Canvas;
             Font = owner.groupBoxMachineMatrix.Font;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
@@ -88,8 +88,13 @@ internal partial class FrmMatrix
                 machine.NameEditor.Dock = DockStyle.None;
                 Controls.Add(machine.NameEditor);
                 Controls.Add(machine.EnabledBox);
-                machine.NameEditor.AccessibleName = UiLanguage.Text("Computer name");
-                machine.EnabledBox.AccessibleName = UiLanguage.Text("Enable computer");
+                // Do not overwrite the editors' accessible names with
+                // generic ones here: Machine already names them with
+                // the machine and its status ("Computer name (…)",
+                // "Enable <name>"), and RefreshLanguage rebuilds those
+                // specific names after a language switch. Overwriting
+                // in this constructor made the specific names depend
+                // on RefreshLanguage running after surface creation.
                 machine.NameEditor.TextChanged += (_, _) => Invalidate();
                 machine.EnabledBox.CheckedChanged += (_, _) => Invalidate();
             }
@@ -106,7 +111,7 @@ internal partial class FrmMatrix
         internal void RefreshLanguage()
         {
             AccessibleName = UiLanguage.Text("Computer layout");
-            AccessibleDescription = UiLanguage.Text("Drag monitors to arrange computers. Use arrow keys to select a monitor and Control plus arrow keys to move it. Escape cancels a drag.");
+            AccessibleDescription = UiLanguage.Text("Drag tiles to arrange computers. Use arrow keys to select a tile and Control plus arrow keys to move it. Escape cancels a drag.");
             foreach (var machine in order)
             {
                 machine.RefreshLanguage();
@@ -118,6 +123,25 @@ internal partial class FrmMatrix
             }
 
             Invalidate();
+        }
+
+        // Theme refresh for the surface and the native editors inside
+        // it. The settings theme walk stops at MatrixSurface (the
+        // tiles paint themselves), so without this the name editors
+        // and checkboxes would keep the previous theme's native
+        // uxtheme class and colors after a system theme switch. The
+        // painted tiles read SettingsPalette fresh on every paint;
+        // this only recolors the native children and repaints.
+        internal void RefreshTheme(TransferTheme palette)
+        {
+            BackColor = palette.Canvas;
+            ForeColor = palette.Text;
+            foreach (var machine in order)
+            {
+                machine.RefreshTileTheme(palette);
+            }
+
+            Invalidate(true);
         }
 
         internal void Arrange(Rectangle bounds)
@@ -184,11 +208,20 @@ internal partial class FrmMatrix
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            // Fresh palette per paint, so any repaint after a system
+            // theme switch (the walk's Invalidate, a drag, a status
+            // change) paints the new canvas even if BackColor still
+            // holds the previous theme's value.
+            var palette = TransferTheme.SettingsPalette;
+            e.Graphics.Clear(palette.Canvas);
             for (int i = 0; i < slots.Length; i++)
             {
                 if (dragging && order[i] == held)
                 {
-                    using var pen = new Pen(SystemColors.Highlight, 2) { DashStyle = DashStyle.Dash };
+                    // Palette blue on the canvas; high contrast keeps
+                    // the system Highlight, which the palette's
+                    // WindowText blue would not distinguish from text.
+                    using var pen = new Pen(palette.Contrast ? SystemColors.Highlight : palette.Blue, 2) { DashStyle = DashStyle.Dash };
                     var target = slots[i]; target.Inflate(-2, -2);
                     e.Graphics.DrawRectangle(pen, target);
                     continue;
@@ -199,12 +232,12 @@ internal partial class FrmMatrix
             {
                 var rect = slots[Array.IndexOf(order, held)];
                 rect.Location = new Point(pointer.X - offset.X, pointer.Y - offset.Y);
-                using var background = new SolidBrush(BackColor);
+                using var background = new SolidBrush(palette.Canvas);
                 e.Graphics.FillRectangle(background, rect);
                 DrawTile(e.Graphics, held, rect, true);
             }
             else if (Focused && slots.Length > 0)
-                ControlPaint.DrawFocusRectangle(e.Graphics, slots[focusedSlot]);
+                ControlPaint.DrawFocusRectangle(e.Graphics, slots[focusedSlot], palette.Text, palette.Canvas);
         }
 
         private void DrawTile(Graphics g, Machine m, Rectangle tile, bool drawEditors)
@@ -224,16 +257,100 @@ internal partial class FrmMatrix
                 new Rectangle(tile.Left, name.Bottom + 2, tile.Width, Font.Height + 2), m.DisplayStatusColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             if (!drawEditors) return;
-            using var brush = new SolidBrush(m.NameEditor.Enabled ? SystemColors.Window : SystemColors.Control);
-            g.FillRectangle(brush, name);
-            ControlPaint.DrawBorder(g, name, SystemColors.ControlDark, ButtonBorderStyle.Solid);
+            // Painted stand-ins for the hidden native editors, from
+            // the same palette the real controls get in
+            // Machine.RefreshTileTheme, so the drag preview matches
+            // the resting tile in light, dark and high contrast
+            // (where the palette fields are the system colors).
+            var palette = TransferTheme.SettingsPalette;
+            bool editorEnabled = m.NameEditor.Enabled;
+            using (var brush = new SolidBrush(editorEnabled ? palette.ControlBack : palette.DisabledBack))
+            {
+                if (palette.Contrast)
+                {
+                    g.FillRectangle(brush, name);
+                    ControlPaint.DrawBorder(g, name, palette.InputBorder, ButtonBorderStyle.Solid);
+                }
+                else
+                {
+                    int radius = Math.Max(1, LogicalToDeviceUnits(UiTokens.BoxRadius));
+                    using var path = UiTokens.RoundedPath(name, radius);
+                    var smoothing = g.SmoothingMode;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    try
+                    {
+                        g.FillPath(brush, path);
+                        using var border = new Pen(palette.InputBorder);
+                        g.DrawPath(border, path);
+                    }
+                    finally
+                    {
+                        g.SmoothingMode = smoothing;
+                    }
+                }
+            }
+
             TextRenderer.DrawText(g, m.MachineName, m.NameEditor.Font, name,
-                m.NameEditor.Enabled ? SystemColors.WindowText : SystemColors.GrayText,
+                editorEnabled ? palette.Text : palette.DisabledText,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            var state = m.EnabledBox.Enabled
-                ? (m.MachineEnabled ? CheckBoxState.CheckedNormal : CheckBoxState.UncheckedNormal)
-                : (m.MachineEnabled ? CheckBoxState.CheckedDisabled : CheckBoxState.UncheckedDisabled);
-            CheckBoxRenderer.DrawCheckBox(g, CheckBounds(tile, m).Location, state);
+            DrawCheckBoxPreview(g, CheckBounds(tile, m), m, palette);
+        }
+
+        // Flat checkbox glyph for the drag preview. CheckBoxRenderer
+        // always paints the light visual style, which would strand a
+        // white box on the dark canvas; high contrast keeps the
+        // native renderer and its system colors.
+        private void DrawCheckBoxPreview(Graphics g, Rectangle bounds, Machine m, TransferTheme palette)
+        {
+            if (palette.Contrast)
+            {
+                var state = m.EnabledBox.Enabled
+                    ? (m.MachineEnabled ? CheckBoxState.CheckedNormal : CheckBoxState.UncheckedNormal)
+                    : (m.MachineEnabled ? CheckBoxState.CheckedDisabled : CheckBoxState.UncheckedDisabled);
+                CheckBoxRenderer.DrawCheckBox(g, bounds.Location, state);
+                return;
+            }
+
+            bool enabled = m.EnabledBox.Enabled;
+            int side = Math.Max(1, Math.Min(bounds.Width, bounds.Height));
+            var box = new Rectangle(bounds.Left, bounds.Top, side, side);
+            int radius = Math.Max(1, LogicalToDeviceUnits(UiTokens.BoxRadius) / 2);
+            var smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            try
+            {
+                using var path = UiTokens.RoundedPath(box, radius);
+                using (var fill = new SolidBrush(enabled ? palette.ControlBack : palette.DisabledBack))
+                {
+                    g.FillPath(fill, path);
+                }
+
+                using (var border = new Pen(enabled ? palette.InputBorder : palette.DisabledText))
+                {
+                    g.DrawPath(border, path);
+                }
+
+                if (m.MachineEnabled)
+                {
+                    using var check = new Pen(enabled ? palette.Text : palette.DisabledText,
+                        Math.Max(1.5f, side / 7f))
+                    {
+                        StartCap = LineCap.Round,
+                        EndCap = LineCap.Round,
+                        LineJoin = LineJoin.Round,
+                    };
+                    g.DrawLines(check,
+                    [
+                        new PointF(box.Left + (side * 0.24f), box.Top + (side * 0.52f)),
+                        new PointF(box.Left + (side * 0.42f), box.Top + (side * 0.70f)),
+                        new PointF(box.Left + (side * 0.76f), box.Top + (side * 0.30f)),
+                    ]);
+                }
+            }
+            finally
+            {
+                g.SmoothingMode = smoothing;
+            }
         }
 
         protected override void OnMouseDown(MouseEventArgs e)

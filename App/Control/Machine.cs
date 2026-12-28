@@ -16,7 +16,6 @@ using System.Windows.Forms;
 //     2023- Included in PowerToys.
 // </history>
 using MouseWithoutBorders.Class;
-using MouseWithoutBorders.Properties;
 
 namespace MouseWithoutBorders
 {
@@ -28,6 +27,30 @@ namespace MouseWithoutBorders
 
         private SocketStatus statusServer;
         private bool localhost;
+
+        // Flat-tile status kind. The standalone partial paints the tile
+        // from this kind plus TransferTheme.SettingsPalette, so the tile
+        // follows the system theme (dark palette, high contrast first)
+        // instead of hard-coding light colors. Shape and border weight
+        // differ per kind as well as color, so states stay separable
+        // without color vision; the status text line is always kept.
+        internal enum TileStatusKind
+        {
+            Local,
+            NotConfigured,
+            Connected,
+            Connecting,
+            Error,
+            Waiting,
+        }
+
+        private TileStatusKind tileStatus = TileStatusKind.NotConfigured;
+
+        // Implemented by the standalone partial (flat artwork); a no-op
+        // in a non-portable build, where the legacy bitmap stays.
+        partial void InitializeFlatTile();
+        partial void OnTilePresentationChanged();
+        partial void PaintFlatArtwork(Graphics graphics, Rectangle bounds);
 
         internal Machine()
         {
@@ -54,6 +77,14 @@ namespace MouseWithoutBorders
                 }
             };
             textBoxName.AccessibleDescription = Class.UiLanguage.Text("Enter the Windows name of this computer. Press Enter to confirm, Escape to undo typing.");
+            // Long status lines ellipsize inside the tile instead of
+            // spilling over neighbours at large text sizes; the full
+            // text stays in the accessible name. The name editor is a
+            // native text box, so a long machine name scrolls there and
+            // ellipsizes only in the painted drag preview.
+            labelStatusClient.AutoEllipsis = labelStatusServer.AutoEllipsis = true;
+            labelStatusClient.UseMnemonic = labelStatusServer.UseMnemonic = false;
+            InitializeFlatTile();
             Visible = false;
             MachineEnabled = false;
         }
@@ -73,7 +104,10 @@ namespace MouseWithoutBorders
             {
                 checkBoxEnabled.Checked = value;
                 Editable = value;
-                pictureBoxLogo.Image = value ? Images.MachineEnabled : (System.Drawing.Image)Images.MachineDisabled;
+#if !PORTABLE_SINGLE_FILE
+                pictureBoxLogo.Image = value ? MouseWithoutBorders.Properties.Images.MachineEnabled
+                    : (System.Drawing.Image)MouseWithoutBorders.Properties.Images.MachineDisabled;
+#endif
                 UpdateStatusPresentation();
                 OnEnabledChanged(EventArgs.Empty); // Borrow this event since we do not use it for any other purpose:) (we can create one but l...:))
             }
@@ -160,19 +194,39 @@ namespace MouseWithoutBorders
             Invalidate(invalidateChildren: true);
         }
 
-        // Status colors meet 4.5:1 on the light tile background (the
-        // previous green, 34/139/72, was about 4.0:1). In high contrast
-        // the system text color wins over every hard-coded color.
-        private static Color StatusColor(Color normal) =>
-            SystemInformation.HighContrast ? SystemColors.WindowText : normal;
+        // Status colors come from the settings palette, which follows
+        // the system theme: every kind meets 4.5:1 on the card surface
+        // and on the page canvas in both the light and dark palettes
+        // (light worst case Green on Surface 5.09:1; dark worst case
+        // Error on Surface 7.22:1). In high contrast the palette maps
+        // every status color to SystemColors.WindowText on Window, and
+        // the kinds stay separable by dot shape, border weight/dash and
+        // the status text itself.
+        private Color StatusColorFor(TileStatusKind kind) =>
+            StatusColorFor(kind, TransferTheme.SettingsPalette);
 
-        private void SetStatusPresentation(string firstLine, string secondLine, Color color)
+        // Static and palette-taking so tests can pin every kind to its
+        // palette color in both themes (and to WindowText in high
+        // contrast) without constructing a tile or flipping the
+        // system theme.
+        internal static Color StatusColorFor(TileStatusKind kind, TransferTheme palette) =>
+            kind switch
+            {
+                TileStatusKind.Local or TileStatusKind.Connected => palette.Green,
+                TileStatusKind.Connecting => palette.Blue,
+                TileStatusKind.Error => palette.Error,
+                _ => palette.Secondary,
+            };
+
+        private void SetStatusPresentation(string firstLine, string secondLine, TileStatusKind kind)
         {
+            tileStatus = kind;
             string status = Class.UiLanguage.Text(firstLine);
             labelStatusClient.Text = status;
             labelStatusServer.Text = Class.UiLanguage.Text(secondLine);
-            labelStatusClient.ForeColor = StatusColor(color);
-            labelStatusServer.ForeColor = StatusColor(color);
+            Color color = StatusColorFor(kind);
+            labelStatusClient.ForeColor = color;
+            labelStatusServer.ForeColor = color;
 
             // Screen readers get the machine and its state, not just a
             // generic "Computer name" shared by all four tiles. The
@@ -187,63 +241,64 @@ namespace MouseWithoutBorders
             checkBoxEnabled.AccessibleName = name.Length == 0
                 ? Class.UiLanguage.Text("Enable computer")
                 : Class.UiLanguage.Format("Enable {0}", name);
+            OnTilePresentationChanged();
         }
 
         private void UpdateStatusPresentation()
         {
             if (localhost)
             {
-                SetStatusPresentation("● This computer", string.Empty, Color.FromArgb(34, 107, 62));
+                SetStatusPresentation("● This computer", string.Empty, TileStatusKind.Local);
                 return;
             }
 
             if (!MachineEnabled || string.IsNullOrWhiteSpace(MachineName))
             {
-                SetStatusPresentation("● Not configured", string.Empty, Color.DimGray);
+                SetStatusPresentation("● Not configured", string.Empty, TileStatusKind.NotConfigured);
                 return;
             }
 
             if (statusClient == SocketStatus.InvalidKey || statusServer == SocketStatus.InvalidKey)
             {
-                SetStatusPresentation("● Key mismatch", string.Empty, Color.Firebrick);
+                SetStatusPresentation("● Key mismatch", string.Empty, TileStatusKind.Error);
                 return;
             }
 
             if (statusClient == SocketStatus.Connected || statusServer == SocketStatus.Connected)
             {
-                SetStatusPresentation("● Connected", string.Empty, Color.FromArgb(34, 107, 62));
+                SetStatusPresentation("● Connected", string.Empty, TileStatusKind.Connected);
                 return;
             }
 
             if (statusClient is SocketStatus.Resolving or SocketStatus.Connecting or SocketStatus.Handshaking ||
                 statusServer is SocketStatus.Resolving or SocketStatus.Connecting or SocketStatus.Handshaking)
             {
-                SetStatusPresentation("● Connecting…", string.Empty, Color.FromArgb(0, 102, 180));
+                SetStatusPresentation("● Connecting…", string.Empty, TileStatusKind.Connecting);
                 return;
             }
 
             if (statusClient == SocketStatus.Timeout || statusServer == SocketStatus.Timeout)
             {
-                SetStatusPresentation("● Timed out", string.Empty, Color.Firebrick);
+                SetStatusPresentation("● Timed out", string.Empty, TileStatusKind.Error);
                 return;
             }
 
             if (statusClient is SocketStatus.Error or SocketStatus.SendError ||
                 statusServer is SocketStatus.Error or SocketStatus.SendError)
             {
-                SetStatusPresentation("● Connection error", string.Empty, Color.Firebrick);
+                SetStatusPresentation("● Connection error", string.Empty, TileStatusKind.Error);
                 return;
             }
 
             if (statusClient == SocketStatus.ForceClosed || statusServer == SocketStatus.ForceClosed)
             {
-                SetStatusPresentation("● Disconnected", string.Empty, Color.DimGray);
+                SetStatusPresentation("● Disconnected", string.Empty, TileStatusKind.Waiting);
                 return;
             }
 
             // One phrase, not two fragments: fragment translation produced
             // "等待 连接" and never matched the combined-status shortening.
-            SetStatusPresentation("● Waiting…", string.Empty, Color.DimGray);
+            SetStatusPresentation("● Waiting…", string.Empty, TileStatusKind.Waiting);
         }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -284,7 +339,10 @@ namespace MouseWithoutBorders
 
         private void PictureBoxLogo_Paint(object sender, PaintEventArgs e)
         {
-            // e.Graphics.DrawString("(Draggable)", this.Font, Brushes.WhiteSmoke, 20, 15);
+            // Portable builds paint the flat tile card here (and into
+            // the cached Artwork bitmap the matrix surface and drag
+            // preview draw); other builds keep the legacy bitmap.
+            PaintFlatArtwork(e.Graphics, pictureBoxLogo.ClientRectangle);
         }
     }
 }

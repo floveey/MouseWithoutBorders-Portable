@@ -37,10 +37,22 @@ internal partial class FrmMatrix
         private readonly bool sideBySide;
         private readonly bool compact;
         private readonly int rowMargin;
+
+        // A section stack is a card: CardBack fill (set by the theme
+        // walk), CardRadius region clip and a stroked rounded border
+        // in OnPaint. Container stacks (the two-column row, the page
+        // content stack) are not cards and stay on the page canvas.
+        // Geometry is untouched either way: the card look is paint
+        // only, so the 200% / large-text fit arithmetic cannot move.
+        internal bool IsCard { get; set; }
+
         internal SettingsStack(bool sideBySide = false, bool compact = false)
         {
             this.sideBySide = sideBySide;
             this.compact = compact;
+            // The card border must repaint on resize (the region clip
+            // follows size through UiTokens.ApplyRoundedCorners).
+            SetStyle(ControlStyles.ResizeRedraw, true);
             // Compact stacks (Other Options) carry no per-row margin
             // and no vertical padding, and half the horizontal inset:
             // at 200% text scaling the window is clamped to the
@@ -105,6 +117,22 @@ internal partial class FrmMatrix
             }
             finally { arranging = false; }
         }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            // Read the palette fresh: a system theme switch repaints
+            // without rebuilding the page. High contrast keeps the
+            // square, system-colored rendering (no card border).
+            var palette = TransferTheme.SettingsPalette;
+            if (!IsCard || palette.Contrast)
+            {
+                return;
+            }
+
+            UiTokens.DrawRoundedBorder(
+                this, e.Graphics, ClientRectangle, UiTokens.CardRadius, palette.Divider);
+        }
+
         protected override void OnSizeChanged(EventArgs e)
         {
             base.OnSizeChanged(e);
@@ -134,15 +162,19 @@ internal partial class FrmMatrix
         }
     }
 
+    // The name is the semantic tag the theme walk recolors by, so a
+    // system theme switch can tell muted explanation text from body
+    // text without guessing from the previous theme's color value.
     private static Label Explanation(string text) => new()
     {
+        Name = "explanation",
         Text = text, AutoSize = true, UseMnemonic = false,
         ForeColor = TransferTheme.SettingsPalette.Secondary,
     };
 
     private SettingsStack Section(string title, bool compact = false)
     {
-        var stack = new SettingsStack(compact: compact);
+        var stack = new SettingsStack(compact: compact) { IsCard = true };
         // Large-text scaling only (font points grown, DPI unchanged):
         // headings step down 10% so the two Other Options columns and
         // the Installation sections keep fitting the clamped window.
@@ -154,6 +186,7 @@ internal partial class FrmMatrix
         var headingFont = new Font(Font.FontFamily, headingSize, FontStyle.Bold);
         var heading = new Label
         {
+            Name = "sectionHeading",
             Text = title, AutoSize = true, UseMnemonic = false, Font = headingFont,
             ForeColor = TransferTheme.SettingsPalette.Green,
         };

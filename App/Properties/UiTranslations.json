@@ -781,6 +781,7 @@
   "The file is missing, inaccessible or linked.": "文件缺失、无法访问或为链接。",
   " Computer &Matrix ": " 电脑布局(&M) ",
   "Drag tiles to match the physical layout. Check an empty tile, then enter that computer's Windows name.": "拖动磁贴匹配实际摆放位置。勾选空磁贴后，输入该电脑的 Windows 名称。",
+  "Drag tiles to arrange computers. Use arrow keys to select a tile and Control plus arrow keys to move it. Escape cancels a drag.": "拖动磁贴以排列电脑。使用方向键选择磁贴，按住 Control 加方向键移动它。按 Escape 取消拖动。",
   "Mouse Without Borders hit a fatal error and will exit. Details were written to the log.": "Mouse Without Borders 遇到致命错误，即将退出。详情已写入日志。",
   "Mouse Without Borders": "Mouse Without Borders",
   "Dump file created: {0} and placed in the Clipboard.": "日志文件已创建：{0}，路径已放入剪贴板。",

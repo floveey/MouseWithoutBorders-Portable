@@ -3,6 +3,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -46,7 +47,10 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     {
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderSize = outline ? 1 : 0;
-        button.FlatAppearance.BorderColor = Border;
+        // InputBorder, not the decorative Border tint: a button outline
+        // is the control boundary, so it keeps the ~3:1 non-text floor
+        // against both Canvas and Surface in either theme.
+        button.FlatAppearance.BorderColor = InputBorder;
         button.FlatAppearance.MouseOverBackColor = Contrast ? SystemColors.Window : Tint(true);
         button.FlatAppearance.MouseDownBackColor = Contrast ? SystemColors.Window : Tint(false);
         button.BackColor = outline ? Canvas : Color.Empty;
@@ -54,12 +58,45 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
         button.UseVisualStyleBackColor = false;
     }
 
-    // The Settings window keeps the light palette even when Windows apps
-    // use the dark theme: the machine tiles and legacy group boxes paint
-    // for a light page, so a dark canvas would strand dark text on dark
-    // surfaces. High contrast still wins over the palette.
-    internal static TransferTheme SettingsPalette =>
-        new(false, SystemInformation.HighContrast);
+    // Settings follows the Windows app theme, exactly like the transfer
+    // window: Windows() already gives high contrast priority over the
+    // light/dark choice, so SettingsPalette is that same palette and
+    // every consumer (pages, cards, machine tiles) reads one semantic
+    // set of colors. The field meanings are stable across themes:
+    // Canvas is the page, Surface/CardBack a raised card or chrome bar,
+    // ControlBack an input/button face (Canvas, so it inverts against
+    // a card), Text/Secondary body and muted text, Green/Blue/Amber/
+    // Error status text, Border a decorative hairline, Divider a
+    // visible separator, InputBorder a control boundary.
+    internal static TransferTheme SettingsPalette => Windows();
+
+    // Raised section card / chrome bar background.
+    internal Color CardBack => Surface;
+
+    // Text/combo/button face. Canvas on purpose: inputs sit on cards
+    // (Surface) and on chrome bars (Surface), so the face reads as a
+    // step down from its container in both themes, with InputBorder
+    // carrying the boundary where the face meets the page itself.
+    internal Color ControlBack => Canvas;
+
+    // Control boundary (input and button outlines): at the 3:1
+    // non-text floor against Canvas and Surface in both themes
+    // (light 3.13/2.91:1, dark 4.74/4.04:1), unlike Border, which is
+    // a decorative tint. High contrast uses WindowText.
+    internal Color InputBorder => Pick(SystemColors.WindowText, 0x7c95a6, 0x7d93a5);
+
+    // Disabled caption text. Native WinForms paints disabled text in
+    // SystemColors.GrayText, which is only 3.82:1 on the dark canvas
+    // and 3.26:1 on a dark card; this tone stays readable (dark
+    // 6.76:1 on Canvas, 5.77:1 on Surface; light 4.99/4.64:1) while
+    // still reading as muted next to Text. High contrast keeps the
+    // system GrayText/Control pair.
+    internal Color DisabledText => Pick(SystemColors.GrayText, 0x5f7280, 0x9fb0bc);
+    internal Color DisabledBack => Pick(SystemColors.Control, 0xf4f7f9, 0x28333d);
+
+    // Pointer-over fill for flat controls and unselected tabs; Text on
+    // it is 13.2:1 light and 10.52:1 dark.
+    internal Color HoverBack => Tint(true);
 
     // Primary action (Apply): accent fill, canvas text. Hover/pressed
     // darken the fill instead of lightening it to Fill: white text on
@@ -114,11 +151,60 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int enabled, int size);
 
+    // Immersive dark title bar. Attribute 20 is the documented
+    // DWMWA_USE_IMMERSIVE_DARK_MODE from Windows 10 build 18985;
+    // builds 17763-18984 only accept the undocumented 19. Any failure
+    // (old Windows, no DWM) is silent: the title bar simply keeps the
+    // system color, which high contrast also prefers (Dark is false
+    // there, so this actively clears a stale dark title).
     internal void ApplyTitle(Control window)
     {
-        if (!window.IsHandleCreated || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18985)) return;
+        if (!window.IsHandleCreated || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763)) return;
         int dark = Dark ? 1 : 0;
-        DwmSetWindowAttribute(window.Handle, 20, ref dark, sizeof(int));
+        try
+        {
+            int attribute = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18985) ? 20 : 19;
+            if (DwmSetWindowAttribute(window.Handle, attribute, ref dark, sizeof(int)) != 0 && attribute == 20)
+            {
+                DwmSetWindowAttribute(window.Handle, 19, ref dark, sizeof(int));
+            }
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+        {
+        }
+    }
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
+
+    // The uxtheme class that makes a native control paint its own
+    // parts (combo dropdown button and list, edit border and
+    // scrollbar, check/radio glyph, tab body, scrollbars) for this
+    // palette, or null for controls WinForms paints itself. Windows
+    // has no supported WinForms dark mode; the DarkMode_* classes are
+    // what Explorer itself uses, and every failure below is silent so
+    // an unknown class degrades to the light native look, never to a
+    // broken control. High contrast disables theming for the control
+    // ("", ""), which is exactly the classic rendering HC expects.
+    internal string NativeThemeClass(Control control) => control switch
+    {
+        ComboBox or TextBox => Contrast ? string.Empty : Dark ? "DarkMode_CFD" : "CFD",
+        CheckBox or RadioButton or TabControl or TabPage or GroupBox or Panel =>
+            Contrast ? string.Empty : Dark ? "DarkMode_Explorer" : "Explorer",
+        _ => null,
+    };
+
+    internal void ApplyNativeTheme(Control control)
+    {
+        string themeClass = NativeThemeClass(control);
+        if (themeClass == null || !control.IsHandleCreated || !OperatingSystem.IsWindows()) return;
+        try
+        {
+            SetWindowTheme(control.Handle, themeClass, themeClass.Length == 0 ? string.Empty : null);
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+        {
+        }
     }
 }
 
@@ -172,30 +258,103 @@ internal static class UiTokens
         return path;
     }
 
-    // WinForms has no corner-radius property; clipping the control region
-    // is the smallest honest implementation. Applied to buttons only:
-    // clipping a text/combo box would cut its border and caret, so the
-    // BoxRadius token stays a design value until those are owner-drawn.
-    // The region follows the control size, including DPI rescaling.
+    // WinForms has no corner-radius property; clipping the control
+    // region is the smallest honest implementation. Cards (8) and
+    // buttons (6) clip cleanly. Inputs (4) clip too: the native
+    // border's straight runs survive and only the extreme corner
+    // pixels go, which reads as the rounded corner against the card
+    // behind it; the caret and text inset are never inside the cut.
+    // High contrast keeps square native corners (a clipped focus or
+    // border corner is a real loss there), so the region is cleared
+    // instead. The region follows the control size, including DPI
+    // rescaling, and the previous region is disposed on every swap
+    // so resizes do not leak GDI objects.
+    //
+    // Idempotent per control: theme re-application walks every
+    // control again, and stacking another SizeChanged handler each
+    // time would multiply the region churn. The weak table also
+    // forgets disposed controls without a subscription to clean up.
+    private sealed class RoundedState
+    {
+        internal int Radius;
+    }
+
+    private static readonly ConditionalWeakTable<Control, RoundedState> RoundedControls = new();
+
     internal static void ApplyRoundedCorners(Control control, int radius)
     {
-        void Apply()
+        if (RoundedControls.TryGetValue(control, out var existing))
         {
-            if (control.Width <= 0 || control.Height <= 0)
-            {
-                return;
-            }
-
-            int scaled = Math.Max(1, control.LogicalToDeviceUnits(radius));
-            using var path = RoundedPath(new Rectangle(0, 0, control.Width, control.Height), scaled);
-            var previous = control.Region;
-            control.Region = new Region(path);
-            previous?.Dispose();
+            existing.Radius = radius;
+            ApplyRoundedRegion(control, existing);
+            return;
         }
 
-        control.SizeChanged += (_, _) => Apply();
-        control.HandleCreated += (_, _) => Apply();
-        Apply();
+        var state = new RoundedState { Radius = radius };
+        RoundedControls.Add(control, state);
+        control.SizeChanged += (_, _) => ApplyRoundedRegion(control, state);
+        control.HandleCreated += (_, _) => ApplyRoundedRegion(control, state);
+        ApplyRoundedRegion(control, state);
+    }
+
+    private static void ApplyRoundedRegion(Control control, RoundedState state)
+    {
+        if (control.IsDisposed)
+        {
+            return;
+        }
+
+        if (SystemInformation.HighContrast)
+        {
+            var previous = control.Region;
+            if (previous != null)
+            {
+                control.Region = null;
+                previous.Dispose();
+            }
+
+            return;
+        }
+
+        if (control.Width <= 0 || control.Height <= 0)
+        {
+            return;
+        }
+
+        int scaled = Math.Max(1, control.LogicalToDeviceUnits(state.Radius));
+        using var path = RoundedPath(new Rectangle(0, 0, control.Width, control.Height), scaled);
+        var old = control.Region;
+        control.Region = new Region(path);
+        old?.Dispose();
+    }
+
+    // Rounded card border for containers that paint their own edge
+    // (section stacks, group boxes): the region clip alone would cut
+    // the corner without drawing the arc, so the arc is stroked here.
+    // Bounds are the border rectangle; the stroke is one device pixel
+    // at every scale, like the divider lines.
+    internal static void DrawRoundedBorder(
+        Control control, Graphics graphics, Rectangle bounds, int radius, Color color)
+    {
+        if (bounds.Width <= 1 || bounds.Height <= 1)
+        {
+            return;
+        }
+
+        int scaled = Math.Max(1, control.LogicalToDeviceUnits(radius));
+        var stroke = new Rectangle(bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
+        using var path = RoundedPath(stroke, scaled);
+        using var pen = new Pen(color);
+        var previous = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        try
+        {
+            graphics.DrawPath(pen, path);
+        }
+        finally
+        {
+            graphics.SmoothingMode = previous;
+        }
     }
 }
 

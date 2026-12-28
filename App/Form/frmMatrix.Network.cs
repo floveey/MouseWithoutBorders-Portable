@@ -60,7 +60,7 @@ internal partial class FrmMatrix
 
     private void AddNetworkTab()
     {
-        var tab = new TabPage { Text = "Network", Name = "networkTab", BackColor = tabPageOther.BackColor };
+        var tab = new TabPage { Text = "Network", Name = "networkTab", BackColor = TransferTheme.SettingsPalette.Canvas };
         var view = new NetworkView(linkLabelMiniLog, toolTip) { Dock = DockStyle.Fill };
         tab.Controls.Add(view);
         var clock = new Stopwatch();
@@ -122,7 +122,19 @@ internal partial class FrmMatrix
             miniLog = log;
             miniLog.AutoSize = false;
             miniLog.TextAlign = older.TextAlign = newer.TextAlign = ContentAlignment.MiddleRight;
-            heading.ForeColor = recent.ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : Color.DarkGreen;
+            // Section headings are palette Green (WindowText in high
+            // contrast, where DarkGreen would ignore the HC scheme);
+            // the settings theme walk re-derives the same role on a
+            // system theme switch.
+            var palette = TransferTheme.SettingsPalette;
+            heading.ForeColor = recent.ForeColor = palette.Green;
+            rate.ForeColor = range.ForeColor = palette.Text;
+            foreach (var link in new[] { miniLog, newer, older })
+            {
+                link.LinkColor = link.VisitedLinkColor = palette.Blue;
+                link.ActiveLinkColor = palette.Green;
+                link.DisabledLinkColor = palette.DisabledText;
+            }
             rate.TextAlign = range.TextAlign = ContentAlignment.MiddleRight;
             rate.Tag = range.Tag = "UserData";
             Controls.AddRange([heading, rate, miniLog, graph, columns, recent, range, newer, older]);
@@ -145,8 +157,8 @@ internal partial class FrmMatrix
                     // Times, machine names and already-translated messages
                     // are data, not captions for UiLanguage.Apply.
                     cell.Tag = "UserData";
-                    cell.BackColor = SystemColors.Window;
-                    cell.ForeColor = SystemColors.WindowText;
+                    cell.BackColor = palette.Canvas;
+                    cell.ForeColor = palette.Text;
                     Controls.Add(history[i, j] = cell);
                 }
             ResumeLayout(false);

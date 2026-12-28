@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/floveey/MouseWithoutBorders-Portable/releases/latest/download/MouseWithoutBorders.exe"><strong>Download MouseWithoutBorders.exe for Windows x64</strong></a><br>
-  Version 1.3.1 · One EXE · .NET 10 included<br>
+  Version 1.3.6 · One EXE · .NET 10 included<br>
   <a href="#getting-started">Setup</a> ·
   <a href="#everyday-use">Everyday use</a> ·
   <a href="#updating">Updating</a> ·
@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="docs/images/machine-setup.png"><img src="docs/images/machine-setup.png" width="730" alt="Machine Setup with a desktop on the left and two connected PCs to its right"></a>
-  <br><sub>Drag the computer tiles to match the screens on your desk.</sub>
+  <br><sub>Drag the computer tiles to match the screens on your desk. Screenshot from an older, English-language version — the current interface defaults to Simplified Chinese, uses flat tiles, and follows the Windows light/dark theme. 截图为旧版英文界面示意；当前界面默认简体中文、采用扁平磁贴，并跟随 Windows 深浅色主题。</sub>
 </p>
 
 Copy a link on your desktop, slide the pointer over to your laptop, and paste it. Drag a folder back the same way. Each PC keeps its own screen and apps.
@@ -36,6 +36,7 @@ When you first open the EXE, you’ll see two choices.
 
 <p align="center">
   <a href="docs/images/welcome.png"><img src="docs/images/welcome.png" width="656" alt="First launch with Run portable here and Install for me, an install location, and optional sign-in and desktop shortcuts"></a>
+  <br><sub>Older English-language interface shown; the choices are the same in the current version.</sub>
 </p>
 
 | Choose | What happens |
@@ -52,6 +53,7 @@ Yes. Open **Settings → Installation → Install for me**. Your security key, c
 
 <p align="center">
   <a href="docs/images/portable-install.png"><img src="docs/images/portable-install.png" width="656" alt="Installing an existing portable copy while keeping its settings"></a>
+  <br><sub>Older English-language interface shown.</sub>
 </p>
 
 The default install folder is `%LOCALAPPDATA%\Programs\Mouse Without Borders`. Once installed, use **Settings → Installation** to change **Start with Windows** or uninstall the app.
@@ -59,6 +61,8 @@ The default install folder is `%LOCALAPPDATA%\Programs\Mouse Without Borders`. O
 </details>
 
 ### Connect your PCs
+
+The interface defaults to Simplified Chinese. To switch to English, use the language selector at the top of the Settings window (it is also on the first-launch window); the change applies immediately. The steps below use the English labels. Settings and File Transfers follow the Windows app theme — light or dark — and respect Windows high contrast.
 
 1. **Open Machine Setup.** On each PC, right-click the Mouse Without Borders icon near the Windows clock and choose **Settings**.
 2. **Share one security key.** On the first PC, click **New Key**, then **Show text**. Enter that same key on the other PCs, matching uppercase and lowercase. Keep it private.
@@ -98,7 +102,7 @@ Files you copy in Explorer stay on that PC, even when you move the pointer to an
 
 <p align="center">
   <a href="docs/images/file-transfers.png"><img src="docs/images/file-transfers.png" width="760" alt="File Transfers showing outgoing and incoming folders, progress, Open and Clear actions on completed files, and Undo clear"></a>
-  <br><sub>Blue shows where you’re sending from. Green shows where incoming files are saved.</sub>
+  <br><sub>Blue shows where you’re sending from. Green shows where incoming files are saved. Screenshot from an older, English-language version; the current File Transfers window follows the Windows light/dark theme.</sub>
 </p>
 
 Choose **Open** to view a finished file or **Open folder** to find it in Explorer. For programs, scripts, shortcuts and unfamiliar file types, **Open** selects the file in Explorer.
@@ -116,6 +120,7 @@ Open **Settings → Network** to compare response times over the last minute. Ea
 
 <p align="center">
   <a href="docs/images/network.png"><img src="docs/images/network.png" width="730" alt="One shared round-trip graph, a row of readings for each PC and recent connections"></a>
+  <br><sub>Older English-language interface shown.</sub>
 </p>
 
 **Mini Log** has connection errors and detailed readings. You’ll find **Automatically use UDP for movement** in **Settings → Other Options**. [How to read the Network tab](docs/RELEASE_1.2.6.md#reading-the-network-tab)
@@ -135,7 +140,7 @@ Leave each PC’s `MouseWithoutBorders.prefs.json` and recovery files in place. 
 
 ## About this project
 
-This independent fork of Microsoft PowerToys Mouse Without Borders runs on the normal Windows desktop without a Windows service by default. An optional system service mode (Settings → Installation, administrator approval required) can keep sharing working on the Windows sign-in, lock and UAC screens; see [docs/SERVICE_MODE.md](docs/SERVICE_MODE.md). The interface defaults to Simplified Chinese and can be switched to English at the top of Settings. Settings → About can export a diagnostics zip for feedback; it never includes the security key or clipboard contents. The EXE is unsigned, so Windows may show a SmartScreen prompt.
+This independent fork of Microsoft PowerToys Mouse Without Borders runs on the normal Windows desktop without a Windows service by default. An optional system service mode (Settings → Installation, administrator approval required) can keep sharing working on the Windows sign-in, lock and UAC screens; see [docs/SERVICE_MODE.md](docs/SERVICE_MODE.md). The interface defaults to Simplified Chinese and can be switched to English at the top of Settings; Settings and File Transfers follow the Windows light/dark app theme and respect high contrast, with flat machine tiles and rounded cards. File transfers keep a queue you can pause, resume and reorder, and unfinished transfers can be resumed after a restart. Settings → About can export a diagnostics zip for feedback; it never includes the security key or clipboard contents. The EXE is unsigned, so Windows may show a SmartScreen prompt.
 
 Truong Do created Mouse Without Borders. Microsoft and the PowerToys contributors developed the upstream version. This edition is maintained by `floveey`, building on the portable fork by `aeae1`. Microsoft does not endorse or maintain this fork.
 
@@ -145,7 +150,7 @@ Truong Do created Mouse Without Borders. Microsoft and the PowerToys contributor
 
 ## Code signing policy
 
-Releases are built in public GitHub Actions from tagged commits in this repository. This project has applied for free code signing through the SignPath Foundation open-source program; until a signed release is published, the EXE remains unsigned and Windows may show a SmartScreen prompt.
+Releases are built in public GitHub Actions from tagged commits in this repository. This project previously applied for free code signing through the SignPath Foundation open-source program, but the application was not approved, so releases are currently unsigned and Windows may show a SmartScreen prompt. The project may reapply once it has broader public recognition; until a signed release is published, verify downloads against the published SHA-256 checksum.
 
 Team roles: `floveey` is the author, reviewer and approver for this project. External pull requests are reviewed by the maintainer before merging, and every signing request requires manual approval by the approver.
 
