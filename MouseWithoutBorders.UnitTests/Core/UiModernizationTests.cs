@@ -605,4 +605,31 @@ public sealed class UiModernizationTests
             }
         });
     }
+
+    [TestMethod]
+    public void NativeThemeHooksHandleCreatedOnceAndToleratesPreHandleCalls()
+    {
+        OnSta(() =>
+        {
+            var palette = TransferTheme.SettingsPalette;
+            using var combo = new ComboBox();
+            Assert.IsFalse(combo.IsHandleCreated);
+            // Pre-handle calls (form-constructor ApplyTheme) must not
+            // throw and must arm exactly one HandleCreated hook, however
+            // often they repeat.
+            palette.ApplyNativeTheme(combo);
+            palette.ApplyNativeTheme(combo);
+            palette.ApplyNativeTheme(combo);
+            int hooks = 0;
+            combo.HandleCreated += (_, _) => hooks++;
+            _ = combo.Handle; // forces creation; hook reapplies theme
+            Assert.AreEqual(1, hooks);
+            Assert.IsTrue(combo.IsHandleCreated);
+            // Post-handle and unsupported-control calls stay safe.
+            palette.ApplyNativeTheme(combo);
+            using var label = new Label();
+            palette.ApplyNativeTheme(label);
+            palette.ApplyNativeTheme(null);
+        });
+    }
 }

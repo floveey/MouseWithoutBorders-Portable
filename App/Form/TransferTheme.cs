@@ -214,10 +214,30 @@ internal readonly record struct TransferTheme(bool Dark, bool Contrast)
         _ => null,
     };
 
+    // Controls themed before their HWND exists (every ApplyTheme call
+    // from a form constructor) used to no-op here, leaving native
+    // scrollbars/dropdowns light on first open in dark mode. Hook
+    // HandleCreated once per control -- the same ConditionalWeakTable
+    // pattern as UiTokens.ApplyRoundedCorners -- so first creation and
+    // DPI-driven recreation reapply the then-current palette (the hook
+    // reads SettingsPalette at fire time, so theme switches and the
+    // high-contrast classic path stay correct without re-subscribing).
+    private static readonly ConditionalWeakTable<Control, object> NativeThemeHooked = new();
+
     internal void ApplyNativeTheme(Control control)
     {
+        if (control == null || NativeThemeClass(control) == null || !OperatingSystem.IsWindows()) return;
+        if (!NativeThemeHooked.TryGetValue(control, out _))
+        {
+            NativeThemeHooked.Add(control, new object());
+            control.HandleCreated += (_, _) =>
+            {
+                if (!control.IsDisposed) SettingsPalette.ApplyNativeTheme(control);
+            };
+        }
+
+        if (!control.IsHandleCreated) return;
         string themeClass = NativeThemeClass(control);
-        if (themeClass == null || !control.IsHandleCreated || !OperatingSystem.IsWindows()) return;
         try
         {
             SetWindowTheme(control.Handle, themeClass, themeClass.Length == 0 ? string.Empty : null);
